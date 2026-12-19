@@ -14,7 +14,7 @@
 //! | Module | Holds |
 //! |---|---|
 //! | [`atomic`] | [`Atomic`], [`AtomicType`], [`Integer`], [`DecimalValue`], [`Duration`], and [`exi::Value`] conversions |
-//! | [`item`] | [`DocId`], [`Node`], [`NamespaceNode`], [`XdmMap`], [`XdmArray`], [`Item`], and [`Sequence`] |
+//! | [`item`] | [`DocId`], [`Node`], [`NamespaceNode`], [`XdmMap`], [`XdmArray`], [`XdmFunction`], [`Item`], and [`Sequence`] |
 //! | [`tree`] | [`TreeView`], [`DocSet`], [`XdmNodeKind`], and [`AtomizationMode`] |
 //!
 //! ```
@@ -54,6 +54,7 @@ pub use atomic::{
     exi_float_to_f64, exi_value_to_f64, f64_to_exi_float,
 };
 pub use item::{
-    DocId, Item, NamespaceNode, Node, Sequence, SequenceIter, XdmArray, XdmMap,
+    DocId, Item, NamespaceNode, Node, Sequence, SequenceIter, XdmArray,
+    XdmFunction, XdmMap,
 };
 pub use tree::{AtomizationMode, DocSet, TreeView, XdmNodeKind};

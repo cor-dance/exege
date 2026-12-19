@@ -32,6 +32,7 @@
 //!   `exi::Value`, or opt into [`AtomizationMode::Typed`] to expose
 //!   schema-informed EXI types directly.
 
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -1022,7 +1023,23 @@ impl<'d, 'g> TreeView<'d, 'g> {
     }
 }
 
-/// Collection of borrowed [`exi::dom::Document`]s indexed by [`DocId`].
+#[derive(Clone)]
+enum DocEntry<'d, 'g> {
+    Borrowed(&'d Document<'g>),
+    Owned(Rc<Document<'g>>),
+}
+
+impl<'g> DocEntry<'_, 'g> {
+    fn as_doc(&self) -> &Document<'g> {
+        match self {
+            DocEntry::Borrowed(d) => d,
+            DocEntry::Owned(d) => d.as_ref(),
+        }
+    }
+}
+
+/// Collection of borrowed or owned [`exi::dom::Document`]s indexed by
+/// [`DocId`].
 ///
 /// ```
 /// # use exi::dom::Document;
@@ -1044,7 +1061,7 @@ impl<'d, 'g> TreeView<'d, 'g> {
 /// ```
 #[derive(Clone, Default)]
 pub struct DocSet<'d, 'g> {
-    docs: Vec<&'d Document<'g>>,
+    docs: Vec<DocEntry<'d, 'g>>,
 }
 
 impl<'d, 'g> DocSet<'d, 'g> {
@@ -1072,10 +1089,10 @@ impl<'d, 'g> DocSet<'d, 'g> {
     /// # Ok::<(), exi::Error>(())
     /// ```
     pub fn from_doc(doc: &'d Document<'g>) -> Self {
-        DocSet { docs: vec![doc] }
+        DocSet { docs: vec![DocEntry::Borrowed(doc)] }
     }
 
-    /// Adds a document and returns its assigned [`DocId`].
+    /// Adds a borrowed document and returns its assigned [`DocId`].
     ///
     /// ```
     /// # use exi::dom::Document;
@@ -1091,8 +1108,49 @@ impl<'d, 'g> DocSet<'d, 'g> {
     /// ```
     pub fn add(&mut self, doc: &'d Document<'g>) -> DocId {
         let id = DocId(self.docs.len() as u32);
-        self.docs.push(doc);
+        self.docs.push(DocEntry::Borrowed(doc));
         id
+    }
+
+    /// Adds an owned document (such as an XSLT temporary tree) and
+    /// returns its assigned [`DocId`].
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::{DocId, DocSet};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element("tmp")?;
+    /// doc.set_root(root)?;
+    /// let mut docs = DocSet::new();
+    /// let id = docs.add_owned(doc);
+    /// assert_eq!(id, DocId(0));
+    /// assert_eq!(docs.get_doc(id).unwrap().root(), Some(root));
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn add_owned(&mut self, doc: Document<'g>) -> DocId {
+        let id = DocId(self.docs.len() as u32);
+        self.docs.push(DocEntry::Owned(Rc::new(doc)));
+        id
+    }
+
+    /// Returns the underlying [`Document`] for `id`, or `None` if
+    /// unknown.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::{DocId, DocSet};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let doc = Document::new(&strings);
+    /// let docs = DocSet::from_doc(&doc);
+    /// assert!(docs.get_doc(DocId(0)).is_some());
+    /// assert!(docs.get_doc(DocId(1)).is_none());
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn get_doc(&self, id: DocId) -> Option<&Document<'g>> {
+        self.docs.get(id.0 as usize).map(DocEntry::as_doc)
     }
 
     /// Returns a [`TreeView`] for `id`, or `None` if unknown.
@@ -1108,8 +1166,8 @@ impl<'d, 'g> DocSet<'d, 'g> {
     /// assert!(docs.get(DocId(1)).is_none());
     /// # Ok::<(), exi::Error>(())
     /// ```
-    pub fn get(&self, id: DocId) -> Option<TreeView<'d, 'g>> {
-        self.docs.get(id.0 as usize).map(|&doc| TreeView::with_doc_id(doc, id))
+    pub fn get(&self, id: DocId) -> Option<TreeView<'_, 'g>> {
+        self.get_doc(id).map(|doc| TreeView::with_doc_id(doc, id))
     }
 
     /// Atomizes one [`Item`] (`fn:data`). Maps fail with
@@ -1167,9 +1225,9 @@ impl<'d, 'g> DocSet<'d, 'g> {
                 }
                 Ok(())
             }
-            Item::Map(_) => Err(Error::new(
+            Item::Map(_) | Item::Function(_) => Err(Error::new(
                 ErrorCode::Foty0013,
-                "cannot atomize a map item",
+                "cannot atomize a function item",
             )),
         }
     }

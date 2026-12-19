@@ -94,6 +94,7 @@ pub enum TokenKind {
     Colon,
     ColonEq,
     Question,
+    Hash,
 }
 
 /// Tokenizes an XPath 4.0 expression.
@@ -331,6 +332,10 @@ impl<'a> Lexer<'a> {
             '?' => {
                 self.pos += 1;
                 TokenKind::Question
+            }
+            '#' => {
+                self.pos += 1;
+                TokenKind::Hash
             }
             c if is_ncname_start(c) => self.lex_name_or_braced()?,
             c => {

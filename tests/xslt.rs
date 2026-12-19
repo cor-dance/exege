@@ -656,3 +656,264 @@ fn include_import_cycles_diamonds_and_limits() {
         ErrorCode::Xtse0165
     );
 }
+
+#[test]
+fn temporary_trees_and_strip_preserve_space() {
+    let strings = pool();
+
+    // Temporary tree in xsl:variable body supports XPath and copy-of.
+    let xsl_tmp = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+      <xsl:template match="/">
+        <xsl:variable name="tmp"><items><item>alpha</item><item>beta</item></items></xsl:variable>
+        <out first="{$tmp/items/item[1]}" count="{count($tmp/items/item)}">
+          <xsl:copy-of select="$tmp/items/item[2]"/>
+        </out>
+      </xsl:template>
+    </xsl:stylesheet>"#;
+    let src = Document::parse_xml(&strings, br#"<r/>"#).unwrap();
+    let sheet =
+        Stylesheet::compile(&Document::parse_xml(&strings, xsl_tmp).unwrap())
+            .unwrap();
+    assert_eq!(
+        sheet.transform(&src).unwrap().to_xml().unwrap(),
+        r#"<out first="alpha" count="2"><item>beta</item></out>"#
+    );
+
+    // strip-space / preserve-space with precedence & specificity
+    let xsl_space = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+      <xsl:strip-space elements="*"/>
+      <xsl:preserve-space elements="pre"/>
+      <xsl:template match="/doc">
+        <out doc-children="{count(node())}" pre-len="{string-length(pre)}">
+          <xsl:copy-of select="item"/>
+        </out>
+      </xsl:template>
+    </xsl:stylesheet>"#;
+    let ws_src = Document::parse_xml(
+        &strings,
+        br#"<doc>
+          <item>a</item>
+          <pre>   </pre>
+        </doc>"#,
+    )
+    .unwrap();
+    let s_sheet = Stylesheet::compile(
+        &Document::parse_xml(&strings, xsl_space).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        s_sheet.transform(&ws_src).unwrap().to_xml().unwrap(),
+        r#"<out doc-children="2" pre-len="3"><item>a</item></out>"#
+    );
+
+    // strip-space preserves typed exi::Value payloads
+    let mut typed_src = Document::new(&strings);
+    let root = typed_src.new_element("doc").unwrap();
+    typed_src.set_root(root).unwrap();
+    let ws = typed_src.new_text("   \n  ");
+    typed_src.append_child(root, ws).unwrap();
+    let n = typed_src.new_element("n").unwrap();
+    typed_src.append_child(root, n).unwrap();
+    let val = typed_src.new_value(exi::OwnedValue::Int(7));
+    typed_src.append_child(n, val).unwrap();
+    let out = s_sheet.transform(&typed_src).unwrap();
+    assert_eq!(
+        out.to_xml().unwrap(),
+        r#"<out doc-children="1" pre-len="0"/>"#
+    );
+}
+
+#[test]
+fn apply_imports_next_match_current_mode_and_tunnel() {
+    let strings = pool();
+    let src = Document::parse_xml(&strings, br#"<doc><item>x</item></doc>"#)
+        .unwrap();
+
+    // apply-imports
+    let base = Document::parse_xml(
+        &strings,
+        br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+          <xsl:template match="item"><b><xsl:value-of select="."/></b></xsl:template>
+        </xsl:stylesheet>"#,
+    )
+    .unwrap();
+    let main = Document::parse_xml(
+        &strings,
+        br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+          <xsl:import href="base.xsl"/>
+          <xsl:template match="/doc"><out><xsl:apply-templates select="item"/></out></xsl:template>
+          <xsl:template match="item"><wrap><xsl:apply-imports/></wrap></xsl:template>
+        </xsl:stylesheet>"#,
+    )
+    .unwrap();
+    let mut r = MemoryResolver::new();
+    r.add("base.xsl", &base);
+    let sheet = Stylesheet::compile_with(
+        &main,
+        &CompileOptions::new().with_resolver(&r).with_base_uri("main.xsl"),
+    )
+    .unwrap();
+    assert_eq!(
+        sheet.transform(&src).unwrap().to_xml().unwrap(),
+        "<out><wrap><b>x</b></wrap></out>"
+    );
+
+    // next-match
+    let xsl_nm = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+      <xsl:template match="/doc"><out><xsl:apply-templates select="item"/></out></xsl:template>
+      <xsl:template match="item" priority="1"><p1><xsl:next-match/></p1></xsl:template>
+      <xsl:template match="item" priority="2"><p2><xsl:next-match/></p2></xsl:template>
+    </xsl:stylesheet>"#;
+    let nm_sheet =
+        Stylesheet::compile(&Document::parse_xml(&strings, xsl_nm).unwrap())
+            .unwrap();
+    assert_eq!(
+        nm_sheet.transform(&src).unwrap().to_xml().unwrap(),
+        "<out><p2><p1>x</p1></p2></out>"
+    );
+
+    // mode="#current" and tunnel="yes"
+    let xsl_mt = br##"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+      <xsl:template match="/doc">
+        <out>
+          <xsl:apply-templates select="mid" mode="m">
+            <xsl:with-param name="t" select="'secret'" tunnel="yes"/>
+          </xsl:apply-templates>
+        </out>
+      </xsl:template>
+      <xsl:template match="mid" mode="m">
+        <m><xsl:apply-templates select="leaf" mode="#current"/></m>
+      </xsl:template>
+      <xsl:template match="leaf" mode="m">
+        <xsl:param name="t" tunnel="yes"/>
+        <l><xsl:value-of select="$t"/></l>
+      </xsl:template>
+    </xsl:stylesheet>"##;
+    let mt_src =
+        Document::parse_xml(&strings, br#"<doc><mid><leaf/></mid></doc>"#)
+            .unwrap();
+    let mt_sheet =
+        Stylesheet::compile(&Document::parse_xml(&strings, xsl_mt).unwrap())
+            .unwrap();
+    assert_eq!(
+        mt_sheet.transform(&mt_src).unwrap().to_xml().unwrap(),
+        "<out><m><l>secret</l></m></out>"
+    );
+}
+
+#[test]
+fn try_catch_message_hof_function_and_limits() {
+    let strings = pool();
+    let src = Document::parse_xml(&strings, br#"<r/>"#).unwrap();
+
+    // xsl:try / xsl:catch rolls back partial output and binds $err:code
+    let xsl_try = br#"<xsl:stylesheet version="4.0" exclude-result-prefixes="err" xmlns:err="http://www.w3.org/2005/xqt-errors" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+      <xsl:template match="/">
+        <out>
+          <xsl:try>
+            <partial/>
+            <xsl:value-of select="1 idiv 0"/>
+            <xsl:catch errors="err:FOAR0001">
+              <caught code="{$err:code}" desc="{$err:description}"/>
+            </xsl:catch>
+          </xsl:try>
+        </out>
+      </xsl:template>
+    </xsl:stylesheet>"#;
+    let try_sheet =
+        Stylesheet::compile(&Document::parse_xml(&strings, xsl_try).unwrap())
+            .unwrap();
+    let out_xml = try_sheet.transform(&src).unwrap().to_xml().unwrap();
+    assert!(!out_xml.contains("<partial"));
+    assert!(out_xml.contains(r#"<caught code="err:FOAR0001""#));
+
+    // xsl:message terminate="no" continues; terminate="yes" -> XTMM9000
+    let xsl_msg_ok = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+      <xsl:template match="/"><ok><xsl:message terminate="no">note</xsl:message></ok></xsl:template>
+    </xsl:stylesheet>"#;
+    assert_eq!(
+        Stylesheet::compile(
+            &Document::parse_xml(&strings, xsl_msg_ok).unwrap()
+        )
+        .unwrap()
+        .transform(&src)
+        .unwrap()
+        .to_xml()
+        .unwrap(),
+        "<ok/>"
+    );
+    let xsl_msg_die = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+      <xsl:template match="/"><ok><xsl:message terminate="yes">boom</xsl:message></ok></xsl:template>
+    </xsl:stylesheet>"#;
+    let err = Stylesheet::compile(
+        &Document::parse_xml(&strings, xsl_msg_die).unwrap(),
+    )
+    .unwrap()
+    .transform(&src)
+    .err()
+    .unwrap();
+    assert_eq!(err.code(), ErrorCode::Xtmm9000);
+    assert_eq!(err.detail(), "boom");
+
+    // xsl:function passed as first-class HOF argument
+    let xsl_hof = br#"<xsl:stylesheet version="4.0" exclude-result-prefixes="local" xmlns:local="urn:local" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+      <xsl:function name="local:sq"><xsl:param name="n"/><xsl:sequence select="$n * $n"/></xsl:function>
+      <xsl:template match="/"><out><xsl:value-of select="for-each(1 to 4, local:sq#1)" separator=","/></out></xsl:template>
+    </xsl:stylesheet>"#;
+    assert_eq!(
+        Stylesheet::compile(&Document::parse_xml(&strings, xsl_hof).unwrap())
+            .unwrap()
+            .transform(&src)
+            .unwrap()
+            .to_xml()
+            .unwrap(),
+        "<out>1,4,9,16</out>"
+    );
+
+    // Runtime limits: template recursion, xsl:function recursion,
+    // output nodes
+    let xsl_trec = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+      <xsl:template match="/"><xsl:call-template name="loop"/></xsl:template>
+      <xsl:template name="loop"><xsl:call-template name="loop"/></xsl:template>
+    </xsl:stylesheet>"#;
+    let opts = TransformOptions::new().with_max_depth(8);
+    assert_eq!(
+        Stylesheet::compile(&Document::parse_xml(&strings, xsl_trec).unwrap())
+            .unwrap()
+            .transform_with(&src, &opts)
+            .err()
+            .unwrap()
+            .code(),
+        ErrorCode::LimitExceeded
+    );
+
+    let xsl_frec = br#"<xsl:stylesheet version="4.0" xmlns:local="urn:local" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+      <xsl:function name="local:inf"><xsl:sequence select="local:inf()"/></xsl:function>
+      <xsl:template match="/"><out><xsl:value-of select="local:inf()"/></out></xsl:template>
+    </xsl:stylesheet>"#;
+    assert_eq!(
+        Stylesheet::compile(&Document::parse_xml(&strings, xsl_frec).unwrap())
+            .unwrap()
+            .transform_with(&src, &opts)
+            .err()
+            .unwrap()
+            .code(),
+        ErrorCode::LimitExceeded
+    );
+
+    let xsl_nodes = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+      <xsl:template match="/"><out><xsl:for-each select="1 to 20"><i/></xsl:for-each></out></xsl:template>
+    </xsl:stylesheet>"#;
+    let node_opts = TransformOptions::new().with_max_output_nodes(5);
+    assert_eq!(
+        Stylesheet::compile(
+            &Document::parse_xml(&strings, xsl_nodes).unwrap()
+        )
+        .unwrap()
+        .transform_with(&src, &node_opts)
+        .err()
+        .unwrap()
+        .code(),
+        ErrorCode::LimitExceeded
+    );
+}

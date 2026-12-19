@@ -20,8 +20,8 @@ use alloc::vec::Vec;
 
 use crate::xdm::{Atomic, DecimalValue, Integer};
 use crate::xpath::ast::{
-    Axis, BinaryOp, Expr, LookupKey, NameTest, NodeTest, QNameRef, Step,
-    UnaryOp,
+    Axis, BinaryOp, Expr, ItemType, LookupKey, NameTest, NodeTest, Occurrence,
+    QNameRef, SequenceType, SingleType, Step, UnaryOp,
 };
 use crate::xpath::lexer::{Token, TokenKind, tokenize};
 use crate::{Error, ErrorCode, Result};
@@ -393,7 +393,7 @@ impl Parser {
     }
 
     fn parse_intersect_except(&mut self) -> Result<Expr> {
-        let mut expr = self.parse_unary()?;
+        let mut expr = self.parse_instance_of()?;
         loop {
             let op = if self.eat_kw("intersect") {
                 BinaryOp::Intersect
@@ -402,7 +402,7 @@ impl Parser {
             } else {
                 break;
             };
-            let right = self.parse_unary()?;
+            let right = self.parse_instance_of()?;
             expr = Expr::Binary {
                 op,
                 left: Box::new(expr),
@@ -410,6 +410,133 @@ impl Parser {
             };
         }
         Ok(expr)
+    }
+
+    fn parse_instance_of(&mut self) -> Result<Expr> {
+        let expr = self.parse_treat_as()?;
+        if self.eat_kw("instance") {
+            self.expect_kw("of")?;
+            let ty = self.parse_sequence_type()?;
+            Ok(Expr::InstanceOf { expr: Box::new(expr), ty })
+        } else {
+            Ok(expr)
+        }
+    }
+
+    fn parse_treat_as(&mut self) -> Result<Expr> {
+        let expr = self.parse_castable_as()?;
+        if self.eat_kw("treat") {
+            self.expect_kw("as")?;
+            let ty = self.parse_sequence_type()?;
+            Ok(Expr::TreatAs { expr: Box::new(expr), ty })
+        } else {
+            Ok(expr)
+        }
+    }
+
+    fn parse_castable_as(&mut self) -> Result<Expr> {
+        let expr = self.parse_cast_as()?;
+        if self.eat_kw("castable") {
+            self.expect_kw("as")?;
+            let ty = self.parse_single_type()?;
+            Ok(Expr::CastableAs { expr: Box::new(expr), ty })
+        } else {
+            Ok(expr)
+        }
+    }
+
+    fn parse_cast_as(&mut self) -> Result<Expr> {
+        let expr = self.parse_unary()?;
+        if self.eat_kw("cast") {
+            self.expect_kw("as")?;
+            let ty = self.parse_single_type()?;
+            Ok(Expr::CastAs { expr: Box::new(expr), ty })
+        } else {
+            Ok(expr)
+        }
+    }
+
+    fn parse_single_type(&mut self) -> Result<SingleType> {
+        let name = self.parse_qname()?;
+        let optional = self.eat(&TokenKind::Question);
+        Ok(SingleType { name, optional })
+    }
+
+    fn parse_sequence_type(&mut self) -> Result<SequenceType> {
+        if self.is_kw("empty-sequence")
+            && self.peek_at(1) == Some(&TokenKind::LParen)
+        {
+            self.pos += 2;
+            self.expect(&TokenKind::RParen, "')'")?;
+            return Ok(SequenceType::Empty);
+        }
+        let item = self.parse_item_type()?;
+        let occurrence = if self.eat(&TokenKind::Question) {
+            Occurrence::ZeroOrOne
+        } else if self.eat(&TokenKind::Star) {
+            Occurrence::ZeroOrMore
+        } else if self.eat(&TokenKind::Plus) {
+            Occurrence::OneOrMore
+        } else {
+            Occurrence::One
+        };
+        Ok(SequenceType::Items { item, occurrence })
+    }
+
+    fn parse_item_type(&mut self) -> Result<ItemType> {
+        if self.is_kw("item") && self.peek_at(1) == Some(&TokenKind::LParen) {
+            self.pos += 2;
+            self.expect(&TokenKind::RParen, "')'")?;
+            return Ok(ItemType::AnyItem);
+        }
+        if self.is_kind_test_ahead() {
+            return Ok(ItemType::Node(self.parse_kind_test()?));
+        }
+        if self.is_kw("function")
+            && self.peek_at(1) == Some(&TokenKind::LParen)
+        {
+            self.pos += 2;
+            if self.eat(&TokenKind::Star) {
+                self.expect(&TokenKind::RParen, "')'")?;
+                return Ok(ItemType::AnyFunction);
+            }
+            let mut params = Vec::new();
+            if !self.eat(&TokenKind::RParen) {
+                loop {
+                    params.push(self.parse_sequence_type()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RParen, "')'")?;
+            }
+            self.expect_kw("as")?;
+            let ret = self.parse_sequence_type()?;
+            return Ok(ItemType::Function { params, ret: Box::new(ret) });
+        }
+        if self.is_kw("map") && self.peek_at(1) == Some(&TokenKind::LParen) {
+            self.pos += 2;
+            if self.eat(&TokenKind::Star) {
+                self.expect(&TokenKind::RParen, "')'")?;
+                return Ok(ItemType::AnyMap);
+            }
+            let key = self.parse_qname()?;
+            self.expect(&TokenKind::Comma, "','")?;
+            let value = self.parse_sequence_type()?;
+            self.expect(&TokenKind::RParen, "')'")?;
+            return Ok(ItemType::Map { key, value: Box::new(value) });
+        }
+        if self.is_kw("array") && self.peek_at(1) == Some(&TokenKind::LParen) {
+            self.pos += 2;
+            if self.eat(&TokenKind::Star) {
+                self.expect(&TokenKind::RParen, "')'")?;
+                return Ok(ItemType::AnyArray);
+            }
+            let member = self.parse_sequence_type()?;
+            self.expect(&TokenKind::RParen, "')'")?;
+            return Ok(ItemType::Array(Box::new(member)));
+        }
+        Ok(ItemType::Atomic(self.parse_qname()?))
     }
 
     fn parse_unary(&mut self) -> Result<Expr> {
@@ -433,9 +560,20 @@ impl Parser {
     fn parse_arrow(&mut self) -> Result<Expr> {
         let mut expr = self.parse_simple_map()?;
         while self.eat(&TokenKind::Arrow) {
-            let name = self.parse_qname()?;
-            let args = self.parse_arg_list()?;
-            expr = Expr::Arrow { base: Box::new(expr), name, args };
+            if self.eat(&TokenKind::Dollar) {
+                let var = self.parse_qname()?;
+                let raw_args = self.parse_opt_arg_list()?;
+                let mut args = vec![Some(expr)];
+                args.extend(raw_args);
+                expr = Expr::DynamicCall {
+                    callee: Box::new(Expr::VarRef(var)),
+                    args,
+                };
+            } else {
+                let name = self.parse_qname()?;
+                let args = self.parse_arg_list()?;
+                expr = Expr::Arrow { base: Box::new(expr), name, args };
+            }
         }
         Ok(expr)
     }
@@ -550,6 +688,8 @@ impl Parser {
             self.is_kw("map") && self.peek_at(1) == Some(&TokenKind::LBrace);
         let is_array_ctor =
             self.is_kw("array") && self.peek_at(1) == Some(&TokenKind::LBrace);
+        let is_inline_fn = self.is_kw("function")
+            && self.peek_at(1) == Some(&TokenKind::LParen);
 
         match self.peek_kind() {
             Some(TokenKind::Dot) => {
@@ -573,6 +713,10 @@ impl Parser {
                 let a = self.parse_curly_array()?;
                 self.parse_postfix_tail(a)
             }
+            _ if is_inline_fn => {
+                let f = self.parse_inline_function()?;
+                self.parse_postfix_tail(f)
+            }
             Some(
                 TokenKind::StringLit(_)
                 | TokenKind::IntLit(_)
@@ -589,7 +733,9 @@ impl Parser {
                 | TokenKind::PrefixedName { .. }
                 | TokenKind::BracedName { .. },
             ) => {
-                if self.peek_at(1) == Some(&TokenKind::LParen) {
+                if self.peek_at(1) == Some(&TokenKind::LParen)
+                    || self.peek_at(1) == Some(&TokenKind::Hash)
+                {
                     let base = self.parse_primary()?;
                     self.parse_postfix_tail(base)
                 } else {
@@ -622,6 +768,9 @@ impl Parser {
             } else if self.eat(&TokenKind::Question) {
                 let key = self.parse_lookup_key()?;
                 expr = Expr::Lookup { base: Box::new(expr), key };
+            } else if self.peek_kind() == Some(&TokenKind::LParen) {
+                let args = self.parse_opt_arg_list()?;
+                expr = Expr::DynamicCall { callee: Box::new(expr), args };
             } else {
                 break;
             }
@@ -741,30 +890,111 @@ impl Parser {
                 Ok(inner)
             }
             Some(TokenKind::Name(n)) => {
-                let args = self.parse_arg_list()?;
-                Ok(Expr::FunctionCall {
-                    name: QNameRef::Prefixed { prefix: None, local: n },
-                    args,
+                self.parse_named_call_or_ref(QNameRef::Prefixed {
+                    prefix: None,
+                    local: n,
                 })
             }
-            Some(TokenKind::PrefixedName { prefix, local }) => {
-                let args = self.parse_arg_list()?;
-                Ok(Expr::FunctionCall {
-                    name: QNameRef::Prefixed { prefix: Some(prefix), local },
-                    args,
-                })
-            }
+            Some(TokenKind::PrefixedName { prefix, local }) => self
+                .parse_named_call_or_ref(QNameRef::Prefixed {
+                    prefix: Some(prefix),
+                    local,
+                }),
             Some(TokenKind::BracedName { uri, local }) => {
-                let args = self.parse_arg_list()?;
-                Ok(Expr::FunctionCall {
-                    name: QNameRef::Braced { uri, local },
-                    args,
-                })
+                self.parse_named_call_or_ref(QNameRef::Braced { uri, local })
             }
             other => Err(self.err(&format!(
                 "expected primary expression, found {other:?}"
             ))),
         }
+    }
+
+    fn parse_inline_function(&mut self) -> Result<Expr> {
+        self.expect_kw("function")?;
+        self.expect(&TokenKind::LParen, "'('")?;
+        let mut params = Vec::new();
+        if !self.eat(&TokenKind::RParen) {
+            loop {
+                self.expect(&TokenKind::Dollar, "'$'")?;
+                let name = self.parse_qname()?;
+                let ty = if self.eat_kw("as") {
+                    Some(self.parse_sequence_type()?)
+                } else {
+                    None
+                };
+                params.push((name, ty));
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RParen, "')'")?;
+        }
+        let ret = if self.eat_kw("as") {
+            Some(self.parse_sequence_type()?)
+        } else {
+            None
+        };
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        let body = if self.eat(&TokenKind::RBrace) {
+            Expr::Sequence(Vec::new())
+        } else {
+            let inner = self.parse_expr()?;
+            self.expect(&TokenKind::RBrace, "'}'")?;
+            inner
+        };
+        Ok(Expr::InlineFunction { params, ret, body: Box::new(body) })
+    }
+
+    fn parse_named_call_or_ref(&mut self, name: QNameRef) -> Result<Expr> {
+        if self.eat(&TokenKind::Hash) {
+            let Some(Token { kind: TokenKind::IntLit(s), .. }) = self.bump()
+            else {
+                return Err(self.err("expected integer arity after '#'"));
+            };
+            let arity = s.parse::<usize>().map_err(|_| {
+                self.err(&format!("invalid function arity: {s}"))
+            })?;
+            return Ok(Expr::NamedFunctionRef { name, arity });
+        }
+        let args = self.parse_opt_arg_list()?;
+        if args.iter().any(Option::is_none) {
+            let arity = args.len();
+            Ok(Expr::DynamicCall {
+                callee: Box::new(Expr::NamedFunctionRef { name, arity }),
+                args,
+            })
+        } else {
+            Ok(Expr::FunctionCall {
+                name,
+                args: args.into_iter().flatten().collect(),
+            })
+        }
+    }
+
+    fn parse_opt_arg_list(&mut self) -> Result<Vec<Option<Expr>>> {
+        self.expect(&TokenKind::LParen, "'('")?;
+        if self.eat(&TokenKind::RParen) {
+            return Ok(Vec::new());
+        }
+        let mut args = Vec::new();
+        loop {
+            if self.peek_kind() == Some(&TokenKind::Question)
+                && matches!(
+                    self.peek_at(1),
+                    Some(TokenKind::Comma | TokenKind::RParen)
+                )
+            {
+                self.pos += 1;
+                args.push(None);
+            } else {
+                args.push(Some(self.parse_expr_single()?));
+            }
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen, "')'")?;
+        Ok(args)
     }
 
     fn parse_arg_list(&mut self) -> Result<Vec<Expr>> {

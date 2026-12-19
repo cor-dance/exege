@@ -42,8 +42,8 @@ pub mod pattern;
 
 pub use avt::{TemplatePart, ValueTemplate};
 pub use compile::{
-    CompileOptions, FunctionDecl, GroupSpec, Instruction, KeyDecl,
-    MemoryResolver, ModeName, ModuleResolver, NumberLevel, ParamDecl,
+    CatchClause, CompileOptions, FunctionDecl, GroupSpec, Instruction,
+    KeyDecl, MemoryResolver, ModeName, ModuleResolver, NumberLevel, ParamDecl,
     ResolvedModule, SortKey, Stylesheet, Template, VarValue, XSL_NS,
 };
 pub use eval::TransformOptions;

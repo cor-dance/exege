@@ -37,12 +37,13 @@ use exi::OwnedName;
 use exi::dom::{Document, NodeId};
 
 use crate::xdm::{
-    Atomic, AtomizationMode, DecimalValue, DocId, DocSet, Integer, Item, Node,
-    Sequence, TreeView, XdmArray, XdmMap, XdmNodeKind,
+    Atomic, AtomicType, AtomizationMode, DecimalValue, DocId, DocSet, Integer,
+    Item, Node, Sequence, TreeView, XdmArray, XdmFunction, XdmMap,
+    XdmNodeKind,
 };
 use crate::xpath::ast::{
-    Axis, BinaryOp, Expr, LookupKey, NameTest, NodeTest, QNameRef, Step,
-    UnaryOp,
+    Axis, BinaryOp, Expr, ItemType, LookupKey, NameTest, NodeTest, Occurrence,
+    QNameRef, SequenceType, SingleType, Step, UnaryOp,
 };
 use crate::xpath::parser::parse;
 use crate::{Error, ErrorCode, Result};
@@ -280,6 +281,9 @@ impl StaticContext {
 /// assert_eq!(seq.first().unwrap().as_atomic().unwrap().to_xpath_string(), "15");
 /// # Ok::<(), Box<dyn core::error::Error>>(())
 /// ```
+const DEFAULT_MAX_CALL_DEPTH: usize = 256;
+const DEFAULT_MAX_SEQUENCE_LEN: usize = 1_000_000;
+
 #[derive(Clone)]
 pub struct DynamicContext<'d, 'g> {
     docs: DocSet<'d, 'g>,
@@ -292,6 +296,9 @@ pub struct DynamicContext<'d, 'g> {
     vars: Vec<(OwnedName, Sequence)>,
     static_ctx: StaticContext,
     atomization: AtomizationMode,
+    call_depth: usize,
+    max_call_depth: usize,
+    max_sequence_len: usize,
 }
 
 impl<'d, 'g> DynamicContext<'d, 'g> {
@@ -315,6 +322,9 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
             vars: Vec::new(),
             static_ctx: StaticContext::new(),
             atomization: AtomizationMode::Untyped,
+            call_depth: 0,
+            max_call_depth: DEFAULT_MAX_CALL_DEPTH,
+            max_sequence_len: DEFAULT_MAX_SEQUENCE_LEN,
         }
     }
 
@@ -345,6 +355,9 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
             vars: Vec::new(),
             static_ctx: StaticContext::new(),
             atomization: AtomizationMode::Untyped,
+            call_depth: 0,
+            max_call_depth: DEFAULT_MAX_CALL_DEPTH,
+            max_sequence_len: DEFAULT_MAX_SEQUENCE_LEN,
         }
     }
 
@@ -498,6 +511,65 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
         self.atomization
     }
 
+    /// Sets the maximum dynamic function call depth.
+    ///
+    /// ```
+    /// use exege::xdm::DocSet;
+    /// use exege::xpath::DynamicContext;
+    /// let ctx = DynamicContext::new(DocSet::new()).with_max_call_depth(32);
+    /// assert_eq!(ctx.max_call_depth(), 32);
+    /// ```
+    pub fn with_max_call_depth(mut self, max: usize) -> Self {
+        self.max_call_depth = max;
+        self
+    }
+
+    /// Sets the maximum sequence length allowed for range expressions.
+    ///
+    /// ```
+    /// use exege::xdm::DocSet;
+    /// use exege::xpath::DynamicContext;
+    /// let ctx = DynamicContext::new(DocSet::new()).with_max_sequence_len(100);
+    /// assert_eq!(ctx.max_sequence_len(), 100);
+    /// ```
+    pub fn with_max_sequence_len(mut self, max: usize) -> Self {
+        self.max_sequence_len = max;
+        self
+    }
+
+    /// Returns the configured maximum dynamic call depth.
+    ///
+    /// ```
+    /// use exege::xdm::DocSet;
+    /// use exege::xpath::DynamicContext;
+    /// assert_eq!(DynamicContext::new(DocSet::new()).max_call_depth(), 256);
+    /// ```
+    pub fn max_call_depth(&self) -> usize {
+        self.max_call_depth
+    }
+
+    /// Returns the configured maximum sequence length.
+    ///
+    /// ```
+    /// use exege::xdm::DocSet;
+    /// use exege::xpath::DynamicContext;
+    /// assert_eq!(DynamicContext::new(DocSet::new()).max_sequence_len(), 1_000_000);
+    /// ```
+    pub fn max_sequence_len(&self) -> usize {
+        self.max_sequence_len
+    }
+
+    /// Returns the current dynamic call depth.
+    ///
+    /// ```
+    /// use exege::xdm::DocSet;
+    /// use exege::xpath::DynamicContext;
+    /// assert_eq!(DynamicContext::new(DocSet::new()).call_depth(), 0);
+    /// ```
+    pub fn call_depth(&self) -> usize {
+        self.call_depth
+    }
+
     /// Returns the [`StaticContext`].
     ///
     /// ```
@@ -512,6 +584,35 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
     #[cfg_attr(not(feature = "xslt"), allow(dead_code))]
     pub(crate) fn clear_vars(&mut self) {
         self.vars.clear();
+    }
+
+    #[cfg_attr(not(feature = "xslt"), allow(dead_code))]
+    pub(crate) fn docs(&self) -> &DocSet<'d, 'g> {
+        &self.docs
+    }
+
+    #[cfg_attr(not(feature = "xslt"), allow(dead_code))]
+    pub(crate) fn docs_mut(&mut self) -> &mut DocSet<'d, 'g> {
+        &mut self.docs
+    }
+
+    #[cfg_attr(not(feature = "xslt"), allow(dead_code))]
+    pub(crate) fn with_call_depth(mut self, depth: usize) -> Self {
+        self.call_depth = depth;
+        self
+    }
+
+    pub(crate) fn enter_call(&self) -> Result<Self> {
+        let next = self.call_depth.saturating_add(1);
+        if next > self.max_call_depth {
+            return Err(Error::new(
+                ErrorCode::LimitExceeded,
+                format!("maximum call depth {} exceeded", self.max_call_depth),
+            ));
+        }
+        let mut c = self.clone();
+        c.call_depth = next;
+        Ok(c)
     }
 
     pub(crate) fn with_focus(
@@ -559,7 +660,7 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
         }
     }
 
-    pub(crate) fn view(&self, doc: DocId) -> Result<TreeView<'d, 'g>> {
+    pub(crate) fn view(&self, doc: DocId) -> Result<TreeView<'_, 'g>> {
         self.docs.get(doc).ok_or_else(|| {
             Error::new(ErrorCode::Xpty0004, "unknown document id")
         })
@@ -572,10 +673,12 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
                 let view = self.view(n.doc_id())?;
                 Ok(view.node_string_value(n).unwrap_or_default())
             }
-            Item::Map(_) | Item::Array(_) => Err(Error::new(
-                ErrorCode::Foty0014,
-                "function item has no string value",
-            )),
+            Item::Map(_) | Item::Array(_) | Item::Function(_) => {
+                Err(Error::new(
+                    ErrorCode::Foty0014,
+                    "function item has no string value",
+                ))
+            }
         }
     }
 
@@ -588,10 +691,12 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
             Item::Node(Node::Namespace(ns)) => {
                 Atomic::untyped(ns.uri()).to_f64()
             }
-            Item::Map(_) | Item::Array(_) => Err(Error::new(
-                ErrorCode::Foty0013,
-                "cannot convert function item to number",
-            )),
+            Item::Map(_) | Item::Array(_) | Item::Function(_) => {
+                Err(Error::new(
+                    ErrorCode::Foty0013,
+                    "cannot convert function item to number",
+                ))
+            }
         }
     }
 }
@@ -786,6 +891,432 @@ fn eval_expr(
             all_args.extend(args.iter().cloned());
             eval_call(name, &all_args, ctx, host)
         }
+        Expr::InstanceOf { expr, ty } => {
+            let seq = eval_expr(expr, ctx, host)?;
+            let ok = matches_sequence_type(&seq, ty, ctx)?;
+            Ok(Sequence::from(Atomic::boolean(ok)))
+        }
+        Expr::TreatAs { expr, ty } => {
+            let seq = eval_expr(expr, ctx, host)?;
+            if matches_sequence_type(&seq, ty, ctx)? {
+                Ok(seq)
+            } else {
+                Err(Error::new(
+                    ErrorCode::Xpdy0050,
+                    "value does not match required sequence type",
+                ))
+            }
+        }
+        Expr::CastableAs { expr, ty } => {
+            let seq = eval_expr(expr, ctx, host)?;
+            Ok(Sequence::from(Atomic::boolean(
+                eval_cast_single(&seq, ty, ctx).is_ok(),
+            )))
+        }
+        Expr::CastAs { expr, ty } => {
+            let seq = eval_expr(expr, ctx, host)?;
+            eval_cast_single(&seq, ty, ctx)
+        }
+        Expr::NamedFunctionRef { name, arity } => {
+            let qn = ctx.static_ctx.resolve_function_name(name)?;
+            let f = XdmFunction::new(
+                Some(qn.clone()),
+                *arity,
+                Callable::Named {
+                    name: qn,
+                    arity: *arity,
+                    static_ctx: ctx.static_ctx.clone(),
+                },
+            );
+            Ok(Sequence::one(Item::Function(f)))
+        }
+        Expr::InlineFunction { params, ret, body } => {
+            let mut resolved = Vec::with_capacity(params.len());
+            for (q, ty) in params {
+                resolved
+                    .push((ctx.static_ctx.resolve_var_name(q)?, ty.clone()));
+            }
+            let arity = resolved.len();
+            let f = XdmFunction::new(
+                None,
+                arity,
+                Callable::Inline {
+                    params: resolved,
+                    ret: ret.clone(),
+                    body: body.as_ref().clone(),
+                    closure_vars: ctx.vars.clone(),
+                    static_ctx: ctx.static_ctx.clone(),
+                },
+            );
+            Ok(Sequence::one(Item::Function(f)))
+        }
+        Expr::DynamicCall { callee, args } => {
+            let target_seq = eval_expr(callee, ctx, host)?;
+            if target_seq.len() != 1 {
+                return Err(Error::new(
+                    ErrorCode::Xpty0004,
+                    "dynamic call target must be a single function item",
+                ));
+            }
+            let target = target_seq.first().unwrap().clone();
+            let has_placeholder = args.iter().any(Option::is_none);
+            if has_placeholder {
+                let mut bound = Vec::with_capacity(args.len());
+                let mut open = 0usize;
+                for a in args {
+                    match a {
+                        Some(e) => bound.push(Some(eval_expr(e, ctx, host)?)),
+                        None => {
+                            open += 1;
+                            bound.push(None);
+                        }
+                    }
+                }
+                let f = XdmFunction::new(
+                    None,
+                    open,
+                    Callable::Partial { target, bound },
+                );
+                Ok(Sequence::one(Item::Function(f)))
+            } else {
+                let mut vals = Vec::with_capacity(args.len());
+                for e in args.iter().flatten() {
+                    vals.push(eval_expr(e, ctx, host)?);
+                }
+                eval_call_item(&target, &vals, ctx, host)
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Callable {
+    Inline {
+        params: Vec<(OwnedName, Option<SequenceType>)>,
+        ret: Option<SequenceType>,
+        body: Expr,
+        closure_vars: Vec<(OwnedName, Sequence)>,
+        static_ctx: StaticContext,
+    },
+    Named {
+        name: OwnedName,
+        arity: usize,
+        static_ctx: StaticContext,
+    },
+    Partial {
+        target: Item,
+        bound: Vec<Option<Sequence>>,
+    },
+}
+
+fn item_function_arity(item: &Item) -> Result<usize> {
+    match item {
+        Item::Function(f) => Ok(f.arity()),
+        Item::Map(_) | Item::Array(_) => Ok(1),
+        _ => Err(Error::new(ErrorCode::Xpty0004, "expected function item")),
+    }
+}
+
+fn eval_call_item(
+    callee: &Item,
+    args: &[Sequence],
+    ctx: &DynamicContext<'_, '_>,
+    host: Option<&dyn HostFunctions>,
+) -> Result<Sequence> {
+    let call_ctx = ctx.enter_call()?;
+    match callee {
+        Item::Map(m) => {
+            if args.len() != 1 {
+                return Err(Error::new(
+                    ErrorCode::Xpty0004,
+                    "map invocation expects 1 argument",
+                ));
+            }
+            let key = single_atomic(&args[0], &call_ctx)?;
+            Ok(m.get(&key).cloned().unwrap_or_default())
+        }
+        Item::Array(a) => {
+            if args.len() != 1 {
+                return Err(Error::new(
+                    ErrorCode::Xpty0004,
+                    "array invocation expects 1 argument",
+                ));
+            }
+            let idx = single_atomic(&args[0], &call_ctx)?.to_f64()? as i64;
+            array_get_1based(a, idx)
+        }
+        Item::Function(f) => {
+            let Some(callable) = f.downcast_ref::<Callable>() else {
+                return Err(Error::new(
+                    ErrorCode::Xpty0004,
+                    "unsupported function item payload",
+                ));
+            };
+            match callable {
+                Callable::Inline {
+                    params,
+                    ret,
+                    body,
+                    closure_vars,
+                    static_ctx,
+                } => {
+                    if args.len() != params.len() {
+                        return Err(Error::new(
+                            ErrorCode::Xpty0004,
+                            format!(
+                                "expected {} arguments, got {}",
+                                params.len(),
+                                args.len()
+                            ),
+                        ));
+                    }
+                    let mut inner = call_ctx.clone();
+                    inner.static_ctx = static_ctx.clone();
+                    inner.vars = closure_vars.clone();
+                    for ((pname, pty), arg) in params.iter().zip(args.iter()) {
+                        if let Some(ty) = pty
+                            && !matches_sequence_type(arg, ty, &inner)?
+                        {
+                            return Err(Error::new(
+                                ErrorCode::Xpty0004,
+                                format!(
+                                    "argument for ${} does not match type",
+                                    pname.as_name().local_name()
+                                ),
+                            ));
+                        }
+                        inner.bind_var(pname.clone(), arg.clone());
+                    }
+                    let res = eval_expr(body, &inner, host)?;
+                    if let Some(rty) = ret
+                        && !matches_sequence_type(&res, rty, &inner)?
+                    {
+                        return Err(Error::new(
+                            ErrorCode::Xpty0004,
+                            "function return value does not match type",
+                        ));
+                    }
+                    Ok(res)
+                }
+                Callable::Named { name, arity, static_ctx } => {
+                    if args.len() != *arity {
+                        return Err(Error::new(
+                            ErrorCode::Xpty0004,
+                            format!(
+                                "expected {arity} arguments, got {}",
+                                args.len()
+                            ),
+                        ));
+                    }
+                    let mut inner = call_ctx.clone();
+                    inner.static_ctx = static_ctx.clone();
+                    eval_resolved_call(name, args, &inner, host)
+                }
+                Callable::Partial { target, bound } => {
+                    let expected =
+                        bound.iter().filter(|s| s.is_none()).count();
+                    if args.len() != expected {
+                        return Err(Error::new(
+                            ErrorCode::Xpty0004,
+                            format!(
+                                "expected {expected} arguments, got {}",
+                                args.len()
+                            ),
+                        ));
+                    }
+                    let mut arg_iter = args.iter();
+                    let mut full = Vec::with_capacity(bound.len());
+                    for slot in bound {
+                        match slot {
+                            Some(v) => full.push(v.clone()),
+                            None => {
+                                full.push(arg_iter.next().unwrap().clone())
+                            }
+                        }
+                    }
+                    eval_call_item(target, &full, &call_ctx, host)
+                }
+            }
+        }
+        _ => Err(Error::new(
+            ErrorCode::Xpty0004,
+            "expression does not evaluate to a function item",
+        )),
+    }
+}
+
+fn eval_cast_single(
+    seq: &Sequence,
+    ty: &SingleType,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Sequence> {
+    if seq.is_empty() {
+        if ty.optional {
+            return Ok(Sequence::empty());
+        }
+        return Err(Error::new(
+            ErrorCode::Xpty0004,
+            "empty sequence cannot be cast to non-optional type",
+        ));
+    }
+    let qn = ctx.static_ctx.resolve_element_name(&ty.name)?;
+    if qn.as_name().uri() != XS_NS {
+        return Err(Error::new(
+            ErrorCode::Xpst0003,
+            format!("unknown cast target type {}", qn.as_name().local_name()),
+        ));
+    }
+    eval_xs_cast(qn.as_name().local_name(), core::slice::from_ref(seq), ctx)
+}
+
+fn matches_sequence_type(
+    seq: &Sequence,
+    ty: &SequenceType,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<bool> {
+    match ty {
+        SequenceType::Empty => Ok(seq.is_empty()),
+        SequenceType::Items { item, occurrence } => {
+            let count = seq.len();
+            let count_ok = match occurrence {
+                Occurrence::One => count == 1,
+                Occurrence::ZeroOrOne => count <= 1,
+                Occurrence::ZeroOrMore => true,
+                Occurrence::OneOrMore => count >= 1,
+            };
+            if !count_ok {
+                return Ok(false);
+            }
+            for it in seq.iter() {
+                if !matches_item_type(it, item, ctx)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+    }
+}
+
+fn matches_item_type(
+    it: &Item,
+    ty: &ItemType,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<bool> {
+    match ty {
+        ItemType::AnyItem => Ok(true),
+        ItemType::Node(nt) => {
+            let Item::Node(n) = it else {
+                return Ok(false);
+            };
+            let view = ctx.view(n.doc_id())?;
+            Ok(match_node_test(Axis::Child, nt, n, &view, &ctx.static_ctx))
+        }
+        ItemType::Atomic(q) => {
+            let Item::Atomic(a) = it else {
+                return Ok(false);
+            };
+            let qn = ctx.static_ctx.resolve_element_name(q)?;
+            Ok(matches_atomic_type(
+                a,
+                qn.as_name().uri(),
+                qn.as_name().local_name(),
+            ))
+        }
+        ItemType::AnyFunction => {
+            Ok(matches!(it, Item::Function(_) | Item::Map(_) | Item::Array(_)))
+        }
+        ItemType::Function { params, .. } => match it {
+            Item::Function(f) => Ok(f.arity() == params.len()),
+            Item::Map(_) | Item::Array(_) => Ok(params.len() == 1),
+            _ => Ok(false),
+        },
+        ItemType::AnyMap => Ok(matches!(it, Item::Map(_))),
+        ItemType::Map { key, value } => {
+            let Item::Map(m) = it else {
+                return Ok(false);
+            };
+            let kqn = ctx.static_ctx.resolve_element_name(key)?;
+            for (k, v) in m.entries() {
+                if !matches_atomic_type(
+                    k,
+                    kqn.as_name().uri(),
+                    kqn.as_name().local_name(),
+                ) {
+                    return Ok(false);
+                }
+                if !matches_sequence_type(v, value, ctx)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        ItemType::AnyArray => Ok(matches!(it, Item::Array(_))),
+        ItemType::Array(member_ty) => {
+            let Item::Array(a) = it else {
+                return Ok(false);
+            };
+            for m in a.members() {
+                if !matches_sequence_type(m, member_ty, ctx)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+    }
+}
+
+fn matches_atomic_type(atom: &Atomic, uri: &str, local: &str) -> bool {
+    if uri != XS_NS {
+        return false;
+    }
+    let ty = atom.atomic_type();
+    match local {
+        "anyAtomicType" => true,
+        "numeric" => ty.is_numeric(),
+        "decimal" => matches!(ty, AtomicType::Integer | AtomicType::Decimal),
+        "integer" => ty == AtomicType::Integer,
+        "nonNegativeInteger" => {
+            matches!(atom, Atomic::Integer(Integer::Small(i)) if *i >= 0)
+        }
+        "positiveInteger" => {
+            matches!(atom, Atomic::Integer(Integer::Small(i)) if *i >= 1)
+        }
+        "nonPositiveInteger" => {
+            matches!(atom, Atomic::Integer(Integer::Small(i)) if *i <= 0)
+        }
+        "negativeInteger" => {
+            matches!(atom, Atomic::Integer(Integer::Small(i)) if *i <= -1)
+        }
+        "long" => matches!(atom, Atomic::Integer(Integer::Small(_))),
+        "int" => {
+            matches!(atom, Atomic::Integer(Integer::Small(i)) if i32::try_from(*i).is_ok())
+        }
+        "short" => {
+            matches!(atom, Atomic::Integer(Integer::Small(i)) if i16::try_from(*i).is_ok())
+        }
+        "byte" => {
+            matches!(atom, Atomic::Integer(Integer::Small(i)) if i8::try_from(*i).is_ok())
+        }
+        "unsignedLong" => {
+            matches!(atom, Atomic::Integer(Integer::Small(i)) if *i >= 0)
+        }
+        "unsignedInt" => {
+            matches!(atom, Atomic::Integer(Integer::Small(i)) if u32::try_from(*i).is_ok())
+        }
+        "unsignedShort" => {
+            matches!(atom, Atomic::Integer(Integer::Small(i)) if u16::try_from(*i).is_ok())
+        }
+        "unsignedByte" => {
+            matches!(atom, Atomic::Integer(Integer::Small(i)) if u8::try_from(*i).is_ok())
+        }
+        "duration" => matches!(
+            ty,
+            AtomicType::Duration
+                | AtomicType::YearMonthDuration
+                | AtomicType::DayTimeDuration
+        ),
+        "string" | "normalizedString" | "token" => ty == AtomicType::String,
+        _ => ty.local_name() == local,
     }
 }
 
@@ -1329,6 +1860,16 @@ fn eval_binary(
             if start > end {
                 return Ok(Sequence::empty());
             }
+            let len = end.saturating_sub(start).saturating_add(1);
+            if len < 0 || (len as usize) > ctx.max_sequence_len {
+                return Err(Error::new(
+                    ErrorCode::LimitExceeded,
+                    format!(
+                        "range length {len} exceeds limit {}",
+                        ctx.max_sequence_len
+                    ),
+                ));
+            }
             Ok((start..=end).map(|i| Item::from(Atomic::integer(i))).collect())
         }
         BinaryOp::Union | BinaryOp::Intersect | BinaryOp::Except => {
@@ -1674,25 +2215,34 @@ fn eval_call(
     host: Option<&dyn HostFunctions>,
 ) -> Result<Sequence> {
     let qn = ctx.static_ctx.resolve_function_name(name)?;
-    let uri = qn.as_name().uri();
-    let local = qn.as_name().local_name();
     let mut vals = Vec::with_capacity(args.len());
     for a in args {
         vals.push(eval_expr(a, ctx, host)?);
     }
+    eval_resolved_call(&qn, &vals, ctx, host)
+}
+
+fn eval_resolved_call(
+    qn: &OwnedName,
+    vals: &[Sequence],
+    ctx: &DynamicContext<'_, '_>,
+    host: Option<&dyn HostFunctions>,
+) -> Result<Sequence> {
+    let uri = qn.as_name().uri();
+    let local = qn.as_name().local_name();
 
     if uri == XS_NS {
-        return eval_xs_cast(local, &vals, ctx);
+        return eval_xs_cast(local, vals, ctx);
     }
     if uri == MAP_NS {
-        return eval_map_fn(local, &vals, ctx);
+        return eval_map_fn(local, vals, ctx, host);
     }
     if uri == ARRAY_NS {
-        return eval_array_fn(local, &vals, ctx);
+        return eval_array_fn(local, vals, ctx, host);
     }
     if uri != FN_NS {
         if let Some(h) = host
-            && let Some(res) = h.call(&qn, &vals, ctx)
+            && let Some(res) = h.call(qn, vals, ctx)
         {
             return res;
         }
@@ -1702,7 +2252,7 @@ fn eval_call(
         ));
     }
 
-    match (local, vals.as_slice()) {
+    match (local, vals) {
         ("position", []) => {
             Ok(Sequence::from(Atomic::integer(ctx.position as i64)))
         }
@@ -2012,9 +2562,242 @@ fn eval_call(
             .clone()
             .map(Sequence::from)
             .unwrap_or_default()),
+        ("distinct-values", [arg]) => {
+            let atoms = ctx.docs.atomize_sequence(arg, ctx.atomization)?;
+            let mut out: Vec<Atomic> = Vec::new();
+            for a in atoms {
+                if !out.iter().any(|existing| existing.same_key(&a)) {
+                    out.push(a);
+                }
+            }
+            Ok(out.into_iter().map(Item::Atomic).collect())
+        }
+        ("index-of", [seq, search]) => {
+            let target = single_atomic(search, ctx)?;
+            let mut out = Sequence::empty();
+            for (idx, item) in seq.iter().enumerate() {
+                let atoms = ctx.docs.atomize_item(item, ctx.atomization)?;
+                if atoms.iter().any(|a| a.same_key(&target)) {
+                    out.push(Item::from(Atomic::integer((idx + 1) as i64)));
+                }
+            }
+            Ok(out)
+        }
+        ("deep-equal", [a, b]) => {
+            let ok = deep_equal_seq(a, b, ctx)?;
+            Ok(Sequence::from(Atomic::boolean(ok)))
+        }
+        ("insert-before", [target, pos, inserts]) => {
+            let p = single_atomic(pos, ctx)?.to_f64()? as i64;
+            let idx =
+                if p <= 1 { 0 } else { ((p - 1) as usize).min(target.len()) };
+            let mut items: Vec<Item> = target.iter().cloned().collect();
+            let ins: Vec<Item> = inserts.iter().cloned().collect();
+            items.splice(idx..idx, ins);
+            Ok(items.into_iter().collect())
+        }
+        ("remove", [target, pos]) => {
+            let p = single_atomic(pos, ctx)?.to_f64()? as i64;
+            if p < 1 || (p as usize) > target.len() {
+                return Ok(target.clone());
+            }
+            let drop_idx = (p - 1) as usize;
+            Ok(target
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != drop_idx)
+                .map(|(_, item)| item.clone())
+                .collect())
+        }
+        ("zero-or-one", [arg]) => {
+            if arg.len() > 1 {
+                return Err(Error::new(
+                    ErrorCode::Forg0003,
+                    "fn:zero-or-one called with a sequence of more than one item",
+                ));
+            }
+            Ok(arg.clone())
+        }
+        ("one-or-more", [arg]) => {
+            if arg.is_empty() {
+                return Err(Error::new(
+                    ErrorCode::Forg0004,
+                    "fn:one-or-more called with an empty sequence",
+                ));
+            }
+            Ok(arg.clone())
+        }
+        ("exactly-one", [arg]) => {
+            if arg.len() != 1 {
+                return Err(Error::new(
+                    ErrorCode::Forg0005,
+                    "fn:exactly-one called with a sequence whose length is not 1",
+                ));
+            }
+            Ok(arg.clone())
+        }
+        ("codepoints-to-string", [arg]) => {
+            let mut s = String::new();
+            for item in arg.iter() {
+                let cp = ctx.item_f64(item)? as i64;
+                let ch = u32::try_from(cp)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::Foca0002,
+                            format!("invalid Unicode codepoint: {cp}"),
+                        )
+                    })?;
+                s.push(ch);
+            }
+            Ok(Sequence::from(Atomic::string(&s)))
+        }
+        ("string-to-codepoints", [arg]) => {
+            let s = opt_string(arg, ctx)?;
+            Ok(s.chars()
+                .map(|c| Item::from(Atomic::integer(c as u32 as i64)))
+                .collect())
+        }
+        ("compare", [a, b]) => {
+            if a.is_empty() || b.is_empty() {
+                return Ok(Sequence::empty());
+            }
+            let sa = ctx.item_string(a.first().unwrap())?;
+            let sb = ctx.item_string(b.first().unwrap())?;
+            let ord = match sa.cmp(&sb) {
+                Ordering::Less => -1,
+                Ordering::Equal => 0,
+                Ordering::Greater => 1,
+            };
+            Ok(Sequence::from(Atomic::integer(ord)))
+        }
+        ("format-number", [val, pic]) => {
+            let picture = single_atomic(pic, ctx)?.to_xpath_string();
+            let num = if val.is_empty() {
+                f64::NAN
+            } else {
+                ctx.item_f64(val.first().unwrap())?
+            };
+            Ok(Sequence::from(Atomic::string(&format_number_xpath(
+                num, &picture,
+            ))))
+        }
+        ("function-arity", [f]) => {
+            let item = single_item(f)?;
+            Ok(Sequence::from(Atomic::integer(
+                item_function_arity(item)? as i64
+            )))
+        }
+        ("function-name", [f]) => {
+            let item = single_item(f)?;
+            match item {
+                Item::Function(func) => match func.name() {
+                    Some(n) => Ok(Sequence::from(Atomic::QName(n.clone()))),
+                    None => Ok(Sequence::empty()),
+                },
+                Item::Map(_) | Item::Array(_) => Ok(Sequence::empty()),
+                _ => Err(Error::new(
+                    ErrorCode::Xpty0004,
+                    "expected function item",
+                )),
+            }
+        }
+        ("apply", [func, arr]) => {
+            let fitem = single_item(func)?;
+            let a = single_array(arr)?;
+            eval_call_item(fitem, a.members(), ctx, host)
+        }
+        ("for-each", [seq, action]) => {
+            let fitem = single_item(action)?;
+            let mut out = Sequence::empty();
+            for item in seq.iter() {
+                let res = eval_call_item(
+                    fitem,
+                    &[Sequence::one(item.clone())],
+                    ctx,
+                    host,
+                )?;
+                out = out.concat(res);
+            }
+            Ok(out)
+        }
+        ("filter", [seq, pred]) => {
+            let fitem = single_item(pred)?;
+            let mut out = Sequence::empty();
+            for item in seq.iter() {
+                let res = eval_call_item(
+                    fitem,
+                    &[Sequence::one(item.clone())],
+                    ctx,
+                    host,
+                )?;
+                if res.effective_boolean_value()? {
+                    out.push(item.clone());
+                }
+            }
+            Ok(out)
+        }
+        ("fold-left", [seq, zero, action]) => {
+            let fitem = single_item(action)?;
+            let mut acc = zero.clone();
+            for item in seq.iter() {
+                acc = eval_call_item(
+                    fitem,
+                    &[acc, Sequence::one(item.clone())],
+                    ctx,
+                    host,
+                )?;
+            }
+            Ok(acc)
+        }
+        ("fold-right", [seq, zero, action]) => {
+            let fitem = single_item(action)?;
+            let mut acc = zero.clone();
+            let items: Vec<&Item> = seq.iter().collect();
+            for item in items.into_iter().rev() {
+                acc = eval_call_item(
+                    fitem,
+                    &[Sequence::one(item.clone()), acc],
+                    ctx,
+                    host,
+                )?;
+            }
+            Ok(acc)
+        }
+        ("for-each-pair", [s1, s2, action]) => {
+            let fitem = single_item(action)?;
+            let mut out = Sequence::empty();
+            for (a, b) in s1.iter().zip(s2.iter()) {
+                let res = eval_call_item(
+                    fitem,
+                    &[Sequence::one(a.clone()), Sequence::one(b.clone())],
+                    ctx,
+                    host,
+                )?;
+                out = out.concat(res);
+            }
+            Ok(out)
+        }
+        ("sort", [input]) => {
+            let mut items: Vec<Item> = input.iter().cloned().collect();
+            sort_with_keys(&mut items, None, ctx, host)?;
+            Ok(items.into_iter().collect())
+        }
+        ("sort", [input, _collation]) => {
+            let mut items: Vec<Item> = input.iter().cloned().collect();
+            sort_with_keys(&mut items, None, ctx, host)?;
+            Ok(items.into_iter().collect())
+        }
+        ("sort", [input, _collation, key_fn]) => {
+            let fitem = single_item(key_fn)?;
+            let mut items: Vec<Item> = input.iter().cloned().collect();
+            sort_with_keys(&mut items, Some(fitem), ctx, host)?;
+            Ok(items.into_iter().collect())
+        }
         _ => {
             if let Some(h) = host
-                && let Some(res) = h.call(&qn, &vals, ctx)
+                && let Some(res) = h.call(qn, vals, ctx)
             {
                 return res;
             }
@@ -2044,10 +2827,21 @@ fn single_array(seq: &Sequence) -> Result<&XdmArray> {
         .ok_or_else(|| Error::new(ErrorCode::Xpty0004, "expected array item"))
 }
 
+fn single_item(seq: &Sequence) -> Result<&Item> {
+    if seq.len() != 1 {
+        return Err(Error::new(
+            ErrorCode::Xpty0004,
+            format!("expected single item, got {}", seq.len()),
+        ));
+    }
+    Ok(seq.first().unwrap())
+}
+
 fn eval_map_fn(
     local: &str,
     vals: &[Sequence],
     ctx: &DynamicContext<'_, '_>,
+    host: Option<&dyn HostFunctions>,
 ) -> Result<Sequence> {
     match (local, vals) {
         ("size", [m]) => {
@@ -2101,6 +2895,38 @@ fn eval_map_fn(
             }
             Ok(Sequence::from(Item::from(out)))
         }
+        ("for-each", [m, action]) => {
+            let map = single_map(m)?;
+            let fitem = single_item(action)?;
+            let mut out = Sequence::empty();
+            for (k, v) in map.entries() {
+                let res = eval_call_item(
+                    fitem,
+                    &[Sequence::from(k.clone()), v.clone()],
+                    ctx,
+                    host,
+                )?;
+                out = out.concat(res);
+            }
+            Ok(out)
+        }
+        ("filter", [m, pred]) => {
+            let map = single_map(m)?;
+            let fitem = single_item(pred)?;
+            let mut out = XdmMap::new();
+            for (k, v) in map.entries() {
+                let res = eval_call_item(
+                    fitem,
+                    &[Sequence::from(k.clone()), v.clone()],
+                    ctx,
+                    host,
+                )?;
+                if res.effective_boolean_value()? {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            Ok(Sequence::from(Item::from(out)))
+        }
         _ => Err(Error::new(
             ErrorCode::Xpst0017,
             format!("unknown function map:{local}/{}", vals.len()),
@@ -2112,6 +2938,7 @@ fn eval_array_fn(
     local: &str,
     vals: &[Sequence],
     ctx: &DynamicContext<'_, '_>,
+    host: Option<&dyn HostFunctions>,
 ) -> Result<Sequence> {
     match (local, vals) {
         ("size", [a]) => {
@@ -2154,11 +2981,393 @@ fn eval_array_fn(
             members.push(v.clone());
             Ok(Sequence::from(Item::from(XdmArray::from_members(members))))
         }
+        ("for-each", [a, action]) => {
+            let arr = single_array(a)?;
+            let fitem = single_item(action)?;
+            let mut out = Vec::with_capacity(arr.len());
+            for m in arr.members() {
+                out.push(eval_call_item(
+                    fitem,
+                    core::slice::from_ref(m),
+                    ctx,
+                    host,
+                )?);
+            }
+            Ok(Sequence::from(Item::from(XdmArray::from_members(out))))
+        }
+        ("filter", [a, pred]) => {
+            let arr = single_array(a)?;
+            let fitem = single_item(pred)?;
+            let mut out = Vec::new();
+            for m in arr.members() {
+                let res = eval_call_item(
+                    fitem,
+                    core::slice::from_ref(m),
+                    ctx,
+                    host,
+                )?;
+                if res.effective_boolean_value()? {
+                    out.push(m.clone());
+                }
+            }
+            Ok(Sequence::from(Item::from(XdmArray::from_members(out))))
+        }
+        ("fold-left", [a, zero, action]) => {
+            let arr = single_array(a)?;
+            let fitem = single_item(action)?;
+            let mut acc = zero.clone();
+            for m in arr.members() {
+                acc = eval_call_item(fitem, &[acc, m.clone()], ctx, host)?;
+            }
+            Ok(acc)
+        }
+        ("fold-right", [a, zero, action]) => {
+            let arr = single_array(a)?;
+            let fitem = single_item(action)?;
+            let mut acc = zero.clone();
+            for m in arr.members().iter().rev() {
+                acc = eval_call_item(fitem, &[m.clone(), acc], ctx, host)?;
+            }
+            Ok(acc)
+        }
+        ("sort", [a]) | ("sort", [a, _]) => {
+            let mut members = single_array(a)?.members().to_vec();
+            sort_seqs_with_keys(&mut members, None, ctx, host)?;
+            Ok(Sequence::from(Item::from(XdmArray::from_members(members))))
+        }
+        ("sort", [a, _, key_fn]) => {
+            let mut members = single_array(a)?.members().to_vec();
+            let fitem = single_item(key_fn)?;
+            sort_seqs_with_keys(&mut members, Some(fitem), ctx, host)?;
+            Ok(Sequence::from(Item::from(XdmArray::from_members(members))))
+        }
         _ => Err(Error::new(
             ErrorCode::Xpst0017,
             format!("unknown function array:{local}/{}", vals.len()),
         )),
     }
+}
+
+fn sort_with_keys(
+    items: &mut [Item],
+    key_fn: Option<&Item>,
+    ctx: &DynamicContext<'_, '_>,
+    host: Option<&dyn HostFunctions>,
+) -> Result<()> {
+    let mut keyed: Vec<(Vec<Atomic>, Item)> = Vec::with_capacity(items.len());
+    for it in items.iter() {
+        let key_seq = match key_fn {
+            Some(f) => {
+                eval_call_item(f, &[Sequence::one(it.clone())], ctx, host)?
+            }
+            None => Sequence::one(it.clone()),
+        };
+        let keys = ctx.docs.atomize_sequence(&key_seq, ctx.atomization)?;
+        keyed.push((keys, it.clone()));
+    }
+    keyed.sort_by(|(a, _), (b, _)| compare_key_vecs(a, b));
+    for (slot, (_, it)) in items.iter_mut().zip(keyed) {
+        *slot = it;
+    }
+    Ok(())
+}
+
+fn sort_seqs_with_keys(
+    members: &mut [Sequence],
+    key_fn: Option<&Item>,
+    ctx: &DynamicContext<'_, '_>,
+    host: Option<&dyn HostFunctions>,
+) -> Result<()> {
+    let mut keyed: Vec<(Vec<Atomic>, Sequence)> =
+        Vec::with_capacity(members.len());
+    for m in members.iter() {
+        let key_seq = match key_fn {
+            Some(f) => eval_call_item(f, core::slice::from_ref(m), ctx, host)?,
+            None => m.clone(),
+        };
+        let keys = ctx.docs.atomize_sequence(&key_seq, ctx.atomization)?;
+        keyed.push((keys, m.clone()));
+    }
+    keyed.sort_by(|(a, _), (b, _)| compare_key_vecs(a, b));
+    for (slot, (_, m)) in members.iter_mut().zip(keyed) {
+        *slot = m;
+    }
+    Ok(())
+}
+
+fn compare_key_vecs(a: &[Atomic], b: &[Atomic]) -> Ordering {
+    for (x, y) in a.iter().zip(b.iter()) {
+        if let Ok(Some(ord)) = compare_atomic(x, y, false)
+            && ord != Ordering::Equal
+        {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn deep_equal_seq(
+    a: &Sequence,
+    b: &Sequence,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<bool> {
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    for (x, y) in a.iter().zip(b.iter()) {
+        if !deep_equal_item(x, y, ctx)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn deep_equal_item(
+    a: &Item,
+    b: &Item,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<bool> {
+    match (a, b) {
+        (Item::Atomic(x), Item::Atomic(y)) => Ok(x.same_key(y)),
+        (Item::Map(m1), Item::Map(m2)) => {
+            if m1.len() != m2.len() {
+                return Ok(false);
+            }
+            for (k, v1) in m1.entries() {
+                let Some(v2) = m2.get(k) else {
+                    return Ok(false);
+                };
+                if !deep_equal_seq(v1, v2, ctx)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        (Item::Array(a1), Item::Array(a2)) => {
+            if a1.len() != a2.len() {
+                return Ok(false);
+            }
+            for (m1, m2) in a1.members().iter().zip(a2.members().iter()) {
+                if !deep_equal_seq(m1, m2, ctx)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        (Item::Node(n1), Item::Node(n2)) => deep_equal_node(n1, n2, ctx),
+        (Item::Function(_), _) | (_, Item::Function(_)) => Err(Error::new(
+            ErrorCode::Foty0013,
+            "cannot apply deep-equal to a function item",
+        )),
+        _ => Ok(false),
+    }
+}
+
+fn deep_equal_node(
+    n1: &Node,
+    n2: &Node,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<bool> {
+    match (n1, n2) {
+        (Node::Namespace(a), Node::Namespace(b)) => {
+            Ok(a.prefix() == b.prefix() && a.uri() == b.uri())
+        }
+        (Node::Dom { doc: d1, id: id1 }, Node::Dom { doc: d2, id: id2 }) => {
+            let v1 = ctx.view(*d1)?;
+            let v2 = ctx.view(*d2)?;
+            let k1 = v1.kind(*id1);
+            let k2 = v2.kind(*id2);
+            if k1 != k2 {
+                return Ok(false);
+            }
+            match k1 {
+                Some(XdmNodeKind::Text)
+                | Some(XdmNodeKind::Comment)
+                | Some(XdmNodeKind::Attribute) => {
+                    if k1 == Some(XdmNodeKind::Attribute)
+                        && v1.node_name(*id1) != v2.node_name(*id2)
+                    {
+                        return Ok(false);
+                    }
+                    Ok(v1.node_string_value(n1) == v2.node_string_value(n2))
+                }
+                Some(XdmNodeKind::ProcessingInstruction) => Ok(v1
+                    .node_name(*id1)
+                    == v2.node_name(*id2)
+                    && v1.node_string_value(n1) == v2.node_string_value(n2)),
+                Some(XdmNodeKind::Element) | Some(XdmNodeKind::Document) => {
+                    if k1 == Some(XdmNodeKind::Element) {
+                        if v1.node_name(*id1) != v2.node_name(*id2) {
+                            return Ok(false);
+                        }
+                        let a1 = v1.attributes(*id1);
+                        let a2 = v2.attributes(*id2);
+                        if a1.len() != a2.len() {
+                            return Ok(false);
+                        }
+                        for attr1 in &a1 {
+                            let name1 = v1.node_name(*attr1);
+                            let val1 =
+                                v1.node_string_value(&Node::dom(*d1, *attr1));
+                            let found = a2.iter().any(|attr2| {
+                                v2.node_name(*attr2) == name1
+                                    && v2.node_string_value(&Node::dom(
+                                        *d2, *attr2,
+                                    )) == val1
+                            });
+                            if !found {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    let c1: Vec<NodeId> = v1
+                        .children(*id1)
+                        .into_iter()
+                        .filter(|c| {
+                            !matches!(
+                                v1.kind(*c),
+                                Some(
+                                    XdmNodeKind::Comment
+                                        | XdmNodeKind::ProcessingInstruction
+                                )
+                            )
+                        })
+                        .collect();
+                    let c2: Vec<NodeId> = v2
+                        .children(*id2)
+                        .into_iter()
+                        .filter(|c| {
+                            !matches!(
+                                v2.kind(*c),
+                                Some(
+                                    XdmNodeKind::Comment
+                                        | XdmNodeKind::ProcessingInstruction
+                                )
+                            )
+                        })
+                        .collect();
+                    if c1.len() != c2.len() {
+                        return Ok(false);
+                    }
+                    for (x, y) in c1.iter().zip(c2.iter()) {
+                        if !deep_equal_node(
+                            &Node::dom(*d1, *x),
+                            &Node::dom(*d2, *y),
+                            ctx,
+                        )? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                }
+                _ => Ok(false),
+            }
+        }
+        _ => Ok(false),
+    }
+}
+
+fn format_number_xpath(value: f64, picture: &str) -> String {
+    if value.is_nan() {
+        return String::from("NaN");
+    }
+    let (pos_pic, neg_pic_opt) = match picture.split_once(';') {
+        Some((p, n)) => (p, Some(n)),
+        None => (picture, None),
+    };
+    let is_neg = value.is_sign_negative();
+    let (active, prefix_minus) = if is_neg {
+        match neg_pic_opt {
+            Some(np) => (np, false),
+            None => (pos_pic, true),
+        }
+    } else {
+        (pos_pic, false)
+    };
+    let abs_val = abs_f64(value);
+    if abs_val.is_infinite() {
+        return if prefix_minus {
+            String::from("-Infinity")
+        } else {
+            String::from("Infinity")
+        };
+    }
+
+    // Split prefix, pattern body, suffix around digits / `.` / `,`
+    let is_pat = |c: char| matches!(c, '0' | '#' | '.' | ',');
+    let start = active.find(is_pat).unwrap_or(active.len());
+    let end = active.rfind(is_pat).map_or(start, |i| i + 1);
+    let prefix = &active[..start];
+    let body = &active[start..end];
+    let suffix = &active[end..];
+
+    let mut scaled = abs_val;
+    if prefix.contains('%') || suffix.contains('%') {
+        scaled *= 100.0;
+    } else if prefix.contains('‰') || suffix.contains('‰') {
+        scaled *= 1000.0;
+    }
+
+    let (int_pat, frac_pat) = match body.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (body, ""),
+    };
+    let min_int = int_pat.chars().filter(|&c| c == '0').count();
+    let min_frac = frac_pat.chars().filter(|&c| c == '0').count();
+    let max_frac = frac_pat.chars().filter(|&c| c == '0' || c == '#').count();
+
+    let group_size = int_pat
+        .rfind(',')
+        .map(|pos| {
+            int_pat[pos + 1..]
+                .chars()
+                .filter(|&c| c == '0' || c == '#')
+                .count()
+        })
+        .filter(|&n| n > 0);
+
+    let formatted = format!("{scaled:.max_frac$}");
+    let (raw_int, raw_frac) = match formatted.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (formatted.as_str(), ""),
+    };
+
+    let mut int_digits = raw_int.to_string();
+    if int_digits == "0" && min_int == 0 && !raw_frac.is_empty() {
+        int_digits.clear();
+    }
+    while int_digits.len() < min_int {
+        int_digits.insert(0, '0');
+    }
+
+    let mut out = String::new();
+    if prefix_minus {
+        out.push('-');
+    }
+    out.push_str(prefix);
+
+    if let Some(gs) = group_size {
+        let len = int_digits.len();
+        for (idx, ch) in int_digits.chars().enumerate() {
+            if idx > 0 && (len - idx) % gs == 0 {
+                out.push(',');
+            }
+            out.push(ch);
+        }
+    } else {
+        out.push_str(&int_digits);
+    }
+
+    let mut frac_digits = raw_frac.to_string();
+    while frac_digits.len() > min_frac && frac_digits.ends_with('0') {
+        frac_digits.pop();
+    }
+    if !frac_digits.is_empty() {
+        out.push('.');
+        out.push_str(&frac_digits);
+    }
+    out.push_str(suffix);
+    out
 }
 
 fn eval_xs_cast(

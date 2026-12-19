@@ -41,8 +41,8 @@ pub mod lexer;
 pub mod parser;
 
 pub use ast::{
-    Axis, BinaryOp, Expr, LookupKey, NameTest, NodeTest, QNameRef, Step,
-    UnaryOp,
+    Axis, BinaryOp, Expr, ItemType, LookupKey, NameTest, NodeTest, Occurrence,
+    QNameRef, SequenceType, SingleType, Step, UnaryOp,
 };
 pub use eval::{DynamicContext, HostFunctions, StaticContext, evaluate};
 pub use parser::parse;

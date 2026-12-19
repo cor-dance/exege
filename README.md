@@ -7,22 +7,35 @@ XSLT 4.0 drafts, built on [`exi`](https://github.com/arcriley/exi).
 
 - **XDM 4.0 (`xdm`)**: Atomic values (reusing `exi::Decimal`,
   `exi::DateTime`, and `exi::Name`/`GlobalName`), items, maps, arrays,
-  sequences, and a `TreeView` / `DocSet` adapter over
-  `exi::dom::Document` that handles unmerged text nodes and offers both
-  default untyped atomization (with a zero-parse `fast_f64` fast path)
-  and opt-in typed mode.
+  function items, sequences, and a `TreeView` / `DocSet` adapter over
+  `exi::dom::Document` (supporting both borrowed and owned temporary
+  documents) that handles unmerged text nodes and offers both default
+  untyped atomization (with a zero-parse `fast_f64` fast path) and
+  opt-in typed mode.
 - **XPath 4.0 (`xpath`)**: Lexer (with nested comments, NCName hyphens,
   and `Q{uri}local`), AST for all 13 axes, recursive-descent parser,
-  maps, arrays, `?` lookup, `HostFunctions`, and evaluator with
-  `GlobalName` integer matching and core F&O 4.0 functions.
+  maps, arrays, `?` lookup, inline functions and closures, named
+  function references (`name#arity`), partial function application,
+  dynamic calls and arrow expressions, higher-order functions (`for-each`,
+  `filter`, `fold-left`, `fold-right`, `for-each-pair`, `sort`, `apply`,
+  plus `map:*`/`array:*` HOFs), type expressions (`instance of`,
+  `treat as`, `cast as`, `castable as`), `HostFunctions`, runtime call
+  depth and sequence length limits, `GlobalName` integer matching, and
+  core F&O 4.0 functions (including `distinct-values`, `deep-equal`,
+  `index-of`, `format-number`, and cardinality helpers).
 - **XSLT 4.0 (`xslt`, default feature)**: Attribute and text value
   templates, match patterns with §6.5 default priorities, stylesheet
   compiler, and transformer preserving typed `exi::Value` on `xsl:copy`
-  and `xsl:copy-of`. Supports templates, modes, priorities, params,
-  variables, `sort`, `if`, `choose`, `for-each`, `for-each-group`,
-  `number`, `xsl:key`/`key()`, `xsl:function`, `current()`,
-  `xsl:include`/`xsl:import` (deny-by-default via `ModuleResolver`, no
-  filesystem or network access), and dynamic node constructors.
+  and `xsl:copy-of`. Supports templates, modes (including `#current`),
+  priorities, params (including `tunnel="yes"`), variables (including
+  temporary trees), `sort`, `if`, `choose`, `for-each`,
+  `for-each-group`, `number`, `xsl:key`/`key()`, `xsl:function`,
+  `current()`, `xsl:include`/`xsl:import` (deny-by-default via
+  `ModuleResolver`, no filesystem or network access),
+  `xsl:apply-imports`, `xsl:next-match`, `xsl:strip-space` /
+  `xsl:preserve-space`, `xsl:try`/`xsl:catch`, `xsl:message`, dynamic
+  node constructors, and runtime recursion / output node / sequence
+  length limits.
 - **Pure Rust, `no_std + alloc`**: Matches `exi`. XQuery 4.0 is planned
   to share the same core.
 

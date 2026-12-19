@@ -29,15 +29,21 @@ use crate::xdm::{
     Atomic, AtomizationMode, DocId, DocSet, Item, Node, Sequence, TreeView,
     XdmNodeKind,
 };
-use crate::xpath::{DynamicContext, Expr, HostFunctions, StaticContext};
+use crate::xpath::{
+    DynamicContext, Expr, HostFunctions, NameTest, QNameRef, StaticContext,
+};
 use crate::xslt::compile::{
     GroupSpec, Instruction, ModeName, NumberLevel, ParamDecl, SortKey,
-    Stylesheet, Template, VarValue,
+    SpaceRule, Stylesheet, Template, VarValue,
 };
 use crate::xslt::pattern::Pattern;
 use crate::{Error, ErrorCode, Result};
 
 const FN_NS: &str = "http://www.w3.org/2005/xpath-functions";
+const ERR_NS: &str = "http://www.w3.org/2005/xqt-errors";
+const DEFAULT_MAX_DEPTH: usize = 256;
+const DEFAULT_MAX_OUTPUT_NODES: usize = 1_000_000;
+const DEFAULT_MAX_SEQUENCE_LEN: usize = 1_000_000;
 
 /// Runtime options for [`Stylesheet::transform_with`].
 ///
@@ -49,11 +55,27 @@ const FN_NS: &str = "http://www.w3.org/2005/xpath-functions";
 ///     .with_atomization(AtomizationMode::Typed);
 /// assert_eq!(opts.atomization(), AtomizationMode::Typed);
 /// ```
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct TransformOptions {
     params: Vec<(OwnedName, Sequence)>,
     initial_mode: Option<OwnedName>,
     atomization: AtomizationMode,
+    max_depth: usize,
+    max_output_nodes: usize,
+    max_sequence_len: usize,
+}
+
+impl Default for TransformOptions {
+    fn default() -> Self {
+        TransformOptions {
+            params: Vec::new(),
+            initial_mode: None,
+            atomization: AtomizationMode::default(),
+            max_depth: DEFAULT_MAX_DEPTH,
+            max_output_nodes: DEFAULT_MAX_OUTPUT_NODES,
+            max_sequence_len: DEFAULT_MAX_SEQUENCE_LEN,
+        }
+    }
 }
 
 impl TransformOptions {
@@ -129,6 +151,73 @@ impl TransformOptions {
         self.initial_mode.as_ref()
     }
 
+    /// Sets the maximum template and `xsl:function` recursion depth.
+    ///
+    /// ```
+    /// use exege::xslt::TransformOptions;
+    /// let opts = TransformOptions::new().with_max_depth(32);
+    /// assert_eq!(opts.max_depth(), 32);
+    /// ```
+    pub fn with_max_depth(mut self, max_depth: usize) -> Self {
+        self.max_depth = max_depth;
+        self
+    }
+
+    /// Sets the maximum number of output nodes created during a
+    /// transformation.
+    ///
+    /// ```
+    /// use exege::xslt::TransformOptions;
+    /// let opts = TransformOptions::new().with_max_output_nodes(500);
+    /// assert_eq!(opts.max_output_nodes(), 500);
+    /// ```
+    pub fn with_max_output_nodes(mut self, max_output_nodes: usize) -> Self {
+        self.max_output_nodes = max_output_nodes;
+        self
+    }
+
+    /// Sets the maximum sequence length allowed for XPath ranges.
+    ///
+    /// ```
+    /// use exege::xslt::TransformOptions;
+    /// let opts = TransformOptions::new().with_max_sequence_len(1000);
+    /// assert_eq!(opts.max_sequence_len(), 1000);
+    /// ```
+    pub fn with_max_sequence_len(mut self, max_sequence_len: usize) -> Self {
+        self.max_sequence_len = max_sequence_len;
+        self
+    }
+
+    /// Returns the maximum template/`xsl:function` recursion depth.
+    ///
+    /// ```
+    /// use exege::xslt::TransformOptions;
+    /// assert_eq!(TransformOptions::new().max_depth(), 256);
+    /// ```
+    pub fn max_depth(&self) -> usize {
+        self.max_depth
+    }
+
+    /// Returns the maximum number of output nodes allowed.
+    ///
+    /// ```
+    /// use exege::xslt::TransformOptions;
+    /// assert_eq!(TransformOptions::new().max_output_nodes(), 1_000_000);
+    /// ```
+    pub fn max_output_nodes(&self) -> usize {
+        self.max_output_nodes
+    }
+
+    /// Returns the maximum XPath sequence length allowed.
+    ///
+    /// ```
+    /// use exege::xslt::TransformOptions;
+    /// assert_eq!(TransformOptions::new().max_sequence_len(), 1_000_000);
+    /// ```
+    pub fn max_sequence_len(&self) -> usize {
+        self.max_sequence_len
+    }
+
     /// Returns the configured [`AtomizationMode`].
     ///
     /// ```
@@ -190,7 +279,15 @@ impl Stylesheet {
         source: &Document<'g>,
         opts: &TransformOptions,
     ) -> Result<Document<'g>> {
-        let mut dst = Document::new(source.strings());
+        let stripped;
+        let effective_source = if self.space_rules.iter().any(|r| r.strip) {
+            stripped = strip_document(source, &self.space_rules)?;
+            &stripped
+        } else {
+            source
+        };
+
+        let mut dst = Document::new(effective_source.strings());
         let doc_node = dst.document_node();
         let mut builder = ResultBuilder {
             dst: &mut dst,
@@ -199,10 +296,14 @@ impl Stylesheet {
                 is_doc: true,
                 has_child: false,
             }],
+            node_count: 0,
+            max_nodes: opts.max_output_nodes,
         };
 
-        let mut base_ctx = DynamicContext::from_doc(source)
-            .with_atomization(opts.atomization);
+        let mut base_ctx = DynamicContext::from_doc(effective_source)
+            .with_atomization(opts.atomization)
+            .with_max_call_depth(opts.max_depth)
+            .with_max_sequence_len(opts.max_sequence_len);
         for (name, val) in &opts.params {
             base_ctx.bind_var(name.clone(), val.clone());
         }
@@ -243,16 +344,29 @@ impl Stylesheet {
             }
             let tmp_host = XsltHost {
                 sheet: self,
-                source,
+                source: effective_source,
                 globals: &globals,
                 key_index: &key_index,
                 atomization: opts.atomization,
+                max_depth: opts.max_depth,
+                max_output_nodes: opts.max_output_nodes,
+                max_sequence_len: opts.max_sequence_len,
             };
             let val = match &g.default {
                 Some(vv) => {
-                    let gctx =
+                    let mut gctx =
                         base_ctx.clone().with_static(g.static_ctx.clone());
-                    eval_var_value(self, vv, &gctx, source, &tmp_host)?
+                    let v = eval_var_value(
+                        self,
+                        vv,
+                        &mut gctx,
+                        effective_source,
+                        &tmp_host,
+                    )?;
+                    // Carry any owned temporary docs created for this
+                    // global.
+                    base_ctx = gctx;
+                    v
                 }
                 None => Sequence::empty(),
             };
@@ -261,25 +375,35 @@ impl Stylesheet {
         }
 
         if !self.keys.is_empty() {
-            key_index = build_key_index(self, source, &base_ctx)?;
+            key_index = build_key_index(self, effective_source, &base_ctx)?;
         }
 
         let host = XsltHost {
             sheet: self,
-            source,
+            source: effective_source,
             globals: &globals,
             key_index: &key_index,
             atomization: opts.atomization,
+            max_depth: opts.max_depth,
+            max_output_nodes: opts.max_output_nodes,
+            max_sequence_len: opts.max_sequence_len,
         };
         let mode = match &opts.initial_mode {
             Some(m) => ModeName::Named(m.clone()),
             None => ModeName::Default,
         };
         let root_item = base_ctx.context_item().cloned().unwrap();
-        let mut engine = Engine { sheet: self, source, host: &host };
+        let mut engine = Engine {
+            sheet: self,
+            source: effective_source,
+            host: &host,
+            active_templates: Vec::new(),
+            depth: 0,
+        };
         engine.apply_templates(
             &[root_item],
             &mode,
+            &[],
             &[],
             &base_ctx,
             &mut builder,
@@ -297,6 +421,9 @@ struct XsltHost<'s, 'd, 'g> {
     globals: &'s [(OwnedName, Sequence)],
     key_index: &'s KeyIndex,
     atomization: AtomizationMode,
+    max_depth: usize,
+    max_output_nodes: usize,
+    max_sequence_len: usize,
 }
 
 impl HostFunctions for XsltHost<'_, '_, '_> {
@@ -321,7 +448,7 @@ impl HostFunctions for XsltHost<'_, '_, '_> {
                     && f.params.len() == args.len()
             })
             .max_by_key(|f| (f.precedence, f.order))?;
-        Some(self.eval_user_function(func, args))
+        Some(self.eval_user_function(func, args, ctx.call_depth()))
     }
 }
 
@@ -371,10 +498,21 @@ impl<'s, 'd, 'g> XsltHost<'s, 'd, 'g> {
         &self,
         func: &crate::xslt::compile::FunctionDecl,
         args: &[Sequence],
+        caller_depth: usize,
     ) -> Result<Sequence> {
+        let next_depth = caller_depth.saturating_add(1);
+        if next_depth > self.max_depth {
+            return Err(Error::new(
+                ErrorCode::LimitExceeded,
+                format!("maximum recursion depth {} exceeded", self.max_depth),
+            ));
+        }
         let mut fctx = DynamicContext::new(DocSet::from_doc(self.source))
             .with_atomization(self.atomization)
-            .with_static(func.static_ctx.clone());
+            .with_static(func.static_ctx.clone())
+            .with_max_call_depth(self.max_depth)
+            .with_max_sequence_len(self.max_sequence_len)
+            .with_call_depth(next_depth);
         for (k, v) in self.globals {
             fctx.bind_var(k.clone(), v.clone());
         }
@@ -468,9 +606,23 @@ struct Frame {
 struct ResultBuilder<'r, 'g> {
     dst: &'r mut Document<'g>,
     stack: Vec<Frame>,
+    node_count: usize,
+    max_nodes: usize,
 }
 
 impl<'r, 'g> ResultBuilder<'r, 'g> {
+    fn charge_node(&mut self) -> Result<()> {
+        let next = self.node_count.saturating_add(1);
+        if next > self.max_nodes {
+            return Err(Error::new(
+                ErrorCode::LimitExceeded,
+                format!("maximum output nodes {} exceeded", self.max_nodes),
+            ));
+        }
+        self.node_count = next;
+        Ok(())
+    }
+
     fn current(&self) -> &Frame {
         self.stack.last().expect("non-empty frame stack")
     }
@@ -480,6 +632,7 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
     }
 
     fn open_element(&mut self, name: OwnedName) -> Result<NodeId> {
+        self.charge_node()?;
         let el = self.dst.new_element(name.as_name())?;
         let (parent_id, is_doc) = {
             let p = self.current();
@@ -519,6 +672,7 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
                 "cannot emit text directly under document node",
             ));
         }
+        self.charge_node()?;
         let node = self.dst.new_text(text);
         self.dst.append_child(parent_id, node)?;
         self.current_mut().has_child = true;
@@ -536,6 +690,7 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
                 "cannot emit value directly under document node",
             ));
         }
+        self.charge_node()?;
         let node = self.dst.new_value(value);
         self.dst.append_child(parent_id, node)?;
         self.current_mut().has_child = true;
@@ -563,11 +718,13 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
                 "cannot add attribute after child node",
             ));
         }
+        self.charge_node()?;
         self.dst.set_attribute_value(parent_id, name.as_name(), value)?;
         Ok(())
     }
 
     fn emit_comment(&mut self, text: &str) -> Result<()> {
+        self.charge_node()?;
         let node = self.dst.new_comment(text);
         let parent = self.current().id;
         self.dst.append_child(parent, node)?;
@@ -576,6 +733,7 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
     }
 
     fn emit_pi(&mut self, target: &str, data: &str) -> Result<()> {
+        self.charge_node()?;
         let node = self.dst.new_pi(target, data);
         let parent = self.current().id;
         self.dst.append_child(parent, node)?;
@@ -588,6 +746,7 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
         src: &Document<'_>,
         id: NodeId,
     ) -> Result<()> {
+        self.charge_node()?;
         let (parent_id, is_doc) = {
             let p = self.current();
             (p.id, p.is_doc)
@@ -607,10 +766,36 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ActiveTemplate {
+    precedence: usize,
+    priority: f64,
+    order: usize,
+}
+
 struct Engine<'s, 'd, 'g, 'h> {
     sheet: &'s Stylesheet,
     source: &'d Document<'g>,
     host: &'h XsltHost<'s, 'd, 'g>,
+    active_templates: Vec<ActiveTemplate>,
+    depth: usize,
+}
+
+fn merge_params(
+    base: &[(OwnedName, Sequence)],
+    overrides: &[(OwnedName, Sequence)],
+) -> Vec<(OwnedName, Sequence)> {
+    let mut out = base.to_vec();
+    for (name, val) in overrides {
+        if let Some((_, slot)) =
+            out.iter_mut().find(|(k, _)| k.as_name() == name.as_name())
+        {
+            *slot = val.clone();
+        } else {
+            out.push((name.clone(), val.clone()));
+        }
+    }
+    out
 }
 
 impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
@@ -633,18 +818,25 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
         ctx
     }
 
-    fn find_template(
+    fn find_template_filtered(
         &self,
         node: &Node,
         mode: &ModeName,
         ctx: &DynamicContext<'d, 'g>,
-    ) -> Result<Option<&'s Template>> {
+        max_rank: Option<(usize, f64, usize)>,
+        strictly_lower_prec: Option<usize>,
+    ) -> Result<Option<(&'s Template, ActiveTemplate)>> {
         let mut best: Option<(&'s Template, usize, f64, usize)> = None;
         for tmpl in &self.sheet.templates {
             let Some(pat) = &tmpl.match_pattern else {
                 continue;
             };
             if !tmpl.modes.iter().any(|m| m.matches(mode)) {
+                continue;
+            }
+            if let Some(p_lim) = strictly_lower_prec
+                && tmpl.precedence >= p_lim
+            {
                 continue;
             }
             if let Some(default_prio) = pat.matched_priority_with_host(
@@ -654,6 +846,14 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                 self.host,
             )? {
                 let eff = tmpl.priority.unwrap_or(default_prio);
+                if let Some((mp, mpr, mo)) = max_rank {
+                    let lower = tmpl.precedence < mp
+                        || (tmpl.precedence == mp
+                            && (eff < mpr || (eff == mpr && tmpl.order < mo)));
+                    if !lower {
+                        continue;
+                    }
+                }
                 let replace = match best {
                     None => true,
                     Some((_, best_prec, best_prio, best_ord)) => {
@@ -669,7 +869,9 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                 }
             }
         }
-        Ok(best.map(|(t, _, _, _)| t))
+        Ok(best.map(|(t, precedence, priority, order)| {
+            (t, ActiveTemplate { precedence, priority, order })
+        }))
     }
 
     fn apply_templates(
@@ -677,6 +879,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
         items: &[Item],
         mode: &ModeName,
         passed_params: &[(OwnedName, Sequence)],
+        tunnel_params: &[(OwnedName, Sequence)],
         ctx: &DynamicContext<'d, 'g>,
         builder: &mut ResultBuilder<'_, 'g>,
     ) -> Result<()> {
@@ -688,20 +891,29 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                 .with_current_item(item.clone());
             match item {
                 Item::Node(node) => {
-                    if let Some(tmpl) =
-                        self.find_template(node, mode, &focus)?
-                    {
+                    if let Some((tmpl, active)) = self.find_template_filtered(
+                        node, mode, &focus, None, None,
+                    )? {
                         self.run_template(
                             tmpl,
+                            active,
+                            mode,
                             item.clone(),
                             pos,
                             size,
                             passed_params,
+                            tunnel_params,
                             ctx,
                             builder,
                         )?;
                     } else {
-                        self.run_builtin(node, mode, &focus, builder)?;
+                        self.run_builtin(
+                            node,
+                            mode,
+                            tunnel_params,
+                            &focus,
+                            builder,
+                        )?;
                     }
                 }
                 Item::Atomic(a) => {
@@ -717,37 +929,73 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
     fn run_template(
         &mut self,
         tmpl: &'s Template,
+        active: ActiveTemplate,
+        mode: &ModeName,
         item: Item,
         pos: usize,
         size: usize,
         passed_params: &[(OwnedName, Sequence)],
+        tunnel_params: &[(OwnedName, Sequence)],
         outer: &DynamicContext<'d, 'g>,
         builder: &mut ResultBuilder<'_, 'g>,
     ) -> Result<()> {
-        let mut tctx =
-            self.base_template_ctx(item, pos, size, outer, &tmpl.static_ctx);
-        for param in &tmpl.params {
-            let val = if let Some((_, supplied)) = passed_params
-                .iter()
-                .find(|(k, _)| k.as_name() == param.name.as_name())
-            {
-                supplied.clone()
-            } else if let Some(def) = &param.default {
-                let pctx = tctx.clone().with_static(param.static_ctx.clone());
-                eval_var_value(self.sheet, def, &pctx, self.source, self.host)?
-            } else {
-                Sequence::empty()
-            };
-            tctx.bind_var(param.name.clone(), val);
+        if self.depth >= self.host.max_depth {
+            return Err(Error::new(
+                ErrorCode::LimitExceeded,
+                format!(
+                    "maximum template recursion depth {} exceeded",
+                    self.host.max_depth
+                ),
+            ));
         }
-        self.exec_body(&tmpl.body, &tctx, &ModeName::Default, builder)?;
-        Ok(())
+        self.depth += 1;
+        self.active_templates.push(active);
+        let res = (|| {
+            let mut tctx = self.base_template_ctx(
+                item,
+                pos,
+                size,
+                outer,
+                &tmpl.static_ctx,
+            );
+            tctx = tctx.with_call_depth(self.depth);
+            for param in &tmpl.params {
+                let pool =
+                    if param.tunnel { tunnel_params } else { passed_params };
+                let val = if let Some((_, supplied)) = pool
+                    .iter()
+                    .find(|(k, _)| k.as_name() == param.name.as_name())
+                {
+                    supplied.clone()
+                } else if let Some(def) = &param.default {
+                    let mut pctx =
+                        tctx.clone().with_static(param.static_ctx.clone());
+                    let v = eval_var_value(
+                        self.sheet,
+                        def,
+                        &mut pctx,
+                        self.source,
+                        self.host,
+                    )?;
+                    tctx = pctx;
+                    v
+                } else {
+                    Sequence::empty()
+                };
+                tctx.bind_var(param.name.clone(), val);
+            }
+            self.exec_body(&tmpl.body, &tctx, mode, tunnel_params, builder)
+        })();
+        self.active_templates.pop();
+        self.depth -= 1;
+        res
     }
 
     fn run_builtin(
         &mut self,
         node: &Node,
         mode: &ModeName,
+        tunnel_params: &[(OwnedName, Sequence)],
         ctx: &DynamicContext<'d, 'g>,
         builder: &mut ResultBuilder<'_, 'g>,
     ) -> Result<()> {
@@ -760,7 +1008,14 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         .into_iter()
                         .map(|c| Item::from(Node::dom(node.doc_id(), c)))
                         .collect();
-                    self.apply_templates(&children, mode, &[], ctx, builder)
+                    self.apply_templates(
+                        &children,
+                        mode,
+                        &[],
+                        tunnel_params,
+                        ctx,
+                        builder,
+                    )
                 }
                 Some(XdmNodeKind::Text) | Some(XdmNodeKind::Attribute) => {
                     if let Some(v) = view.exi_value(*id) {
@@ -780,6 +1035,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
         body: &[Instruction],
         ctx: &DynamicContext<'d, 'g>,
         mode: &ModeName,
+        tunnel_params: &[(OwnedName, Sequence)],
         builder: &mut ResultBuilder<'_, 'g>,
     ) -> Result<()> {
         let mut local_ctx = ctx.clone();
@@ -825,7 +1081,13 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                             exi::OwnedValue::Str(val.into_boxed_str()),
                         )?;
                     }
-                    self.exec_body(body, &local_ctx, mode, builder)?;
+                    self.exec_body(
+                        body,
+                        &local_ctx,
+                        mode,
+                        tunnel_params,
+                        builder,
+                    )?;
                     builder.close_element();
                 }
                 Instruction::ValueOf {
@@ -875,14 +1137,116 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         },
                     };
                     sort_items(&mut items, sorts, &local_ctx, self.host)?;
-                    let params = self.eval_params(with_params, &local_ctx)?;
+                    let (params, new_tunnels) =
+                        self.eval_params(with_params, &mut local_ctx)?;
+                    let eff_tunnels =
+                        merge_params(tunnel_params, &new_tunnels);
+                    let eff_mode = match target_mode {
+                        ModeName::Current => mode,
+                        other => other,
+                    };
                     self.apply_templates(
                         &items,
-                        target_mode,
+                        eff_mode,
                         &params,
+                        &eff_tunnels,
                         &local_ctx,
                         builder,
                     )?;
+                }
+                Instruction::ApplyImports { with_params, static_ctx: _ } => {
+                    let Some(active) = self.active_templates.last().copied()
+                    else {
+                        continue;
+                    };
+                    let Some(item) = local_ctx.context_item().cloned() else {
+                        continue;
+                    };
+                    let (params, new_tunnels) =
+                        self.eval_params(with_params, &mut local_ctx)?;
+                    let eff_tunnels =
+                        merge_params(tunnel_params, &new_tunnels);
+                    if let Item::Node(node) = &item {
+                        if let Some((tmpl, next_active)) = self
+                            .find_template_filtered(
+                                node,
+                                mode,
+                                &local_ctx,
+                                None,
+                                Some(active.precedence),
+                            )?
+                        {
+                            self.run_template(
+                                tmpl,
+                                next_active,
+                                mode,
+                                item,
+                                1,
+                                1,
+                                &params,
+                                &eff_tunnels,
+                                &local_ctx,
+                                builder,
+                            )?;
+                        } else {
+                            self.run_builtin(
+                                node,
+                                mode,
+                                &eff_tunnels,
+                                &local_ctx,
+                                builder,
+                            )?;
+                        }
+                    }
+                }
+                Instruction::NextMatch { with_params, static_ctx: _ } => {
+                    let Some(active) = self.active_templates.last().copied()
+                    else {
+                        continue;
+                    };
+                    let Some(item) = local_ctx.context_item().cloned() else {
+                        continue;
+                    };
+                    let (params, new_tunnels) =
+                        self.eval_params(with_params, &mut local_ctx)?;
+                    let eff_tunnels =
+                        merge_params(tunnel_params, &new_tunnels);
+                    if let Item::Node(node) = &item {
+                        if let Some((tmpl, next_active)) = self
+                            .find_template_filtered(
+                                node,
+                                mode,
+                                &local_ctx,
+                                Some((
+                                    active.precedence,
+                                    active.priority,
+                                    active.order,
+                                )),
+                                None,
+                            )?
+                        {
+                            self.run_template(
+                                tmpl,
+                                next_active,
+                                mode,
+                                item,
+                                1,
+                                1,
+                                &params,
+                                &eff_tunnels,
+                                &local_ctx,
+                                builder,
+                            )?;
+                        } else {
+                            self.run_builtin(
+                                node,
+                                mode,
+                                &eff_tunnels,
+                                &local_ctx,
+                                builder,
+                            )?;
+                        }
+                    }
                 }
                 Instruction::CallTemplate {
                     name,
@@ -908,7 +1272,10 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                                 ),
                             )
                         })?;
-                    let params = self.eval_params(with_params, &local_ctx)?;
+                    let (params, new_tunnels) =
+                        self.eval_params(with_params, &mut local_ctx)?;
+                    let eff_tunnels =
+                        merge_params(tunnel_params, &new_tunnels);
                     let item = local_ctx
                         .context_item()
                         .cloned()
@@ -918,8 +1285,22 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                                 self.source.document_node(),
                             ))
                         });
+                    let active = ActiveTemplate {
+                        precedence: tmpl.precedence,
+                        priority: tmpl.priority.unwrap_or(0.0),
+                        order: tmpl.order,
+                    };
                     self.run_template(
-                        tmpl, item, 1, 1, &params, &local_ctx, builder,
+                        tmpl,
+                        active,
+                        mode,
+                        item,
+                        1,
+                        1,
+                        &params,
+                        &eff_tunnels,
+                        &local_ctx,
+                        builder,
                     )?;
                 }
                 Instruction::ForEach { select, sorts, body, static_ctx } => {
@@ -935,7 +1316,13 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         let fctx = local_ctx
                             .with_focus(item.clone(), idx + 1, size)
                             .with_current_item(item);
-                        self.exec_body(body, &fctx, mode, builder)?;
+                        self.exec_body(
+                            body,
+                            &fctx,
+                            mode,
+                            tunnel_params,
+                            builder,
+                        )?;
                     }
                 }
                 Instruction::ForEachGroup {
@@ -968,7 +1355,13 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                             .with_focus(first.clone(), idx + 1, size)
                             .with_current_item(first)
                             .with_current_group(seq, key);
-                        self.exec_body(body, &gctx, mode, builder)?;
+                        self.exec_body(
+                            body,
+                            &gctx,
+                            mode,
+                            tunnel_params,
+                            builder,
+                        )?;
                     }
                 }
                 Instruction::Number {
@@ -1000,7 +1393,13 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         .evaluate_with_host(&ictx, self.host)?
                         .effective_boolean_value()?
                     {
-                        self.exec_body(body, &local_ctx, mode, builder)?;
+                        self.exec_body(
+                            body,
+                            &local_ctx,
+                            mode,
+                            tunnel_params,
+                            builder,
+                        )?;
                     }
                 }
                 Instruction::Choose { when, otherwise } => {
@@ -1011,31 +1410,49 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                             .evaluate_with_host(&wctx, self.host)?
                             .effective_boolean_value()?
                         {
-                            self.exec_body(wbody, &local_ctx, mode, builder)?;
+                            self.exec_body(
+                                wbody,
+                                &local_ctx,
+                                mode,
+                                tunnel_params,
+                                builder,
+                            )?;
                             matched = true;
                             break;
                         }
                     }
                     if !matched {
-                        self.exec_body(otherwise, &local_ctx, mode, builder)?;
+                        self.exec_body(
+                            otherwise,
+                            &local_ctx,
+                            mode,
+                            tunnel_params,
+                            builder,
+                        )?;
                     }
                 }
                 Instruction::Variable { name, value, static_ctx } => {
-                    let vctx =
+                    let mut vctx =
                         local_ctx.clone().with_static(static_ctx.clone());
                     let val = eval_var_value(
                         self.sheet,
                         value,
-                        &vctx,
+                        &mut vctx,
                         self.source,
                         self.host,
                     )?;
+                    local_ctx = vctx;
                     local_ctx.bind_var(name.clone(), val);
                 }
                 Instruction::Copy { body } => {
                     if let Some(item) = local_ctx.context_item().cloned() {
                         self.exec_copy(
-                            &item, body, &local_ctx, mode, builder,
+                            &item,
+                            body,
+                            &local_ctx,
+                            mode,
+                            tunnel_params,
+                            builder,
                         )?;
                     }
                 }
@@ -1045,17 +1462,19 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     let seq = select.evaluate_with_host(&ictx, self.host)?;
                     for item in seq.iter() {
                         match item {
-                            Item::Node(Node::Dom { id, .. }) => {
-                                if self.source.kind(*id)
+                            Item::Node(Node::Dom { doc, id }) => {
+                                let src_doc = ictx
+                                    .docs()
+                                    .get_doc(*doc)
+                                    .unwrap_or(self.source);
+                                if src_doc.kind(*id)
                                     == exi::dom::NodeKind::Document
                                 {
-                                    for c in self.source.children(*id) {
-                                        builder
-                                            .import_subtree(self.source, c)?;
+                                    for c in src_doc.children(*id) {
+                                        builder.import_subtree(src_doc, c)?;
                                     }
                                 } else {
-                                    builder
-                                        .import_subtree(self.source, *id)?;
+                                    builder.import_subtree(src_doc, *id)?;
                                 }
                             }
                             Item::Atomic(a) => {
@@ -1082,7 +1501,13 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         static_ctx,
                     )?;
                     builder.open_element(qname)?;
-                    self.exec_body(body, &local_ctx, mode, builder)?;
+                    self.exec_body(
+                        body,
+                        &local_ctx,
+                        mode,
+                        tunnel_params,
+                        builder,
+                    )?;
                     builder.close_element();
                 }
                 Instruction::Attribute {
@@ -1164,11 +1589,132 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                             Item::Atomic(a) => {
                                 builder.emit_value(a.to_exi())?
                             }
-                            Item::Node(Node::Dom { id, .. }) => {
-                                builder.import_subtree(self.source, *id)?;
+                            Item::Node(Node::Dom { doc, id }) => {
+                                let src_doc = ictx
+                                    .docs()
+                                    .get_doc(*doc)
+                                    .unwrap_or(self.source);
+                                builder.import_subtree(src_doc, *id)?;
                             }
                             _ => {}
                         }
+                    }
+                }
+                Instruction::Try { body, catches, static_ctx: _ } => {
+                    let is_doc = builder.current().is_doc;
+                    let mut staged = Document::new(self.source.strings());
+                    let (root_id, rem_nodes) = (
+                        if is_doc {
+                            staged.document_node()
+                        } else {
+                            let w = staged.new_element("_exege_try")?;
+                            staged.set_root(w)?;
+                            w
+                        },
+                        builder.max_nodes.saturating_sub(builder.node_count),
+                    );
+                    let mut staged_builder = ResultBuilder {
+                        dst: &mut staged,
+                        stack: vec![Frame {
+                            id: root_id,
+                            is_doc,
+                            has_child: false,
+                        }],
+                        node_count: 0,
+                        max_nodes: rem_nodes,
+                    };
+                    match self.exec_body(
+                        body,
+                        &local_ctx,
+                        mode,
+                        tunnel_params,
+                        &mut staged_builder,
+                    ) {
+                        Ok(()) => {
+                            if !is_doc {
+                                let staged_view = TreeView::new(&staged);
+                                for attr in staged_view.attributes(root_id) {
+                                    if let Some(aname) =
+                                        staged_view.node_name(attr)
+                                    {
+                                        let val = staged
+                                            .value(attr)
+                                            .map(|v| v.to_owned())
+                                            .unwrap_or_else(|| {
+                                                exi::OwnedValue::Str(
+                                                    staged
+                                                        .content(attr)
+                                                        .into_boxed_str(),
+                                                )
+                                            });
+                                        builder.emit_attribute(
+                                            aname.to_owned(),
+                                            val,
+                                        )?;
+                                    }
+                                }
+                            }
+                            for c in staged.children(root_id) {
+                                builder.import_subtree(&staged, c)?;
+                            }
+                        }
+                        Err(err) => {
+                            let matched = catches.iter().find(|c| {
+                                catch_matches(&c.errors, err.code())
+                            });
+                            let Some(clause) = matched else {
+                                return Err(err);
+                            };
+                            let mut cctx = local_ctx
+                                .clone()
+                                .with_static(clause.static_ctx.clone());
+                            cctx.bind_var(
+                                OwnedName::new(ERR_NS, "code")
+                                    .with_prefix("err"),
+                                Sequence::from(Atomic::QName(
+                                    OwnedName::new(
+                                        ERR_NS,
+                                        err.code().as_str(),
+                                    )
+                                    .with_prefix("err"),
+                                )),
+                            );
+                            cctx.bind_var(
+                                OwnedName::new(ERR_NS, "description")
+                                    .with_prefix("err"),
+                                Sequence::from(Atomic::string(err.detail())),
+                            );
+                            self.exec_body(
+                                &clause.body,
+                                &cctx,
+                                mode,
+                                tunnel_params,
+                                builder,
+                            )?;
+                        }
+                    }
+                }
+                Instruction::Message {
+                    select,
+                    body,
+                    terminate,
+                    static_ctx,
+                } => {
+                    let ictx =
+                        local_ctx.clone().with_static(static_ctx.clone());
+                    let msg = if let Some(sel) = select {
+                        join_seq(
+                            &sel.evaluate_with_host(&ictx, self.host)?,
+                            " ",
+                            &ictx,
+                        )?
+                    } else {
+                        self.eval_body_text(body, &local_ctx)?
+                    };
+                    let term =
+                        terminate.evaluate_with_host(&ictx, self.host)?;
+                    if matches!(term.trim(), "yes" | "true" | "1") {
+                        return Err(Error::new(ErrorCode::Xtmm9000, msg));
                     }
                 }
             }
@@ -1182,6 +1728,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
         body: &[Instruction],
         ctx: &DynamicContext<'d, 'g>,
         mode: &ModeName,
+        tunnel_params: &[(OwnedName, Sequence)],
         builder: &mut ResultBuilder<'_, 'g>,
     ) -> Result<()> {
         match item {
@@ -1189,7 +1736,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                 let view = ctx.view(*doc)?;
                 match view.kind(*id) {
                     Some(XdmNodeKind::Document) => {
-                        self.exec_body(body, ctx, mode, builder)
+                        self.exec_body(body, ctx, mode, tunnel_params, builder)
                     }
                     Some(XdmNodeKind::Element) => {
                         let name = view
@@ -1197,7 +1744,13 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                             .map(|n| n.to_owned())
                             .unwrap_or_else(|| OwnedName::new("", "element"));
                         builder.open_element(name)?;
-                        self.exec_body(body, ctx, mode, builder)?;
+                        self.exec_body(
+                            body,
+                            ctx,
+                            mode,
+                            tunnel_params,
+                            builder,
+                        )?;
                         builder.close_element();
                         Ok(())
                     }
@@ -1236,29 +1789,38 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn eval_params(
         &mut self,
         decls: &[ParamDecl],
-        ctx: &DynamicContext<'d, 'g>,
-    ) -> Result<Vec<(OwnedName, Sequence)>> {
-        let mut out = Vec::with_capacity(decls.len());
+        ctx: &mut DynamicContext<'d, 'g>,
+    ) -> Result<(Vec<(OwnedName, Sequence)>, Vec<(OwnedName, Sequence)>)> {
+        let mut normal = Vec::new();
+        let mut tunnel = Vec::new();
         for p in decls {
             let val = match &p.default {
                 Some(vv) => {
-                    let pctx = ctx.clone().with_static(p.static_ctx.clone());
-                    eval_var_value(
+                    let mut pctx =
+                        ctx.clone().with_static(p.static_ctx.clone());
+                    let v = eval_var_value(
                         self.sheet,
                         vv,
-                        &pctx,
+                        &mut pctx,
                         self.source,
                         self.host,
-                    )?
+                    )?;
+                    *ctx = pctx;
+                    v
                 }
                 None => Sequence::empty(),
             };
-            out.push((p.name.clone(), val));
+            if p.tunnel {
+                tunnel.push((p.name.clone(), val));
+            } else {
+                normal.push((p.name.clone(), val));
+            }
         }
-        Ok(out)
+        Ok((normal, tunnel))
     }
 
     fn eval_body_text(
@@ -1276,29 +1838,250 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                 is_doc: false,
                 has_child: false,
             }],
+            node_count: 0,
+            max_nodes: self.host.max_output_nodes,
         };
-        self.exec_body(body, ctx, &ModeName::Default, &mut tmp_builder)?;
+        self.exec_body(body, ctx, &ModeName::Default, &[], &mut tmp_builder)?;
         Ok(tmp_doc.content(wrapper))
     }
 }
 
-fn eval_seq_body(
+fn body_constructs_nodes(body: &[Instruction]) -> bool {
+    body.iter().any(|i| match i {
+        Instruction::LiteralElement { .. }
+        | Instruction::Element { .. }
+        | Instruction::Copy { .. }
+        | Instruction::CopyOf { .. }
+        | Instruction::Comment { .. }
+        | Instruction::ProcessingInstruction { .. } => true,
+        Instruction::If { body, .. } => body_constructs_nodes(body),
+        Instruction::Choose { when, otherwise } => {
+            when.iter().any(|(_, b, _)| body_constructs_nodes(b))
+                || body_constructs_nodes(otherwise)
+        }
+        Instruction::ForEach { body, .. }
+        | Instruction::ForEachGroup { body, .. } => {
+            body_constructs_nodes(body)
+        }
+        _ => false,
+    })
+}
+
+fn body_is_sequence(body: &[Instruction]) -> bool {
+    !body.is_empty()
+        && body.iter().all(|i| matches!(i, Instruction::Sequence { .. }))
+}
+
+fn catch_matches(errors: &[Box<str>], code: ErrorCode) -> bool {
+    if errors.is_empty() {
+        return true;
+    }
+    let code_str = code.as_str();
+    errors.iter().any(|pat| {
+        let p = pat.as_ref();
+        if p == "*" || p == "err:*" || p == code_str {
+            return true;
+        }
+        if let Some(local) = p.strip_prefix("err:") {
+            return local == "*" || local == code_str;
+        }
+        if let Some(rest) = p.strip_prefix("Q{")
+            && let Some((uri, local)) = rest.split_once('}')
+        {
+            return (uri == ERR_NS || uri == "*")
+                && (local == "*" || local == code_str);
+        }
+        false
+    })
+}
+
+fn strip_document<'g>(
+    source: &Document<'g>,
+    rules: &[SpaceRule],
+) -> Result<Document<'g>> {
+    let mut dst = Document::new(source.strings());
+    let view = TreeView::new(source);
+    let doc_node = source.document_node();
+    for child in source.children(doc_node) {
+        if let Some(copied) =
+            copy_stripped_node(source, &mut dst, child, false, rules, &view)?
+        {
+            if source.kind(child) == exi::dom::NodeKind::Element {
+                dst.set_root(copied)?;
+            } else {
+                dst.append_child(dst.document_node(), copied)?;
+            }
+        }
+    }
+    Ok(dst)
+}
+
+fn should_strip_element(
+    el: NodeId,
+    rules: &[SpaceRule],
+    view: &TreeView<'_, '_>,
+) -> bool {
+    let Some(name) = view.node_name(el) else {
+        return false;
+    };
+    let mut best: Option<(bool, usize, f64, usize)> = None;
+    for r in rules {
+        let (matched, spec) = match &r.test {
+            NameTest::Wildcard => (true, -0.5),
+            NameTest::PrefixWildcard(p) => {
+                let ok = r
+                    .static_ctx
+                    .namespace_uri(p)
+                    .is_some_and(|uri| name.uri() == uri);
+                (ok, -0.25)
+            }
+            NameTest::UriWildcard(u) => (name.uri() == u.as_ref(), -0.25),
+            NameTest::LocalWildcard(l) => {
+                (name.local_name() == l.as_ref(), -0.25)
+            }
+            NameTest::Name(q) => {
+                let ok = match q {
+                    QNameRef::Braced { uri, local } => {
+                        name.uri() == uri.as_ref()
+                            && name.local_name() == local.as_ref()
+                    }
+                    QNameRef::Prefixed { prefix: None, local } => {
+                        name.uri().is_empty()
+                            && name.local_name() == local.as_ref()
+                    }
+                    QNameRef::Prefixed { prefix: Some(p), local } => {
+                        r.static_ctx.namespace_uri(p).is_some_and(|uri| {
+                            name.uri() == uri
+                                && name.local_name() == local.as_ref()
+                        })
+                    }
+                };
+                (ok, 0.0)
+            }
+        };
+        if !matched {
+            continue;
+        }
+        let replace = match best {
+            None => true,
+            Some((_, bp, bs, bo)) => {
+                r.precedence > bp
+                    || (r.precedence == bp
+                        && (spec > bs || (spec == bs && r.order > bo)))
+            }
+        };
+        if replace {
+            best = Some((r.strip, r.precedence, spec, r.order));
+        }
+    }
+    best.is_some_and(|(strip, _, _, _)| strip)
+}
+
+fn copy_stripped_node(
+    src: &Document<'_>,
+    dst: &mut Document<'_>,
+    id: NodeId,
+    strip_text: bool,
+    rules: &[SpaceRule],
+    view: &TreeView<'_, '_>,
+) -> Result<Option<NodeId>> {
+    use exi::dom::NodeKind;
+    match src.kind(id) {
+        NodeKind::Element => {
+            let name = view
+                .node_name(id)
+                .map(|n| n.to_owned())
+                .unwrap_or_else(|| OwnedName::new("", "element"));
+            let new_el = dst.new_element(name.as_name())?;
+            for ns in view.namespace_nodes(id) {
+                if ns.prefix() == Some("xml") {
+                    continue;
+                }
+                if ns.prefix().is_none() && name.as_name().uri().is_empty() {
+                    continue;
+                }
+                let _ = dst.declare_ns(new_el, ns.prefix(), ns.uri());
+            }
+            for attr in view.attributes(id) {
+                if let Some(aname) = view.node_name(attr) {
+                    let val = src
+                        .value(attr)
+                        .map(|v| v.to_owned())
+                        .unwrap_or_else(|| {
+                            exi::OwnedValue::Str(
+                                src.content(attr).into_boxed_str(),
+                            )
+                        });
+                    dst.set_attribute_value(new_el, aname, val)?;
+                }
+            }
+            let child_strip = should_strip_element(id, rules, view);
+            for child in src.children(id) {
+                if let Some(copied) = copy_stripped_node(
+                    src,
+                    dst,
+                    child,
+                    child_strip,
+                    rules,
+                    view,
+                )? {
+                    dst.append_child(new_el, copied)?;
+                }
+            }
+            Ok(Some(new_el))
+        }
+        NodeKind::Text => {
+            if let Some(val) = src.value(id) {
+                if strip_text {
+                    let s = src.content(id);
+                    if s.bytes()
+                        .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                    {
+                        return Ok(None);
+                    }
+                }
+                Ok(Some(dst.new_value(val.to_owned())))
+            } else {
+                let s = src.content(id);
+                if strip_text
+                    && s.bytes()
+                        .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                {
+                    return Ok(None);
+                }
+                Ok(Some(dst.new_text(&s)))
+            }
+        }
+        NodeKind::Comment => Ok(Some(dst.new_comment(&src.content(id)))),
+        NodeKind::ProcessingInstruction => {
+            let target = view
+                .node_name(id)
+                .map(|n| n.local_name().to_string())
+                .unwrap_or_default();
+            Ok(Some(dst.new_pi(&target, &src.content(id))))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn eval_seq_body<'d, 'g>(
     body: &[Instruction],
-    ctx: &mut DynamicContext<'_, '_>,
-    host: &XsltHost<'_, '_, '_>,
+    ctx: &mut DynamicContext<'d, 'g>,
+    host: &XsltHost<'_, 'd, 'g>,
 ) -> Result<Sequence> {
     let mut out = Sequence::empty();
     for instr in body {
         match instr {
             Instruction::Variable { name, value, static_ctx } => {
-                let vctx = ctx.clone().with_static(static_ctx.clone());
+                let mut vctx = ctx.clone().with_static(static_ctx.clone());
                 let val = eval_var_value(
                     host.sheet,
                     value,
-                    &vctx,
+                    &mut vctx,
                     host.source,
                     host,
                 )?;
+                *ctx = vctx;
                 ctx.bind_var(name.clone(), val);
             }
             Instruction::Sequence { select, static_ctx } => {
@@ -1396,13 +2179,21 @@ fn eval_seq_body(
                         is_doc: false,
                         has_child: false,
                     }],
+                    node_count: 0,
+                    max_nodes: host.max_output_nodes,
                 };
-                let mut engine =
-                    Engine { sheet: host.sheet, source: host.source, host };
+                let mut engine = Engine {
+                    sheet: host.sheet,
+                    source: host.source,
+                    host,
+                    active_templates: Vec::new(),
+                    depth: ctx.call_depth(),
+                };
                 engine.exec_body(
                     core::slice::from_ref(other),
                     ctx,
                     &ModeName::Default,
+                    &[],
                     &mut tmp_builder,
                 )?;
                 let text = tmp_doc.content(wrapper);
@@ -1418,14 +2209,57 @@ fn eval_seq_body(
 fn eval_var_value<'d, 'g>(
     sheet: &Stylesheet,
     value: &VarValue,
-    ctx: &DynamicContext<'d, 'g>,
+    ctx: &mut DynamicContext<'d, 'g>,
     source: &'d Document<'g>,
     host: &XsltHost<'_, 'd, 'g>,
 ) -> Result<Sequence> {
     match value {
         VarValue::Select(expr) => expr.evaluate_with_host(ctx, host),
         VarValue::Body(body) => {
-            let mut engine = Engine { sheet, source, host };
+            if body_is_sequence(body) {
+                let mut sctx = ctx.clone();
+                let res = eval_seq_body(body, &mut sctx, host)?;
+                *ctx = sctx;
+                return Ok(res);
+            }
+            if body_constructs_nodes(body) {
+                let mut tmp_doc = Document::new(source.strings());
+                let doc_node = tmp_doc.document_node();
+                let mut tmp_builder = ResultBuilder {
+                    dst: &mut tmp_doc,
+                    stack: vec![Frame {
+                        id: doc_node,
+                        is_doc: true,
+                        has_child: false,
+                    }],
+                    node_count: 0,
+                    max_nodes: host.max_output_nodes,
+                };
+                let mut engine = Engine {
+                    sheet,
+                    source,
+                    host,
+                    active_templates: Vec::new(),
+                    depth: ctx.call_depth(),
+                };
+                engine.exec_body(
+                    body,
+                    ctx,
+                    &ModeName::Default,
+                    &[],
+                    &mut tmp_builder,
+                )?;
+                let doc_id = ctx.docs_mut().add_owned(tmp_doc);
+                let root = ctx.docs().get_doc(doc_id).unwrap().document_node();
+                return Ok(Sequence::one(Item::Node(Node::dom(doc_id, root))));
+            }
+            let mut engine = Engine {
+                sheet,
+                source,
+                host,
+                active_templates: Vec::new(),
+                depth: ctx.call_depth(),
+            };
             let text = engine.eval_body_text(body, ctx)?;
             Ok(Sequence::from(Atomic::string(&text)))
         }

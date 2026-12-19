@@ -21,7 +21,7 @@ use exege::ErrorCode;
 use exege::xdm::{
     Atomic, AtomicType, AtomizationMode, DecimalValue, DocId, DocSet,
     Duration, DurationKind, Integer, Item, Node, Sequence, TreeView, XdmArray,
-    XdmMap, XdmNodeKind, exi_float_to_f64, f64_to_exi_float,
+    XdmFunction, XdmMap, XdmNodeKind, exi_float_to_f64, f64_to_exi_float,
 };
 
 fn pool() -> GlobalStrings {
@@ -413,4 +413,41 @@ fn numeric_and_duration_formatting() {
     assert_eq!(Atomic::double(-0.0).to_xpath_string(), "-0");
     assert_eq!(Atomic::double(999_999.0).to_xpath_string(), "999999");
     assert_eq!(Atomic::double(1_000_000.0).to_xpath_string(), "1E6");
+}
+
+#[test]
+fn function_items_and_owned_docs() {
+    let f = XdmFunction::new(Some(exi::OwnedName::new("", "inc")), 1, 99u32);
+    assert_eq!(f.arity(), 1);
+    assert!(f.name().unwrap().as_name().is("", "inc"));
+    assert_eq!(f.downcast_ref::<u32>(), Some(&99));
+    assert!(f.downcast_ref::<i32>().is_none());
+    assert_eq!(f.clone(), f);
+    let other = XdmFunction::new(None, 1, 99u32);
+    assert_ne!(f, other);
+
+    let item: Item = f.into();
+    assert!(item.as_function().is_some());
+    assert_eq!(
+        Sequence::one(item.clone())
+            .effective_boolean_value()
+            .unwrap_err()
+            .code(),
+        ErrorCode::Forg0006
+    );
+    let docs = DocSet::new();
+    assert_eq!(
+        docs.atomize_item(&item, AtomizationMode::Untyped).unwrap_err().code(),
+        ErrorCode::Foty0013
+    );
+
+    let strings = pool();
+    let mut owned = Document::new(&strings);
+    let root = owned.new_element("tmp").unwrap();
+    owned.set_root(root).unwrap();
+    let mut set = DocSet::new();
+    let id = set.add_owned(owned);
+    assert!(set.get_doc(id).is_some());
+    assert_eq!(set.get_doc(id).unwrap().root(), Some(root));
+    assert!(set.get_doc(DocId(99)).is_none());
 }

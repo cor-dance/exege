@@ -278,3 +278,310 @@ fn maps_arrays_and_lookup() {
         ErrorCode::Foay0001
     );
 }
+
+#[test]
+fn functions_closures_partial_and_dynamic_calls() {
+    let strings = pool();
+    let doc = Document::parse_xml(&strings, br#"<r/>"#).unwrap();
+
+    // Inline functions & lexical closures
+    assert_eq!(eval_str("(function($x) { $x * $x })(6)", &doc), "36");
+    assert_eq!(
+        eval_str(
+            "let $k := 10, $add := function($x) { $x + $k } return $add(5)",
+            &doc
+        ),
+        "15"
+    );
+    // Typed params and return
+    assert_eq!(
+        eval_str(
+            "(function($x as xs:integer) as xs:integer { $x + 1 })(4)",
+            &doc
+        ),
+        "5"
+    );
+    assert_eq!(
+        evaluate(
+            "(function($x as xs:integer) as xs:integer { $x + 1 })('bad')",
+            &doc
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::Xpty0004
+    );
+    assert_eq!(
+        evaluate("(function($x) as xs:integer { 'oops' })(1)", &doc)
+            .unwrap_err()
+            .code(),
+        ErrorCode::Xpty0004
+    );
+
+    // Named function refs, partial application, dynamic arrow,
+    // map/array calls
+    assert_eq!(
+        eval_str("let $f := fn:upper-case#1 return $f('hi')", &doc),
+        "HI"
+    );
+    assert_eq!(
+        eval_str("let $f := xs:integer#1 return $f('42') + 1", &doc),
+        "43"
+    );
+    assert_eq!(
+        eval_str("let $p := concat('a', ?) return $p('b')", &doc),
+        "ab"
+    );
+    assert_eq!(
+        eval_str(
+            "let $sub := function($a, $b) { $a - $b }, $f := $sub(?, 2) return $f(10)",
+            &doc
+        ),
+        "8"
+    );
+    assert_eq!(
+        eval_str(
+            "let $dbl := function($x) { $x * 2 } return 7 => $dbl()",
+            &doc
+        ),
+        "14"
+    );
+    assert_eq!(eval_str("map { 'k': 'v' }('k')", &doc), "v");
+    assert_eq!(eval_str("[10, 20, 30](2)", &doc), "20");
+
+    // Function introspection & errors
+    assert_eq!(eval_str("function-arity(concat#3)", &doc), "3");
+    assert_eq!(eval_str("function-arity(map {})", &doc), "1");
+    assert_eq!(
+        eval_str("string(function-name(fn:upper-case#1))", &doc),
+        "upper-case"
+    );
+    assert_eq!(
+        eval_str("exists(function-name(fn:upper-case#1))", &doc),
+        "true"
+    );
+    assert_eq!(
+        eval_str("empty(function-name(function($x) { $x }))", &doc),
+        "true"
+    );
+    assert_eq!(
+        evaluate("string(function($x) { $x })", &doc).unwrap_err().code(),
+        ErrorCode::Foty0014
+    );
+    assert_eq!(
+        evaluate("data(function($x) { $x })", &doc).unwrap_err().code(),
+        ErrorCode::Foty0013
+    );
+}
+
+#[test]
+fn higher_order_functions() {
+    let strings = pool();
+    let doc = Document::parse_xml(&strings, br#"<r/>"#).unwrap();
+
+    assert_eq!(
+        eval_str("for-each(1 to 4, function($x) { $x * $x })", &doc),
+        "1,4,9,16"
+    );
+    assert_eq!(
+        eval_str("filter(1 to 6, function($x) { $x mod 2 = 0 })", &doc),
+        "2,4,6"
+    );
+    assert_eq!(
+        eval_str("fold-left(1 to 5, 0, function($a, $b) { $a + $b })", &doc),
+        "15"
+    );
+    assert_eq!(
+        eval_str(
+            "fold-right(('a', 'b', 'c'), '', function($x, $acc) { $x || '-' || $acc })",
+            &doc
+        ),
+        "a-b-c-"
+    );
+    assert_eq!(
+        eval_str(
+            "for-each-pair(1 to 3, 10 to 12, function($a, $b) { $a + $b })",
+            &doc
+        ),
+        "11,13,15"
+    );
+    assert_eq!(eval_str("sort((3, 1, 2))", &doc), "1,2,3");
+    assert_eq!(
+        eval_str(
+            "sort(('bbb', 'a', 'cc'), (), function($s) { string-length($s) })",
+            &doc
+        ),
+        "a,cc,bbb"
+    );
+    assert_eq!(eval_str("apply(concat#3, ['a', 'b', 'c'])", &doc), "abc");
+
+    // map:* and array:* HOFs
+    assert_eq!(
+        eval_str(
+            "sort(map:for-each(map { 'a': 1, 'b': 2 }, function($k, $v) { $k || $v }))",
+            &doc
+        ),
+        "a1,b2"
+    );
+    assert_eq!(
+        eval_str(
+            "map:size(map:filter(map { 'a': 1, 'b': 5 }, function($k, $v) { $v > 2 }))",
+            &doc
+        ),
+        "1"
+    );
+    assert_eq!(
+        eval_str(
+            "array:for-each([1, 2, 3], function($x) { $x + 10 })?*",
+            &doc
+        ),
+        "11,12,13"
+    );
+    assert_eq!(
+        eval_str(
+            "array:filter([1, 2, 3, 4], function($x) { $x > 2 })?*",
+            &doc
+        ),
+        "3,4"
+    );
+    assert_eq!(
+        eval_str(
+            "array:fold-left([1, 2, 3], 0, function($a, $b) { $a + $b })",
+            &doc
+        ),
+        "6"
+    );
+    assert_eq!(
+        eval_str(
+            "array:fold-right(['x', 'y'], '', function($x, $acc) { $x || $acc })",
+            &doc
+        ),
+        "xy"
+    );
+    assert_eq!(eval_str("array:sort([3, 1, 2])?*", &doc), "1,2,3");
+    assert_eq!(
+        eval_str(
+            "array:sort(['zz', 'a', 'mmm'], (), function($s) { string-length($s) })?*",
+            &doc
+        ),
+        "a,zz,mmm"
+    );
+}
+
+#[test]
+fn type_expressions_and_casts() {
+    let strings = pool();
+    let doc =
+        Document::parse_xml(&strings, br#"<root><n>1</n></root>"#).unwrap();
+
+    // instance of
+    assert_eq!(eval_str("42 instance of xs:integer", &doc), "true");
+    assert_eq!(eval_str("42 instance of xs:decimal", &doc), "true");
+    assert_eq!(eval_str("42 instance of xs:numeric", &doc), "true");
+    assert_eq!(eval_str("42 instance of xs:string", &doc), "false");
+    assert_eq!(eval_str("() instance of empty-sequence()", &doc), "true");
+    assert_eq!(eval_str("() instance of xs:integer?", &doc), "true");
+    assert_eq!(eval_str("(1, 2) instance of xs:integer+", &doc), "true");
+    assert_eq!(eval_str("(1, 2) instance of xs:integer?", &doc), "false");
+    assert_eq!(eval_str("(1, 'a') instance of item()*", &doc), "true");
+    assert_eq!(eval_str("/root/n instance of element(n)", &doc), "true");
+    assert_eq!(eval_str("/root/n instance of node()", &doc), "true");
+    assert_eq!(
+        eval_str(
+            "map { 'a': 1 } instance of map(xs:string, xs:integer)",
+            &doc
+        ),
+        "true"
+    );
+    assert_eq!(eval_str("[1, 2] instance of array(xs:integer)", &doc), "true");
+    assert_eq!(
+        eval_str("function($x) { $x } instance of function(*)", &doc),
+        "true"
+    );
+    assert_eq!(eval_str("map {} instance of function(*)", &doc), "true");
+
+    // treat as
+    assert_eq!(eval_str("42 treat as xs:integer", &doc), "42");
+    assert_eq!(
+        evaluate("'hi' treat as xs:integer", &doc).unwrap_err().code(),
+        ErrorCode::Xpdy0050
+    );
+
+    // cast as & castable as
+    assert_eq!(eval_str("'123' cast as xs:integer", &doc), "123");
+    assert_eq!(eval_str("() cast as xs:integer?", &doc), "");
+    assert_eq!(
+        evaluate("() cast as xs:integer", &doc).unwrap_err().code(),
+        ErrorCode::Xpty0004
+    );
+    assert_eq!(
+        evaluate("'abc' cast as xs:integer", &doc).unwrap_err().code(),
+        ErrorCode::Forg0001
+    );
+    assert_eq!(eval_str("'123' castable as xs:integer", &doc), "true");
+    assert_eq!(eval_str("'abc' castable as xs:integer", &doc), "false");
+    assert_eq!(eval_str("() castable as xs:integer?", &doc), "true");
+    assert_eq!(eval_str("() castable as xs:integer", &doc), "false");
+}
+
+#[test]
+fn fo40_additions_and_runtime_limits() {
+    let strings = pool();
+    let doc = Document::parse_xml(
+        &strings,
+        br#"<r><a><x id="1">hi</x></a><b><x id="1">hi</x></b></r>"#,
+    )
+    .unwrap();
+
+    assert_eq!(eval_str("distinct-values((1, 2, 1, 3, 2))", &doc), "1,2,3");
+    assert_eq!(eval_str("index-of(('a', 'b', 'a', 'c'), 'a')", &doc), "1,3");
+    assert_eq!(eval_str("deep-equal((1, 2), (1, 2))", &doc), "true");
+    assert_eq!(
+        eval_str("deep-equal(map { 'a': [1, 2] }, map { 'a': [1, 2] })", &doc),
+        "true"
+    );
+    assert_eq!(eval_str("deep-equal(/r/a/x, /r/b/x)", &doc), "true");
+    assert_eq!(eval_str("insert-before(('a', 'c'), 2, 'b')", &doc), "a,b,c");
+    assert_eq!(eval_str("remove(('a', 'b', 'c'), 2)", &doc), "a,c");
+    assert_eq!(eval_str("zero-or-one(5)", &doc), "5");
+    assert_eq!(
+        evaluate("zero-or-one((1, 2))", &doc).unwrap_err().code(),
+        ErrorCode::Forg0003
+    );
+    assert_eq!(
+        evaluate("one-or-more(())", &doc).unwrap_err().code(),
+        ErrorCode::Forg0004
+    );
+    assert_eq!(
+        evaluate("exactly-one((1, 2))", &doc).unwrap_err().code(),
+        ErrorCode::Forg0005
+    );
+    assert_eq!(eval_str("codepoints-to-string((72, 105))", &doc), "Hi");
+    assert_eq!(eval_str("string-to-codepoints('Hi')", &doc), "72,105");
+    assert_eq!(eval_str("compare('a', 'b')", &doc), "-1");
+    assert_eq!(eval_str("compare('b', 'b')", &doc), "0");
+    assert_eq!(eval_str("compare('c', 'b')", &doc), "1");
+    assert_eq!(
+        eval_str("format-number(12345.6, '#,##0.00')", &doc),
+        "12,345.60"
+    );
+    assert_eq!(eval_str("format-number(-42, '#,##0;(#,##0)')", &doc), "(42)");
+    assert_eq!(eval_str("format-number(0.25, '0%')", &doc), "25%");
+
+    // Runtime limits
+    let limited_seq =
+        DynamicContext::new(DocSet::new()).with_max_sequence_len(10);
+    assert_eq!(
+        parse("1 to 100").unwrap().evaluate(&limited_seq).unwrap_err().code(),
+        ErrorCode::LimitExceeded
+    );
+    let limited_depth =
+        DynamicContext::new(DocSet::new()).with_max_call_depth(5);
+    assert_eq!(
+        parse("let $f := function($x) { $x($x) } return $f($f)")
+            .unwrap()
+            .evaluate(&limited_depth)
+            .unwrap_err()
+            .code(),
+        ErrorCode::LimitExceeded
+    );
+}

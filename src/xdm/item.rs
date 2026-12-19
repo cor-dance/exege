@@ -22,8 +22,11 @@
 use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
+use core::any::Any;
+use core::fmt;
 use core::iter::FromIterator;
 
+use exi::OwnedName;
 use exi::dom::NodeId;
 
 use crate::xdm::atomic::Atomic;
@@ -523,6 +526,97 @@ impl XdmArray {
     }
 }
 
+/// An XDM 4.0 function item (XDM 4.0 §2.8.1).
+///
+/// The payload is stored behind an opaque `Rc<dyn Any>` so `xdm` does
+/// not depend on `xpath` AST or closure types. Equality uses pointer
+/// identity.
+///
+/// ```
+/// use exege::xdm::XdmFunction;
+/// let f = XdmFunction::new(Some(exi::OwnedName::new("", "id")), 1, 42u32);
+/// assert_eq!(f.arity(), 1);
+/// assert!(f.name().unwrap().as_name().is("", "id"));
+/// assert_eq!(f.downcast_ref::<u32>(), Some(&42));
+/// assert_eq!(f.clone(), f);
+/// ```
+#[derive(Clone)]
+pub struct XdmFunction {
+    name: Option<OwnedName>,
+    arity: usize,
+    payload: Rc<dyn Any>,
+}
+
+impl XdmFunction {
+    /// Creates a function item with optional `name`, fixed `arity`,
+    /// and an opaque `payload`.
+    ///
+    /// ```
+    /// use exege::xdm::XdmFunction;
+    /// let f = XdmFunction::new(None, 2, "closure");
+    /// assert!(f.name().is_none());
+    /// assert_eq!(f.arity(), 2);
+    /// assert_eq!(f.downcast_ref::<&str>(), Some(&"closure"));
+    /// ```
+    pub fn new(
+        name: Option<OwnedName>,
+        arity: usize,
+        payload: impl Any + 'static,
+    ) -> Self {
+        XdmFunction { name, arity, payload: Rc::new(payload) }
+    }
+
+    /// Returns the function's expanded name, or `None` for anonymous
+    /// inline functions and partial applications.
+    ///
+    /// ```
+    /// use exege::xdm::XdmFunction;
+    /// let anon = XdmFunction::new(None, 0, ());
+    /// assert!(anon.name().is_none());
+    /// ```
+    pub fn name(&self) -> Option<&OwnedName> {
+        self.name.as_ref()
+    }
+
+    /// Returns the function's arity (number of expected arguments).
+    ///
+    /// ```
+    /// use exege::xdm::XdmFunction;
+    /// let f = XdmFunction::new(None, 3, ());
+    /// assert_eq!(f.arity(), 3);
+    /// ```
+    pub fn arity(&self) -> usize {
+        self.arity
+    }
+
+    /// Downcasts the opaque payload to `&T`.
+    ///
+    /// ```
+    /// use exege::xdm::XdmFunction;
+    /// let f = XdmFunction::new(None, 1, 7i64);
+    /// assert_eq!(f.downcast_ref::<i64>(), Some(&7));
+    /// assert!(f.downcast_ref::<u64>().is_none());
+    /// ```
+    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        self.payload.downcast_ref::<T>()
+    }
+}
+
+impl fmt::Debug for XdmFunction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("XdmFunction")
+            .field("name", &self.name)
+            .field("arity", &self.arity)
+            .finish()
+    }
+}
+
+impl PartialEq for XdmFunction {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.payload, &other.payload)
+    }
+}
+
 /// A single XDM 4.0 item.
 ///
 /// ```
@@ -537,6 +631,7 @@ pub enum Item {
     Atomic(Atomic),
     Map(Rc<XdmMap>),
     Array(Rc<XdmArray>),
+    Function(XdmFunction),
 }
 
 impl Item {
@@ -598,6 +693,20 @@ impl Item {
             _ => None,
         }
     }
+
+    /// Returns the inner [`XdmFunction`] if this item is a function.
+    ///
+    /// ```
+    /// use exege::xdm::{Item, XdmFunction};
+    /// let f = XdmFunction::new(None, 1, ());
+    /// assert_eq!(Item::from(f).as_function().unwrap().arity(), 1);
+    /// ```
+    pub fn as_function(&self) -> Option<&XdmFunction> {
+        match self {
+            Item::Function(f) => Some(f),
+            _ => None,
+        }
+    }
 }
 
 impl From<Node> for Item {
@@ -621,6 +730,12 @@ impl From<XdmMap> for Item {
 impl From<XdmArray> for Item {
     fn from(a: XdmArray) -> Self {
         Item::Array(Rc::new(a))
+    }
+}
+
+impl From<XdmFunction> for Item {
+    fn from(f: XdmFunction) -> Self {
+        Item::Function(f)
     }
 }
 

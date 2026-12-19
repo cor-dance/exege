@@ -31,6 +31,12 @@ use core::fmt;
 pub enum ErrorCode {
     /// `err:FORG0001`: invalid value for cast or constructor.
     Forg0001,
+    /// `err:FORG0003`: `fn:zero-or-one` called with more than one item.
+    Forg0003,
+    /// `err:FORG0004`: `fn:one-or-more` called with an empty sequence.
+    Forg0004,
+    /// `err:FORG0005`: `fn:exactly-one` called with length != 1.
+    Forg0005,
     /// `err:FORG0006`: invalid argument type.
     Forg0006,
     /// `err:FOTY0012`: atomizing a node with no typed value.
@@ -63,6 +69,8 @@ pub enum ErrorCode {
     Xpst0081,
     /// `err:XPDY0002`: missing dynamic context item.
     Xpdy0002,
+    /// `err:XPDY0050`: `treat as` sequence type check failed.
+    Xpdy0050,
     /// `err:XTSE0010`: XSLT syntax or structure error.
     Xtse0010,
     /// `err:XTSE0020`: invalid attribute value on an XSLT element.
@@ -87,6 +95,10 @@ pub enum ErrorCode {
     Xtde0410,
     /// `err:XTDE1260`: unknown key name passed to `key()`.
     Xtde1260,
+    /// `err:XTMM9000`: transformation terminated by `xsl:message`.
+    Xtmm9000,
+    /// Runtime recursion, sequence length, or output node limit hit.
+    LimitExceeded,
     /// An error returned by [`exi`].
     Exi,
 }
@@ -102,6 +114,9 @@ impl ErrorCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             ErrorCode::Forg0001 => "FORG0001",
+            ErrorCode::Forg0003 => "FORG0003",
+            ErrorCode::Forg0004 => "FORG0004",
+            ErrorCode::Forg0005 => "FORG0005",
             ErrorCode::Forg0006 => "FORG0006",
             ErrorCode::Foty0012 => "FOTY0012",
             ErrorCode::Foty0013 => "FOTY0013",
@@ -118,6 +133,7 @@ impl ErrorCode {
             ErrorCode::Xpst0017 => "XPST0017",
             ErrorCode::Xpst0081 => "XPST0081",
             ErrorCode::Xpdy0002 => "XPDY0002",
+            ErrorCode::Xpdy0050 => "XPDY0050",
             ErrorCode::Xtse0010 => "XTSE0010",
             ErrorCode::Xtse0020 => "XTSE0020",
             ErrorCode::Xtse0150 => "XTSE0150",
@@ -130,6 +146,8 @@ impl ErrorCode {
             ErrorCode::Xtde0040 => "XTDE0040",
             ErrorCode::Xtde0410 => "XTDE0410",
             ErrorCode::Xtde1260 => "XTDE1260",
+            ErrorCode::Xtmm9000 => "XTMM9000",
+            ErrorCode::LimitExceeded => "LIMIT_EXCEEDED",
             ErrorCode::Exi => "EXI",
         }
     }

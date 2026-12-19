@@ -21,7 +21,7 @@ use exi::OwnedName;
 use exi::dom::{Document, NodeId};
 
 use crate::xdm::{TreeView, XdmNodeKind};
-use crate::xpath::{Expr, StaticContext, parse};
+use crate::xpath::{Expr, NameTest, QNameRef, StaticContext, parse};
 use crate::xslt::avt::ValueTemplate;
 use crate::xslt::pattern::Pattern;
 use crate::{Error, ErrorCode, Result};
@@ -29,12 +29,14 @@ use crate::{Error, ErrorCode, Result};
 /// The XSLT namespace URI.
 pub const XSL_NS: &str = "http://www.w3.org/1999/XSL/Transform";
 
-/// A template mode selector (`#default`, named QName, or `#all`).
+/// A template mode selector (`#default`, named QName, `#all`, or
+/// `#current`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModeName {
     Default,
     Named(OwnedName),
     All,
+    Current,
 }
 
 impl ModeName {
@@ -72,6 +74,25 @@ pub enum VarValue {
 pub struct ParamDecl {
     pub name: OwnedName,
     pub default: Option<VarValue>,
+    pub tunnel: bool,
+    pub static_ctx: StaticContext,
+}
+
+/// A compiled `<xsl:catch>` clause inside `<xsl:try>`.
+#[derive(Clone, Debug)]
+pub struct CatchClause {
+    pub errors: Vec<Box<str>>,
+    pub body: Vec<Instruction>,
+    pub static_ctx: StaticContext,
+}
+
+/// A compiled `<xsl:strip-space>` or `<xsl:preserve-space>` rule.
+#[derive(Clone, Debug)]
+pub(crate) struct SpaceRule {
+    pub test: NameTest,
+    pub strip: bool,
+    pub precedence: usize,
+    pub order: usize,
     pub static_ctx: StaticContext,
 }
 
@@ -227,6 +248,25 @@ pub enum Instruction {
         from: Option<Pattern>,
         level: NumberLevel,
         format: ValueTemplate,
+        static_ctx: StaticContext,
+    },
+    ApplyImports {
+        with_params: Vec<ParamDecl>,
+        static_ctx: StaticContext,
+    },
+    NextMatch {
+        with_params: Vec<ParamDecl>,
+        static_ctx: StaticContext,
+    },
+    Try {
+        body: Vec<Instruction>,
+        catches: Vec<CatchClause>,
+        static_ctx: StaticContext,
+    },
+    Message {
+        select: Option<Expr>,
+        body: Vec<Instruction>,
+        terminate: ValueTemplate,
         static_ctx: StaticContext,
     },
 }
@@ -607,6 +647,7 @@ pub struct Stylesheet {
     pub(crate) keys: Vec<KeyDecl>,
     pub(crate) functions: Vec<FunctionDecl>,
     pub(crate) globals: Vec<GlobalDecl>,
+    pub(crate) space_rules: Vec<SpaceRule>,
 }
 
 struct ModuleCompiler<'r, 'g> {
@@ -619,6 +660,7 @@ struct ModuleCompiler<'r, 'g> {
     keys: Vec<KeyDecl>,
     functions: Vec<FunctionDecl>,
     globals: Vec<GlobalDecl>,
+    space_rules: Vec<SpaceRule>,
 }
 
 impl<'r, 'g> ModuleCompiler<'r, 'g> {
@@ -822,7 +864,28 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                         static_ctx: p.static_ctx,
                     });
                 }
-                "output" | "strip-space" | "preserve-space" => {}
+                "output" => {}
+                "strip-space" | "preserve-space" => {
+                    let strip = local == "strip-space";
+                    let raw = view
+                        .document()
+                        .attribute(child, "elements")
+                        .unwrap_or_default();
+                    for tok in raw.split([' ', '\t', '\r', '\n']) {
+                        if tok.is_empty() {
+                            continue;
+                        }
+                        let test = parse_space_name_test(tok)?;
+                        let order = self.space_rules.len();
+                        self.space_rules.push(SpaceRule {
+                            test,
+                            strip,
+                            precedence: prec,
+                            order,
+                            static_ctx: sc.clone(),
+                        });
+                    }
+                }
                 other => {
                     return Err(Error::new(
                         ErrorCode::Xtse0010,
@@ -909,6 +972,7 @@ impl Stylesheet {
             keys: Vec::new(),
             functions: Vec::new(),
             globals: Vec::new(),
+            space_rules: Vec::new(),
         };
         let version =
             compiler.compile_module(doc, opts.base_uri.as_deref(), None)?;
@@ -918,6 +982,7 @@ impl Stylesheet {
             keys: compiler.keys,
             functions: compiler.functions,
             globals: compiler.globals,
+            space_rules: compiler.space_rules,
         })
     }
 
@@ -1123,6 +1188,7 @@ fn parse_modes(
         match tok {
             "#default" | "#unnamed" => out.push(ModeName::Default),
             "#all" => out.push(ModeName::All),
+            "#current" => out.push(ModeName::Current),
             q => out.push(ModeName::Named(resolve_attr_qname(q, el, view)?)),
         }
     }
@@ -1229,7 +1295,11 @@ fn compile_param(
             if body.is_empty() { None } else { Some(VarValue::Body(body)) }
         }
     };
-    Ok(ParamDecl { name, default, static_ctx: sc.clone() })
+    let tunnel = match doc.attribute(el, "tunnel") {
+        Some(v) => parse_xsl_bool(&v, "tunnel")?,
+        None => false,
+    };
+    Ok(ParamDecl { name, default, tunnel, static_ctx: sc.clone() })
 }
 
 fn compile_body(
@@ -1651,6 +1721,64 @@ fn compile_xsl_instr(
                 static_ctx: sc,
             }
         }
+        "apply-imports" => {
+            let (_, with_params) = compile_sorts_and_params(el, view, &state)?;
+            Instruction::ApplyImports { with_params, static_ctx: sc }
+        }
+        "next-match" => {
+            let (_, with_params) = compile_sorts_and_params(el, view, &state)?;
+            Instruction::NextMatch { with_params, static_ctx: sc }
+        }
+        "try" => {
+            let mut body = Vec::new();
+            let mut catches = Vec::new();
+            for child in view.children(el) {
+                if view.kind(child) == Some(XdmNodeKind::Element)
+                    && let Some(cn) = view.node_name(child)
+                    && cn.uri() == XSL_NS
+                    && cn.local_name() == "catch"
+                {
+                    let cst = update_state(child, view, &state, true)?;
+                    let csc = build_static_context(child, view, &cst);
+                    let raw_errs = doc
+                        .attribute(child, "errors")
+                        .unwrap_or_else(|| "*".into());
+                    let errors: Vec<Box<str>> = raw_errs
+                        .split([' ', '\t', '\r', '\n'])
+                        .filter(|s| !s.is_empty())
+                        .map(Into::into)
+                        .collect();
+                    let cbody = compile_body(child, view, &cst)?;
+                    catches.push(CatchClause {
+                        errors,
+                        body: cbody,
+                        static_ctx: csc,
+                    });
+                    continue;
+                }
+                if let Some(i) = compile_node(child, view, &state)? {
+                    body.push(i);
+                }
+            }
+            Instruction::Try { body, catches, static_ctx: sc }
+        }
+        "message" => {
+            let select =
+                doc.attribute(el, "select").map(|s| parse(&s)).transpose()?;
+            let body = if select.is_none() {
+                compile_body(el, view, &state)?
+            } else {
+                Vec::new()
+            };
+            let term_raw =
+                doc.attribute(el, "terminate").unwrap_or_else(|| "no".into());
+            Instruction::Message {
+                select,
+                body,
+                terminate: ValueTemplate::parse(&term_raw)?,
+                static_ctx: sc,
+            }
+        }
         "fallback" => return Ok(None),
         other => {
             return Err(Error::new(
@@ -1790,4 +1918,38 @@ fn compile_function(
         body,
         static_ctx: sc.clone(),
     })
+}
+
+fn parse_space_name_test(tok: &str) -> Result<NameTest> {
+    if tok == "*" {
+        return Ok(NameTest::Wildcard);
+    }
+    if let Some(prefix) = tok.strip_suffix(":*") {
+        return Ok(NameTest::PrefixWildcard(prefix.into()));
+    }
+    if let Some(local) = tok.strip_prefix("*:") {
+        return Ok(NameTest::LocalWildcard(local.into()));
+    }
+    if let Some(rest) = tok.strip_prefix("Q{")
+        && let Some((uri, local)) = rest.split_once('}')
+    {
+        if local == "*" {
+            return Ok(NameTest::UriWildcard(uri.into()));
+        }
+        return Ok(NameTest::Name(QNameRef::Braced {
+            uri: uri.into(),
+            local: local.into(),
+        }));
+    }
+    if let Some((prefix, local)) = tok.split_once(':') {
+        Ok(NameTest::Name(QNameRef::Prefixed {
+            prefix: Some(prefix.into()),
+            local: local.into(),
+        }))
+    } else {
+        Ok(NameTest::Name(QNameRef::Prefixed {
+            prefix: None,
+            local: tok.into(),
+        }))
+    }
 }

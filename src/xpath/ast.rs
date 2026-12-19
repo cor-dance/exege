@@ -212,6 +212,69 @@ pub enum LookupKey {
     Wildcard,
 }
 
+/// Occurrence indicator on a [`SequenceType`] (XPath 4.0 §2.5.4).
+///
+/// ```
+/// use exege::xpath::Occurrence;
+/// assert_ne!(Occurrence::One, Occurrence::ZeroOrMore);
+/// ```
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Occurrence {
+    One,
+    ZeroOrOne,
+    ZeroOrMore,
+    OneOrMore,
+}
+
+/// An item type in a [`SequenceType`] (XPath 4.0 §2.5.4.2).
+///
+/// ```
+/// use exege::xpath::ItemType;
+/// assert_eq!(ItemType::AnyItem, ItemType::AnyItem);
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ItemType {
+    AnyItem,
+    Node(NodeTest),
+    Atomic(QNameRef),
+    AnyFunction,
+    Function { params: Vec<SequenceType>, ret: Box<SequenceType> },
+    AnyMap,
+    Map { key: QNameRef, value: Box<SequenceType> },
+    AnyArray,
+    Array(Box<SequenceType>),
+}
+
+/// A sequence type matching zero or more items (XPath 4.0 §2.5.4).
+///
+/// ```
+/// use exege::xpath::{ItemType, Occurrence, SequenceType};
+/// let ty = SequenceType::Items {
+///     item: ItemType::AnyItem,
+///     occurrence: Occurrence::ZeroOrMore,
+/// };
+/// assert_ne!(ty, SequenceType::Empty);
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SequenceType {
+    Empty,
+    Items { item: ItemType, occurrence: Occurrence },
+}
+
+/// A single atomic type used by `cast as` and `castable as`
+/// (XPath 4.0 §3.16.2).
+///
+/// ```
+/// use exege::xpath::{QNameRef, SingleType};
+/// let st = SingleType { name: QNameRef::unprefixed("integer"), optional: true };
+/// assert!(st.optional);
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SingleType {
+    pub name: QNameRef,
+    pub optional: bool,
+}
+
 /// An XPath 4.0 expression node.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
@@ -274,5 +337,34 @@ pub enum Expr {
         base: Box<Expr>,
         name: QNameRef,
         args: Vec<Expr>,
+    },
+    InstanceOf {
+        expr: Box<Expr>,
+        ty: SequenceType,
+    },
+    TreatAs {
+        expr: Box<Expr>,
+        ty: SequenceType,
+    },
+    CastableAs {
+        expr: Box<Expr>,
+        ty: SingleType,
+    },
+    CastAs {
+        expr: Box<Expr>,
+        ty: SingleType,
+    },
+    NamedFunctionRef {
+        name: QNameRef,
+        arity: usize,
+    },
+    InlineFunction {
+        params: Vec<(QNameRef, Option<SequenceType>)>,
+        ret: Option<SequenceType>,
+        body: Box<Expr>,
+    },
+    DynamicCall {
+        callee: Box<Expr>,
+        args: Vec<Option<Expr>>,
     },
 }
