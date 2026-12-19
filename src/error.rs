@@ -49,6 +49,18 @@ pub enum ErrorCode {
     Fodt0001,
     /// `err:FODT0002`: overflow or underflow in duration arithmetic.
     Fodt0002,
+    /// `err:FOCA0002`: invalid lexical value.
+    Foca0002,
+    /// `err:XPST0003`: static syntax error.
+    Xpst0003,
+    /// `err:XPST0008`: undeclared variable reference.
+    Xpst0008,
+    /// `err:XPST0017`: unknown function or wrong arity.
+    Xpst0017,
+    /// `err:XPST0081`: unbound namespace prefix.
+    Xpst0081,
+    /// `err:XPDY0002`: missing dynamic context item.
+    Xpdy0002,
     /// An error returned by [`exi`].
     Exi,
 }
@@ -73,6 +85,12 @@ impl ErrorCode {
             ErrorCode::Foar0002 => "FOAR0002",
             ErrorCode::Fodt0001 => "FODT0001",
             ErrorCode::Fodt0002 => "FODT0002",
+            ErrorCode::Foca0002 => "FOCA0002",
+            ErrorCode::Xpst0003 => "XPST0003",
+            ErrorCode::Xpst0008 => "XPST0008",
+            ErrorCode::Xpst0017 => "XPST0017",
+            ErrorCode::Xpst0081 => "XPST0081",
+            ErrorCode::Xpdy0002 => "XPDY0002",
             ErrorCode::Exi => "EXI",
         }
     }

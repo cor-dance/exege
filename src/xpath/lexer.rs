@@ -1,0 +1,496 @@
+// src/xpath/lexer.rs
+//
+// XPath 4.0 lexer
+// Copyright © 2026 Arc Riley
+//
+// This file is free software and available for distribution by
+// the terms of the Apache 2.0 or MIT licenses. Code contributions
+// are welcome only if this notice remains unchanged clearly
+// communicating that changes are made under these same conditions.
+//
+//! Tokenizer for the W3C XPath 4.0 draft (§3.1, §A.2).
+//!
+//! # Key lexical rules
+//!
+//! - **Nested comments**: `(: ... :)` may nest to any depth. An
+//!   unclosed comment fails with [`ErrorCode::Xpst0003`].
+//! - **Non-reserved keywords**: Words like `if`, `div`, `and`, `child`,
+//!   and `node` are emitted as [`TokenKind::Name`]; the parser
+//!   disambiguates them by context.
+//! - **Hyphens and dots in NCNames**: `-` and `.` continue an XML
+//!   NCName, so `local-name` and `descendant-or-self` are single
+//!   [`TokenKind::Name`] tokens. Write `a - b` for subtraction between
+//!   names; `1-2` still tokenizes as `IntLit("1"), Minus, IntLit("2")`.
+//! - **Expanded QNames**: `Q{uri}local` produces
+//!   [`TokenKind::BracedName`]; `Q{uri}*` produces `BracedName` with an
+//!   empty `local` followed by [`TokenKind::Star`].
+
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::{Error, ErrorCode, Result};
+
+/// A token with its byte span inside the source string.
+///
+/// ```
+/// use exege::xpath::lexer::{tokenize, TokenKind};
+/// let tokens = tokenize("a/b")?;
+/// assert_eq!(tokens.len(), 3);
+/// assert_eq!(tokens[0].kind, TokenKind::Name("a".into()));
+/// assert_eq!(tokens[1].kind, TokenKind::Slash);
+/// assert_eq!(tokens[2].kind, TokenKind::Name("b".into()));
+/// # Ok::<(), exege::Error>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Token kinds produced by [`tokenize`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TokenKind {
+    StringLit(Box<str>),
+    IntLit(Box<str>),
+    DecimalLit(Box<str>),
+    DoubleLit(Box<str>),
+    Name(Box<str>),
+    PrefixedName { prefix: Box<str>, local: Box<str> },
+    BracedName { uri: Box<str>, local: Box<str> },
+    PrefixWildcard(Box<str>),
+    LocalWildcard(Box<str>),
+    Slash,
+    SlashSlash,
+    At,
+    ColonColon,
+    DotDot,
+    Dot,
+    Comma,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Pipe,
+    PipePipe,
+    Plus,
+    Minus,
+    Star,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    LtLt,
+    GtGt,
+    Dollar,
+    Bang,
+    Arrow,
+    ColonEq,
+    Question,
+}
+
+/// Tokenizes an XPath 4.0 expression.
+///
+/// ```
+/// use exege::xpath::lexer::{tokenize, TokenKind};
+/// let toks = tokenize("(: outer (: inner :) :) 'it''s' + 1-2")?;
+/// assert_eq!(toks[0].kind, TokenKind::StringLit("it's".into()));
+/// assert_eq!(toks[1].kind, TokenKind::Plus);
+/// assert_eq!(toks[2].kind, TokenKind::IntLit("1".into()));
+/// assert_eq!(toks[3].kind, TokenKind::Minus);
+/// assert_eq!(toks[4].kind, TokenKind::IntLit("2".into()));
+/// # Ok::<(), exege::Error>(())
+/// ```
+pub fn tokenize(input: &str) -> Result<Vec<Token>> {
+    let mut lex = Lexer { src: input, pos: 0 };
+    let mut out = Vec::new();
+    while let Some(tok) = lex.next_token()? {
+        out.push(tok);
+    }
+    Ok(out)
+}
+
+struct Lexer<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> Lexer<'a> {
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
+    }
+
+    fn skip_ws_and_comments(&mut self) -> Result<()> {
+        loop {
+            while matches!(self.peek(), Some(' ' | '\t' | '\r' | '\n')) {
+                self.bump();
+            }
+            if self.rest().starts_with("(:") {
+                let start = self.pos;
+                self.pos += 2;
+                let mut depth = 1usize;
+                while depth > 0 {
+                    if self.rest().starts_with("(:") {
+                        self.pos += 2;
+                        depth += 1;
+                    } else if self.rest().starts_with(":)") {
+                        self.pos += 2;
+                        depth -= 1;
+                    } else if self.bump().is_none() {
+                        return Err(Error::new(
+                            ErrorCode::Xpst0003,
+                            format!("unclosed comment at byte {start}"),
+                        ));
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn next_token(&mut self) -> Result<Option<Token>> {
+        self.skip_ws_and_comments()?;
+        let start = self.pos;
+        let Some(ch) = self.peek() else {
+            return Ok(None);
+        };
+        let kind = match ch {
+            '\'' | '"' => self.lex_string(ch)?,
+            '0'..='9' => self.lex_number()?,
+            '.' => {
+                if self.rest().starts_with("..") {
+                    self.pos += 2;
+                    TokenKind::DotDot
+                } else if self
+                    .rest()
+                    .as_bytes()
+                    .get(1)
+                    .is_some_and(u8::is_ascii_digit)
+                {
+                    self.lex_number()?
+                } else {
+                    self.pos += 1;
+                    TokenKind::Dot
+                }
+            }
+            '/' => {
+                if self.rest().starts_with("//") {
+                    self.pos += 2;
+                    TokenKind::SlashSlash
+                } else {
+                    self.pos += 1;
+                    TokenKind::Slash
+                }
+            }
+            '|' => {
+                if self.rest().starts_with("||") {
+                    self.pos += 2;
+                    TokenKind::PipePipe
+                } else {
+                    self.pos += 1;
+                    TokenKind::Pipe
+                }
+            }
+            '=' => {
+                if self.rest().starts_with("=>") {
+                    self.pos += 2;
+                    TokenKind::Arrow
+                } else {
+                    self.pos += 1;
+                    TokenKind::Eq
+                }
+            }
+            '!' => {
+                if self.rest().starts_with("!=") {
+                    self.pos += 2;
+                    TokenKind::Ne
+                } else {
+                    self.pos += 1;
+                    TokenKind::Bang
+                }
+            }
+            '<' => {
+                if self.rest().starts_with("<=") {
+                    self.pos += 2;
+                    TokenKind::Le
+                } else if self.rest().starts_with("<<") {
+                    self.pos += 2;
+                    TokenKind::LtLt
+                } else {
+                    self.pos += 1;
+                    TokenKind::Lt
+                }
+            }
+            '>' => {
+                if self.rest().starts_with(">=") {
+                    self.pos += 2;
+                    TokenKind::Ge
+                } else if self.rest().starts_with(">>") {
+                    self.pos += 2;
+                    TokenKind::GtGt
+                } else {
+                    self.pos += 1;
+                    TokenKind::Gt
+                }
+            }
+            ':' => {
+                if self.rest().starts_with("::") {
+                    self.pos += 2;
+                    TokenKind::ColonColon
+                } else if self.rest().starts_with(":=") {
+                    self.pos += 2;
+                    TokenKind::ColonEq
+                } else {
+                    return Err(Error::new(
+                        ErrorCode::Xpst0003,
+                        format!("unexpected ':' at byte {start}"),
+                    ));
+                }
+            }
+            '*' => {
+                self.pos += 1;
+                if self.peek() == Some(':') && !self.rest().starts_with("::") {
+                    let after_colon = self.pos + 1;
+                    if self
+                        .src
+                        .get(after_colon..)
+                        .and_then(|s| s.chars().next())
+                        .is_some_and(is_ncname_start)
+                    {
+                        self.pos += 1;
+                        let local = self.read_ncname();
+                        TokenKind::LocalWildcard(local.into())
+                    } else {
+                        TokenKind::Star
+                    }
+                } else {
+                    TokenKind::Star
+                }
+            }
+            '@' => {
+                self.pos += 1;
+                TokenKind::At
+            }
+            ',' => {
+                self.pos += 1;
+                TokenKind::Comma
+            }
+            '(' => {
+                self.pos += 1;
+                TokenKind::LParen
+            }
+            ')' => {
+                self.pos += 1;
+                TokenKind::RParen
+            }
+            '[' => {
+                self.pos += 1;
+                TokenKind::LBracket
+            }
+            ']' => {
+                self.pos += 1;
+                TokenKind::RBracket
+            }
+            '+' => {
+                self.pos += 1;
+                TokenKind::Plus
+            }
+            '-' => {
+                self.pos += 1;
+                TokenKind::Minus
+            }
+            '$' => {
+                self.pos += 1;
+                TokenKind::Dollar
+            }
+            '?' => {
+                self.pos += 1;
+                TokenKind::Question
+            }
+            c if is_ncname_start(c) => self.lex_name_or_braced()?,
+            c => {
+                return Err(Error::new(
+                    ErrorCode::Xpst0003,
+                    format!("unexpected character {c:?} at byte {start}"),
+                ));
+            }
+        };
+        Ok(Some(Token { kind, start, end: self.pos }))
+    }
+
+    fn lex_string(&mut self, quote: char) -> Result<TokenKind> {
+        let start = self.pos;
+        self.bump();
+        let mut out = String::new();
+        loop {
+            match self.bump() {
+                Some(c) if c == quote => {
+                    if self.peek() == Some(quote) {
+                        self.bump();
+                        out.push(quote);
+                    } else {
+                        return Ok(TokenKind::StringLit(out.into_boxed_str()));
+                    }
+                }
+                Some(c) => out.push(c),
+                None => {
+                    return Err(Error::new(
+                        ErrorCode::Xpst0003,
+                        format!("unclosed string literal at byte {start}"),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn lex_number(&mut self) -> Result<TokenKind> {
+        let start = self.pos;
+        let mut has_dot = false;
+        let mut has_exp = false;
+        while matches!(self.peek(), Some('0'..='9')) {
+            self.bump();
+        }
+        if self.peek() == Some('.') && !self.rest().starts_with("..") {
+            has_dot = true;
+            self.bump();
+            while matches!(self.peek(), Some('0'..='9')) {
+                self.bump();
+            }
+        }
+        if matches!(self.peek(), Some('e' | 'E')) {
+            has_exp = true;
+            self.bump();
+            if matches!(self.peek(), Some('+' | '-')) {
+                self.bump();
+            }
+            let exp_start = self.pos;
+            while matches!(self.peek(), Some('0'..='9')) {
+                self.bump();
+            }
+            if self.pos == exp_start {
+                return Err(Error::new(
+                    ErrorCode::Xpst0003,
+                    format!("invalid exponent in number at byte {start}"),
+                ));
+            }
+        }
+        let text = self.src[start..self.pos].into();
+        if has_exp {
+            Ok(TokenKind::DoubleLit(text))
+        } else if has_dot {
+            Ok(TokenKind::DecimalLit(text))
+        } else {
+            Ok(TokenKind::IntLit(text))
+        }
+    }
+
+    fn read_ncname(&mut self) -> &'a str {
+        let start = self.pos;
+        if let Some(c) = self.peek()
+            && is_ncname_start(c)
+        {
+            self.bump();
+            while let Some(c) = self.peek() {
+                if is_ncname_char(c) {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+        }
+        &self.src[start..self.pos]
+    }
+
+    fn lex_name_or_braced(&mut self) -> Result<TokenKind> {
+        // Expanded QName: `Q{uri}local` or `Q{uri}*`.
+        if self.rest().starts_with("Q{") {
+            let start = self.pos;
+            self.pos += 2;
+            let uri_start = self.pos;
+            while let Some(c) = self.peek() {
+                if c == '}' {
+                    break;
+                }
+                if c == '{' {
+                    return Err(Error::new(
+                        ErrorCode::Xpst0003,
+                        format!(
+                            "unexpected '{{' in URIQualifiedName at {start}"
+                        ),
+                    ));
+                }
+                self.bump();
+            }
+            if self.peek() != Some('}') {
+                return Err(Error::new(
+                    ErrorCode::Xpst0003,
+                    format!("unclosed 'Q{{' at byte {start}"),
+                ));
+            }
+            let uri = &self.src[uri_start..self.pos];
+            self.bump();
+            let local = if self.peek().is_some_and(is_ncname_start) {
+                self.read_ncname()
+            } else {
+                ""
+            };
+            if local.is_empty() && self.peek() != Some('*') {
+                return Err(Error::new(
+                    ErrorCode::Xpst0003,
+                    format!("missing local name after 'Q{{...}}' at {start}"),
+                ));
+            }
+            return Ok(TokenKind::BracedName {
+                uri: uri.into(),
+                local: local.into(),
+            });
+        }
+
+        let first = self.read_ncname();
+        // `p:local` or `p:*`, avoiding `::` (axis) and `:=` (let).
+        if self.peek() == Some(':')
+            && !self.rest().starts_with("::")
+            && !self.rest().starts_with(":=")
+        {
+            let after = self.pos + 1;
+            let next = self.src.get(after..).and_then(|s| s.chars().next());
+            if next == Some('*') {
+                self.pos += 2;
+                return Ok(TokenKind::PrefixWildcard(first.into()));
+            }
+            if next.is_some_and(is_ncname_start) {
+                self.pos += 1;
+                let local = self.read_ncname();
+                return Ok(TokenKind::PrefixedName {
+                    prefix: first.into(),
+                    local: local.into(),
+                });
+            }
+        }
+        Ok(TokenKind::Name(first.into()))
+    }
+}
+
+fn is_ncname_start(c: char) -> bool {
+    c == '_' || c.is_alphabetic()
+}
+
+fn is_ncname_char(c: char) -> bool {
+    is_ncname_start(c) || c.is_ascii_digit() || c == '-' || c == '.'
+}

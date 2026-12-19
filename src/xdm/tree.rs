@@ -1042,7 +1042,7 @@ impl<'d, 'g> TreeView<'d, 'g> {
 /// );
 /// # Ok::<(), Box<dyn core::error::Error>>(())
 /// ```
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct DocSet<'d, 'g> {
     docs: Vec<&'d Document<'g>>,
 }

@@ -21,6 +21,7 @@
 //! |---|---|
 //! | [`error`] | W3C error codes and [`Error`] |
 //! | [`xdm`] | XDM 4.0 values, sequences, and [`exi::dom::Document`] view |
+//! | [`xpath`] | XPath 4.0 lexer, parser, and evaluator |
 //!
 //! # Example
 //!
@@ -50,5 +51,6 @@ extern crate std;
 
 pub mod error;
 pub mod xdm;
+pub mod xpath;
 
 pub use error::{Error, ErrorCode, Result};
