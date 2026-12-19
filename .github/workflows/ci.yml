@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: stable
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    working-directory: exege
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: exege
+      - uses: actions/checkout@v6
+        with:
+          repository: arcriley/exi
+          path: exi
+      - run: cargo test
+      - run: cargo test --no-default-features
+      - run: cargo test --all-features
+
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: exege
+      - uses: actions/checkout@v6
+        with:
+          repository: arcriley/exi
+          path: exi
+      - run: cargo fmt --check
+      - name: Check the minimum supported Rust version
+        run: |
+          rustup toolchain install 1.87.0 --profile minimal
+          cargo +1.87.0 check --lib --all-features
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Check documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo doc --no-deps --no-default-features
+          cargo doc --no-deps --all-features
+
+  targets:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: exege
+      - uses: actions/checkout@v6
+        with:
+          repository: arcriley/exi
+          path: exi
+      - run: rustup target add wasm32-unknown-unknown
+      - name: Build no_std for WebAssembly
+        run: cargo build --release --lib --no-default-features --target wasm32-unknown-unknown
+      - name: Build no_std with XSLT for WebAssembly
+        run: cargo build --release --lib --no-default-features --features xslt --target wasm32-unknown-unknown
+      - name: Build all features for WebAssembly
+        run: cargo build --release --lib --all-features --target wasm32-unknown-unknown
