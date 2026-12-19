@@ -1,0 +1,127 @@
+# AGENTS.md
+
+This file is for LLM agents working on this repository. It covers how Arc
+works, how the code is laid out, how to build and test it, the
+relationship to `exi`, and what is still open.
+
+## The project
+
+- `exege` is a Rust crate targeting the W3C **XPath 4.0, XQuery 4.0,
+  and XSLT 4.0** drafts, built on `exi`.
+- Hosted at https://github.com/arcriley/exege
+- License `MIT OR Apache-2.0`.
+- Edition 2024, `rust-version = "1.87"`.
+- One crate with features, no workspace.
+- The core is `no_std + alloc` and always compiled; `std` adds standard
+  library conveniences.
+- Immediate goal: XSLT 4.0 in Rust on `exi::dom::Document`, starting
+  with XDM 4.0 and XPath 4.0. `exege` is purely a Rust crate for now.
+
+## Relationship to `exi`
+
+- `../exi` sits alongside this repository for code review and as a local
+  path dependency.
+- Claude Code and Codex are primarily responsible for `exi`.
+- Do not edit `../exi` while working on `exege` unless Arc explicitly
+  asks.
+- Record any needed `exi` API additions or bugs in `target/LLM.Notes.md`
+  or raise them with Arc.
+
+## Coworking with Arc
+
+- Consider Arc an expert in Python with more than 30 years of experience
+  (starting with Python 1.2 on 68k NetBSD); framing in PEP-8 and PEP-20
+  terms works well.
+- Use direct, simple language.
+- Avoid double negatives and nested conditions.
+- Say what happens and why.
+- Say plainly whether you are reporting what you changed, recommending a
+  change, or asking a question. Keep those apart.
+- Read the actual files before giving advice.
+- Ask when something is unclear instead of guessing.
+- Commit or push only when Arc asks.
+- Arc edits doc comments and doctests himself before committing.
+- Keep changes to comments small and in the existing style unless asked.
+- Spec rules and their reasons belong in doc comments, next to the code
+  they explain.
+- Less is more in docs, but the reasons must not get lost. When removing
+  doc text, check that any rationale it held survives somewhere.
+- Several agents (Codex, Antigravity, Gemini, Claude) may work in this
+  repo. Before editing, read `git status`, `git log`, and
+  `target/LLM.Notes.md` (if present). Leave alone files another agent
+  has uncommitted changes in, and write handoff notes in
+  `target/LLM.Notes.md`.
+- **Two-way doors**: most decisions are two-way doors that can be
+  re-evaluated and changed later once code exists. Prefer moving forward
+  with a clean, revisitable choice over trying to settle every detail
+  before writing code. Pause to confirm up front only for rare one-way
+  doors.
+
+## How code is written here
+
+- Test-driven, doctests first.
+- Each public item gets a doctest (a Rust example in its rustdoc
+  comment) that works as its unit test.
+- Module docs cite the W3C specification sections they implement and
+  carry tables of rules where helpful.
+- `rustfmt.toml` enforces 79-column code and 72-column comments.
+- Broken and private rustdoc intra-doc links are denied as errors.
+
+## Layout
+
+| Path | What it holds |
+|---|---|
+| `Cargo.toml` | Package metadata, `exi` path dependency, and features |
+| `src/lib.rs` | Crate docs, lints, and module list |
+| `README.md` | Project overview, build commands, and status |
+| `AGENTS.md` | Conventions, `exi` boundary, and open design questions |
+| `rustfmt.toml` | Formatting rules matching `exi` |
+
+## Features
+
+Default: `std`.
+
+| Feature | Adds |
+|---|---|
+| `std` | Enables `exi/std` and standard library conveniences |
+
+XSLT and XQuery will layer onto XPath as features once designed.
+
+## Build and test
+
+```sh
+cargo test                                         # default features
+cargo test --all-features                          # everything
+cargo build --lib --no-default-features            # no_std + alloc crate
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+cargo clippy --all-targets --all-features -- -D warnings
+```
+
+Feature-gated items can't be doc links from code that is always built.
+Check `cargo doc` with features off when you add feature-gated items.
+
+## Current design choices (two-way doors)
+
+These choices can be revisited as code and tests teach us more:
+
+- **Spec target**: W3C XPath 4.0, XQuery 4.0, and XSLT 4.0 drafts.
+- **Tree model**: `exi::dom::Document` first. Streaming on `exi` Layer 1
+  is a possible future goal.
+- **Names**: resolve QNames against `Document::strings()` and match with
+  `GlobalName` integers.
+- **Values (`exi::Value` / XDM 4.0)**: XDM 4.0 `Item`/`Atomic` types
+  reuse `exi`'s value types (`Decimal`, `DateTime`, `Name`/`GlobalName`).
+  Default to Basic XSLT untyped atomization with a zero-parse fast path
+  over `exi::Value`, plus opt-in typed mode. Because `exi` always has
+  the schema, modifying or copying a document without changing its
+  schema should preserve typed `exi::Value`.
+- **Adjacent text nodes**: `exi` may be updated to merge successive
+  string nodes (also useful when nodes use different character sets).
+  Until then, `exege` handles unmerged text nodes cleanly.
+
+## Future / Out of scope for now
+
+- Streaming or event-based evaluation on `exi` Layer 1.
+- C ABI, Python bindings, or a CLI binary.
+- Full XSD validation beyond EXI typed values.

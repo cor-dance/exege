@@ -1,0 +1,27 @@
+[package]
+name = "exege"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.87"
+license = "MIT OR Apache-2.0"
+description = "XPath, XSLT, and XQuery built on exi"
+repository = "https://github.com/arcriley/exege"
+include = [
+    "/src/**",
+    "/README.md",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+]
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+exi = { path = "../exi", default-features = false, features = ["dom"] }
+
+[dev-dependencies]
+exi = { path = "../exi", default-features = false, features = ["dom", "xml"] }
+
+[features]
+default = ["std"]
+std = ["exi/std"]
