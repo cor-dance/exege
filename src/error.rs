@@ -69,6 +69,14 @@ pub enum ErrorCode {
     Xtse0020,
     /// `err:XTSE0150`: invalid stylesheet root element.
     Xtse0150,
+    /// `err:XTSE0165`: failed to resolve included or imported module.
+    Xtse0165,
+    /// `err:XTSE0180`: circular `xsl:include`.
+    Xtse0180,
+    /// `err:XTSE0200`: `xsl:import` after another declaration.
+    Xtse0200,
+    /// `err:XTSE0210`: circular `xsl:import`.
+    Xtse0210,
     /// `err:XTSE0340`: invalid XSLT match pattern or value template.
     Xtse0340,
     /// `err:XTSE0740`: invalid `xsl:function` declaration.
@@ -113,6 +121,10 @@ impl ErrorCode {
             ErrorCode::Xtse0010 => "XTSE0010",
             ErrorCode::Xtse0020 => "XTSE0020",
             ErrorCode::Xtse0150 => "XTSE0150",
+            ErrorCode::Xtse0165 => "XTSE0165",
+            ErrorCode::Xtse0180 => "XTSE0180",
+            ErrorCode::Xtse0200 => "XTSE0200",
+            ErrorCode::Xtse0210 => "XTSE0210",
             ErrorCode::Xtse0340 => "XTSE0340",
             ErrorCode::Xtse0740 => "XTSE0740",
             ErrorCode::Xtde0040 => "XTDE0040",

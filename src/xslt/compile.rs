@@ -13,7 +13,7 @@
 
 use alloc::boxed::Box;
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -88,6 +88,8 @@ pub struct KeyDecl {
 #[derive(Clone, Debug)]
 pub struct FunctionDecl {
     pub name: OwnedName,
+    pub precedence: usize,
+    pub order: usize,
     pub params: Vec<ParamDecl>,
     pub body: Vec<Instruction>,
     pub static_ctx: StaticContext,
@@ -117,6 +119,7 @@ pub struct Template {
     pub name: Option<OwnedName>,
     pub modes: Vec<ModeName>,
     pub priority: Option<f64>,
+    pub precedence: usize,
     pub order: usize,
     pub params: Vec<ParamDecl>,
     pub body: Vec<Instruction>,
@@ -228,6 +231,359 @@ pub enum Instruction {
     },
 }
 
+/// A stylesheet module returned by a [`ModuleResolver`].
+///
+/// `uri` must be a canonical identifier for the module so circular
+/// includes/imports and diamond imports are detected accurately even
+/// when referenced through different relative `href` spellings.
+#[derive(Copy, Clone)]
+pub struct ResolvedModule<'a, 'g> {
+    pub uri: &'a str,
+    pub document: &'a Document<'g>,
+}
+
+/// Capability-based resolver for `xsl:include` and `xsl:import`.
+///
+/// `exege` never accesses the filesystem or network directly. Callers
+/// decide which stylesheet modules an untrusted stylesheet may load.
+///
+/// ```
+/// # use exi::dom::Document;
+/// # use exi::strings::{GlobalConfig, GlobalStrings};
+/// use exege::xslt::{CompileOptions, MemoryResolver, Stylesheet};
+/// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+/// let lib = Document::parse_xml(
+///     &strings,
+///     br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+///       <xsl:template match="b"><strong><xsl:apply-templates/></strong></xsl:template>
+///     </xsl:stylesheet>"#,
+/// )?;
+/// let main = Document::parse_xml(
+///     &strings,
+///     br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+///       <xsl:import href="lib.xsl"/>
+///       <xsl:template match="/"><div><xsl:apply-templates/></div></xsl:template>
+///     </xsl:stylesheet>"#,
+/// )?;
+/// let mut resolver = MemoryResolver::new();
+/// resolver.add("lib.xsl", &lib);
+/// let opts = CompileOptions::new()
+///     .with_resolver(&resolver)
+///     .with_base_uri("main.xsl");
+/// let sheet = Stylesheet::compile_with(&main, &opts)?;
+/// assert_eq!(sheet.template_count(), 2);
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
+pub trait ModuleResolver<'g> {
+    /// Resolves `href` relative to `base_uri` and returns the module
+    /// document and its canonical URI.
+    fn resolve<'a>(
+        &'a self,
+        href: &str,
+        base_uri: Option<&str>,
+    ) -> Result<ResolvedModule<'a, 'g>>;
+}
+
+/// An in-memory [`ModuleResolver`] with pure-string relative path
+/// resolution and traversal protection.
+///
+/// Rejects URI schemes (containing `:`), null bytes, and `..` segments
+/// that escape above the root.
+///
+/// ```
+/// # use exi::dom::Document;
+/// # use exi::strings::{GlobalConfig, GlobalStrings};
+/// use exege::ErrorCode;
+/// use exege::xslt::{MemoryResolver, ModuleResolver};
+/// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+/// let doc = Document::new(&strings);
+/// let mut resolver = MemoryResolver::new();
+/// resolver.add("shared/common.xsl", &doc);
+/// assert_eq!(
+///     resolver.resolve("../shared/common.xsl", Some("pages/main.xsl"))?.uri,
+///     "shared/common.xsl"
+/// );
+/// assert_eq!(
+///     resolver.resolve("../../secret.xsl", Some("pages/main.xsl")).err().unwrap().code(),
+///     ErrorCode::Xtse0165
+/// );
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
+#[derive(Default)]
+pub struct MemoryResolver<'a, 'g> {
+    modules: Vec<(Box<str>, &'a Document<'g>)>,
+}
+
+impl<'a, 'g> MemoryResolver<'a, 'g> {
+    /// Creates an empty in-memory module resolver.
+    ///
+    /// ```
+    /// use exege::xslt::MemoryResolver;
+    /// let r: MemoryResolver<'_, '_> = MemoryResolver::new();
+    /// assert!(r.is_empty());
+    /// ```
+    pub fn new() -> Self {
+        MemoryResolver { modules: Vec::new() }
+    }
+
+    /// Returns true if no modules are registered.
+    ///
+    /// ```
+    /// use exege::xslt::MemoryResolver;
+    /// let r: MemoryResolver<'_, '_> = MemoryResolver::new();
+    /// assert!(r.is_empty());
+    /// ```
+    pub fn is_empty(&self) -> bool {
+        self.modules.is_empty()
+    }
+
+    /// Registers a parsed stylesheet document under a canonical `uri`.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xslt::MemoryResolver;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let doc = Document::new(&strings);
+    /// let mut r = MemoryResolver::new();
+    /// r.add("lib.xsl", &doc);
+    /// assert!(!r.is_empty());
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn add(&mut self, uri: &str, doc: &'a Document<'g>) {
+        let key = normalize_relative_path(uri, None)
+            .unwrap_or_else(|_| uri.to_string())
+            .into_boxed_str();
+        if let Some((_, slot)) =
+            self.modules.iter_mut().find(|(k, _)| *k == key)
+        {
+            *slot = doc;
+        } else {
+            self.modules.push((key, doc));
+        }
+    }
+}
+
+impl<'g> ModuleResolver<'g> for MemoryResolver<'_, 'g> {
+    fn resolve<'b>(
+        &'b self,
+        href: &str,
+        base_uri: Option<&str>,
+    ) -> Result<ResolvedModule<'b, 'g>> {
+        let key = normalize_relative_path(href, base_uri)?;
+        self.modules
+            .iter()
+            .find(|(k, _)| k.as_ref() == key.as_str())
+            .map(|(k, doc)| ResolvedModule { uri: k.as_ref(), document: doc })
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Xtse0165,
+                    "module not found or not permitted",
+                )
+            })
+    }
+}
+
+fn normalize_relative_path(
+    href: &str,
+    base_uri: Option<&str>,
+) -> Result<String> {
+    if href.is_empty() || href.contains('\0') || href.contains(':') {
+        return Err(Error::new(
+            ErrorCode::Xtse0165,
+            "module not found or not permitted",
+        ));
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    if !href.starts_with('/')
+        && let Some(base) = base_uri
+        && let Some((dir, _)) = base.rsplit_once('/')
+    {
+        for seg in dir.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                if parts.pop().is_none() {
+                    return Err(Error::new(
+                        ErrorCode::Xtse0165,
+                        "module not found or not permitted",
+                    ));
+                }
+            } else {
+                parts.push(seg);
+            }
+        }
+    }
+    for seg in href.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if parts.pop().is_none() {
+                return Err(Error::new(
+                    ErrorCode::Xtse0165,
+                    "module not found or not permitted",
+                ));
+            }
+        } else {
+            parts.push(seg);
+        }
+    }
+    if parts.is_empty() {
+        return Err(Error::new(
+            ErrorCode::Xtse0165,
+            "module not found or not permitted",
+        ));
+    }
+    Ok(parts.join("/"))
+}
+
+/// Options for [`Stylesheet::compile_with`].
+///
+/// By default there is no [`ModuleResolver`], so any `xsl:include` or
+/// `xsl:import` fails with [`ErrorCode::Xtse0165`].
+///
+/// ```
+/// use exege::xslt::CompileOptions;
+/// let opts: CompileOptions<'_, '_> = CompileOptions::new()
+///     .with_max_depth(8)
+///     .with_max_modules(16);
+/// assert_eq!(opts.max_depth(), 8);
+/// assert_eq!(opts.max_modules(), 16);
+/// ```
+#[derive(Clone)]
+pub struct CompileOptions<'r, 'g> {
+    resolver: Option<&'r dyn ModuleResolver<'g>>,
+    base_uri: Option<Box<str>>,
+    max_depth: usize,
+    max_modules: usize,
+}
+
+impl<'r, 'g> Default for CompileOptions<'r, 'g> {
+    fn default() -> Self {
+        CompileOptions::new()
+    }
+}
+
+impl<'r, 'g> CompileOptions<'r, 'g> {
+    /// Creates default compile options (no resolver, `max_depth = 32`,
+    /// `max_modules = 64`).
+    ///
+    /// ```
+    /// use exege::xslt::CompileOptions;
+    /// let opts: CompileOptions<'_, '_> = CompileOptions::new();
+    /// assert_eq!(opts.max_depth(), 32);
+    /// assert_eq!(opts.max_modules(), 64);
+    /// ```
+    pub fn new() -> Self {
+        CompileOptions {
+            resolver: None,
+            base_uri: None,
+            max_depth: 32,
+            max_modules: 64,
+        }
+    }
+
+    /// Sets the [`ModuleResolver`] used for `xsl:include` and
+    /// `xsl:import`.
+    ///
+    /// ```
+    /// use exege::xslt::{CompileOptions, MemoryResolver};
+    /// let r: MemoryResolver<'_, '_> = MemoryResolver::new();
+    /// let _opts = CompileOptions::new().with_resolver(&r);
+    /// ```
+    pub fn with_resolver(
+        mut self,
+        resolver: &'r dyn ModuleResolver<'g>,
+    ) -> Self {
+        self.resolver = Some(resolver);
+        self
+    }
+
+    /// Sets the base URI of the root stylesheet module.
+    ///
+    /// ```
+    /// use exege::xslt::CompileOptions;
+    /// let opts: CompileOptions<'_, '_> =
+    ///     CompileOptions::new().with_base_uri("app/main.xsl");
+    /// assert_eq!(opts.base_uri(), Some("app/main.xsl"));
+    /// ```
+    pub fn with_base_uri(mut self, uri: &str) -> Self {
+        self.base_uri = Some(uri.into());
+        self
+    }
+
+    /// Sets the maximum include/import nesting depth.
+    ///
+    /// ```
+    /// use exege::xslt::CompileOptions;
+    /// let opts: CompileOptions<'_, '_> = CompileOptions::new().with_max_depth(4);
+    /// assert_eq!(opts.max_depth(), 4);
+    /// ```
+    pub fn with_max_depth(mut self, max_depth: usize) -> Self {
+        self.max_depth = max_depth;
+        self
+    }
+
+    /// Sets the maximum total number of modules loaded per stylesheet.
+    ///
+    /// ```
+    /// use exege::xslt::CompileOptions;
+    /// let opts: CompileOptions<'_, '_> =
+    ///     CompileOptions::new().with_max_modules(10);
+    /// assert_eq!(opts.max_modules(), 10);
+    /// ```
+    pub fn with_max_modules(mut self, max_modules: usize) -> Self {
+        self.max_modules = max_modules;
+        self
+    }
+
+    /// Returns the configured root base URI, if any.
+    ///
+    /// ```
+    /// use exege::xslt::CompileOptions;
+    /// let opts: CompileOptions<'_, '_> = CompileOptions::new();
+    /// assert_eq!(opts.base_uri(), None);
+    /// ```
+    pub fn base_uri(&self) -> Option<&str> {
+        self.base_uri.as_deref()
+    }
+
+    /// Returns the maximum include/import nesting depth.
+    ///
+    /// ```
+    /// use exege::xslt::CompileOptions;
+    /// let opts: CompileOptions<'_, '_> = CompileOptions::new();
+    /// assert_eq!(opts.max_depth(), 32);
+    /// ```
+    pub fn max_depth(&self) -> usize {
+        self.max_depth
+    }
+
+    /// Returns the maximum total number of modules loaded.
+    ///
+    /// ```
+    /// use exege::xslt::CompileOptions;
+    /// let opts: CompileOptions<'_, '_> = CompileOptions::new();
+    /// assert_eq!(opts.max_modules(), 64);
+    /// ```
+    pub fn max_modules(&self) -> usize {
+        self.max_modules
+    }
+}
+
+/// A compiled global `xsl:variable` or `xsl:param`.
+#[derive(Clone, Debug)]
+pub(crate) struct GlobalDecl {
+    pub name: OwnedName,
+    pub default: Option<VarValue>,
+    pub is_param: bool,
+    pub precedence: usize,
+    pub order: usize,
+    pub static_ctx: StaticContext,
+}
+
 /// A compiled XSLT 4.0 stylesheet ready to run against source
 /// [`exi::dom::Document`]s.
 ///
@@ -250,28 +606,34 @@ pub struct Stylesheet {
     pub(crate) templates: Vec<Template>,
     pub(crate) keys: Vec<KeyDecl>,
     pub(crate) functions: Vec<FunctionDecl>,
-    pub(crate) globals:
-        Vec<(OwnedName, Option<VarValue>, bool, StaticContext)>,
+    pub(crate) globals: Vec<GlobalDecl>,
 }
 
-impl Stylesheet {
-    /// Compiles an XSLT stylesheet from a parsed DOM document.
-    ///
-    /// Returns [`ErrorCode::Xtse0150`] if the root element is not
-    /// `xsl:stylesheet` or `xsl:transform`, and
-    /// [`ErrorCode::Xtse0010`] if `version` is missing.
-    ///
-    /// ```
-    /// # use exi::dom::Document;
-    /// # use exi::strings::{GlobalConfig, GlobalStrings};
-    /// use exege::ErrorCode;
-    /// use exege::xslt::Stylesheet;
-    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
-    /// let bad = Document::parse_xml(&strings, br#"<not-xslt/>"#)?;
-    /// assert_eq!(Stylesheet::compile(&bad).unwrap_err().code(), ErrorCode::Xtse0150);
-    /// # Ok::<(), exi::Error>(())
-    /// ```
-    pub fn compile(doc: &Document<'_>) -> Result<Self> {
+struct ModuleCompiler<'r, 'g> {
+    opts: &'r CompileOptions<'r, 'g>,
+    active_stack: Vec<Box<str>>,
+    visited: Vec<Box<str>>,
+    loaded_modules: usize,
+    next_precedence: usize,
+    templates: Vec<Template>,
+    keys: Vec<KeyDecl>,
+    functions: Vec<FunctionDecl>,
+    globals: Vec<GlobalDecl>,
+}
+
+impl<'r, 'g> ModuleCompiler<'r, 'g> {
+    fn compile_module(
+        &mut self,
+        doc: &Document<'g>,
+        base_uri: Option<&str>,
+        forced_precedence: Option<usize>,
+    ) -> Result<Box<str>> {
+        if self.active_stack.len() > self.opts.max_depth {
+            return Err(Error::new(
+                ErrorCode::Xtse0165,
+                "include/import nesting exceeds max_depth",
+            ));
+        }
         let view = TreeView::new(doc);
         let Some(root) = doc.root() else {
             return Err(Error::new(
@@ -303,10 +665,9 @@ impl Stylesheet {
         };
         let root_state = update_state(root, &view, &base_state, true)?;
 
-        let mut templates = Vec::new();
-        let mut keys = Vec::new();
-        let mut functions = Vec::new();
-        let mut globals = Vec::new();
+        let mut seen_non_import = false;
+        let mut my_precedence: Option<usize> = forced_precedence;
+
         for child in view.children(root) {
             if view.kind(child) != Some(XdmNodeKind::Element) {
                 continue;
@@ -317,28 +678,149 @@ impl Stylesheet {
             if name.uri() != XSL_NS {
                 continue;
             }
+            let local = name.local_name();
+            if local == "import" {
+                if seen_non_import {
+                    return Err(Error::new(
+                        ErrorCode::Xtse0200,
+                        "xsl:import must precede other declarations",
+                    ));
+                }
+                let href = doc.attribute(child, "href").ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Xtse0010,
+                        "xsl:import missing 'href'",
+                    )
+                })?;
+                let resolver = self.opts.resolver.ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Xtse0165,
+                        "xsl:import requires a ModuleResolver",
+                    )
+                })?;
+                let resolved = resolver.resolve(&href, base_uri)?;
+                if self.active_stack.iter().any(|u| u.as_ref() == resolved.uri)
+                {
+                    return Err(Error::new(
+                        ErrorCode::Xtse0210,
+                        format!("circular xsl:import of '{}'", resolved.uri),
+                    ));
+                }
+                if self.visited.iter().any(|u| u.as_ref() == resolved.uri) {
+                    continue;
+                }
+                if self.loaded_modules >= self.opts.max_modules {
+                    return Err(Error::new(
+                        ErrorCode::Xtse0165,
+                        "stylesheet exceeds max_modules",
+                    ));
+                }
+                self.loaded_modules += 1;
+                let uri_box: Box<str> = resolved.uri.into();
+                self.active_stack.push(uri_box.clone());
+                self.visited.push(uri_box.clone());
+                let res = self.compile_module(
+                    resolved.document,
+                    Some(resolved.uri),
+                    None,
+                );
+                self.active_stack.pop();
+                res?;
+                continue;
+            }
+
+            seen_non_import = true;
+            let prec = *my_precedence.get_or_insert_with(|| {
+                let p = self.next_precedence;
+                self.next_precedence += 1;
+                p
+            });
+
+            if local == "include" {
+                let href = doc.attribute(child, "href").ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Xtse0010,
+                        "xsl:include missing 'href'",
+                    )
+                })?;
+                let resolver = self.opts.resolver.ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Xtse0165,
+                        "xsl:include requires a ModuleResolver",
+                    )
+                })?;
+                let resolved = resolver.resolve(&href, base_uri)?;
+                if self.active_stack.iter().any(|u| u.as_ref() == resolved.uri)
+                {
+                    return Err(Error::new(
+                        ErrorCode::Xtse0180,
+                        format!("circular xsl:include of '{}'", resolved.uri),
+                    ));
+                }
+                if self.visited.iter().any(|u| u.as_ref() == resolved.uri) {
+                    continue;
+                }
+                if self.loaded_modules >= self.opts.max_modules {
+                    return Err(Error::new(
+                        ErrorCode::Xtse0165,
+                        "stylesheet exceeds max_modules",
+                    ));
+                }
+                self.loaded_modules += 1;
+                let uri_box: Box<str> = resolved.uri.into();
+                self.active_stack.push(uri_box.clone());
+                self.visited.push(uri_box.clone());
+                let res = self.compile_module(
+                    resolved.document,
+                    Some(resolved.uri),
+                    Some(prec),
+                );
+                self.active_stack.pop();
+                res?;
+                continue;
+            }
+
             let st = update_state(child, &view, &root_state, true)?;
             let sc = build_static_context(child, &view, &st);
-            match name.local_name() {
+            match local {
                 "template" => {
-                    let order = templates.len();
-                    templates.push(compile_template(
-                        child, &view, &st, &sc, order,
+                    let order = self.templates.len();
+                    self.templates.push(compile_template(
+                        child, &view, &st, &sc, prec, order,
                     )?);
                 }
                 "key" => {
-                    keys.push(compile_key(child, &view, &sc)?);
+                    self.keys.push(compile_key(child, &view, &sc)?);
                 }
                 "function" => {
-                    functions.push(compile_function(child, &view, &st, &sc)?);
+                    let order = self.functions.len();
+                    self.functions.push(compile_function(
+                        child, &view, &st, &sc, prec, order,
+                    )?);
                 }
                 "variable" => {
+                    let order = self.globals.len();
                     let (vname, val) = compile_var(child, &view, &st, &sc)?;
-                    globals.push((vname, Some(val), false, sc));
+                    self.globals.push(GlobalDecl {
+                        name: vname,
+                        default: Some(val),
+                        is_param: false,
+                        precedence: prec,
+                        order,
+                        static_ctx: sc,
+                    });
                 }
                 "param" => {
+                    let order = self.globals.len();
                     let p = compile_param(child, &view, &st, &sc)?;
-                    globals.push((p.name, p.default, true, p.static_ctx));
+                    self.globals.push(GlobalDecl {
+                        name: p.name,
+                        default: p.default,
+                        is_param: true,
+                        precedence: prec,
+                        order,
+                        static_ctx: p.static_ctx,
+                    });
                 }
                 "output" | "strip-space" | "preserve-space" => {}
                 other => {
@@ -349,12 +831,93 @@ impl Stylesheet {
                 }
             }
         }
+        Ok(version.into_boxed_str())
+    }
+}
+
+impl Stylesheet {
+    /// Compiles an XSLT stylesheet with default [`CompileOptions`] (no
+    /// module resolver; `xsl:include` and `xsl:import` are denied).
+    ///
+    /// Returns [`ErrorCode::Xtse0150`] if the root element is not
+    /// `xsl:stylesheet` or `xsl:transform`, and
+    /// [`ErrorCode::Xtse0010`] if `version` is missing.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::ErrorCode;
+    /// use exege::xslt::Stylesheet;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let bad = Document::parse_xml(&strings, br#"<not-xslt/>"#)?;
+    /// assert_eq!(Stylesheet::compile(&bad).unwrap_err().code(), ErrorCode::Xtse0150);
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn compile(doc: &Document<'_>) -> Result<Self> {
+        Stylesheet::compile_with(doc, &CompileOptions::new())
+    }
+
+    /// Compiles an XSLT stylesheet with explicit [`CompileOptions`]
+    /// (module resolver, base URI, depth and module limits).
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xslt::{CompileOptions, MemoryResolver, Stylesheet};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let base = Document::parse_xml(
+    ///     &strings,
+    ///     br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    ///       <xsl:template match="/"><base/></xsl:template>
+    ///     </xsl:stylesheet>"#,
+    /// )?;
+    /// let main = Document::parse_xml(
+    ///     &strings,
+    ///     br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    ///       <xsl:import href="base.xsl"/>
+    ///     </xsl:stylesheet>"#,
+    /// )?;
+    /// let mut resolver = MemoryResolver::new();
+    /// resolver.add("base.xsl", &base);
+    /// let opts = CompileOptions::new()
+    ///     .with_resolver(&resolver)
+    ///     .with_base_uri("main.xsl");
+    /// let sheet = Stylesheet::compile_with(&main, &opts)?;
+    /// assert_eq!(sheet.template_count(), 1);
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    pub fn compile_with<'g>(
+        doc: &Document<'g>,
+        opts: &CompileOptions<'_, 'g>,
+    ) -> Result<Self> {
+        let mut active_stack = Vec::new();
+        let mut visited = Vec::new();
+        if let Some(root_uri) = opts.base_uri.as_deref() {
+            let norm = normalize_relative_path(root_uri, None)
+                .unwrap_or_else(|_| root_uri.to_string())
+                .into_boxed_str();
+            active_stack.push(norm.clone());
+            visited.push(norm);
+        }
+        let mut compiler = ModuleCompiler {
+            opts,
+            active_stack,
+            visited,
+            loaded_modules: 1,
+            next_precedence: 0,
+            templates: Vec::new(),
+            keys: Vec::new(),
+            functions: Vec::new(),
+            globals: Vec::new(),
+        };
+        let version =
+            compiler.compile_module(doc, opts.base_uri.as_deref(), None)?;
         Ok(Stylesheet {
-            version: version.into_boxed_str(),
-            templates,
-            keys,
-            functions,
-            globals,
+            version,
+            templates: compiler.templates,
+            keys: compiler.keys,
+            functions: compiler.functions,
+            globals: compiler.globals,
         })
     }
 
@@ -574,6 +1137,7 @@ fn compile_template(
     view: &TreeView<'_, '_>,
     state: &CompileState,
     sc: &StaticContext,
+    precedence: usize,
     order: usize,
 ) -> Result<Template> {
     let doc = view.document();
@@ -620,6 +1184,7 @@ fn compile_template(
         name,
         modes,
         priority,
+        precedence,
         order,
         params,
         body,
@@ -1186,6 +1751,8 @@ fn compile_function(
     view: &TreeView<'_, '_>,
     state: &CompileState,
     sc: &StaticContext,
+    precedence: usize,
+    order: usize,
 ) -> Result<FunctionDecl> {
     let doc = view.document();
     let raw_name = doc.attribute(el, "name").ok_or_else(|| {
@@ -1215,5 +1782,12 @@ fn compile_function(
             body.push(instr);
         }
     }
-    Ok(FunctionDecl { name, params, body, static_ctx: sc.clone() })
+    Ok(FunctionDecl {
+        name,
+        precedence,
+        order,
+        params,
+        body,
+        static_ctx: sc.clone(),
+    })
 }

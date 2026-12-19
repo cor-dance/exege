@@ -20,8 +20,9 @@ XSLT 4.0 drafts, built on [`exi`](https://github.com/arcriley/exi).
   compiler, and transformer preserving typed `exi::Value` on `xsl:copy`
   and `xsl:copy-of`. Supports templates, modes, priorities, params,
   variables, `sort`, `if`, `choose`, `for-each`, `for-each-group`,
-  `number`, `xsl:key`/`key()`, `xsl:function`, `current()`, and dynamic
-  node constructors.
+  `number`, `xsl:key`/`key()`, `xsl:function`, `current()`,
+  `xsl:include`/`xsl:import` (deny-by-default via `ModuleResolver`, no
+  filesystem or network access), and dynamic node constructors.
 - **Pure Rust, `no_std + alloc`**: Matches `exi`. XQuery 4.0 is planned
   to share the same core.
 

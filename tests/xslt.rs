@@ -16,7 +16,10 @@ use exi::{Decimal, OwnedName, OwnedValue, Value};
 
 use exege::ErrorCode;
 use exege::xdm::{Atomic, Sequence};
-use exege::xslt::{Stylesheet, TransformOptions};
+use exege::xslt::{
+    CompileOptions, MemoryResolver, ModuleResolver, Stylesheet,
+    TransformOptions,
+};
 
 fn pool() -> GlobalStrings {
     GlobalStrings::new(GlobalConfig::new()).expect("GlobalStrings")
@@ -397,5 +400,259 @@ fn xsl_for_each_group_and_number() {
     assert_eq!(
         out.to_xml().unwrap(),
         r#"<out><by><g key="a" n="3"/><g key="b" n="2"/></by><adj><g key="b" n="1"/><g key="a" n="1"/><g key="b" n="1"/><g key="a" n="2"/></adj><nums><v>03</v><a>b</a><r>IX</r><m>1.11.2</m></nums></out>"#
+    );
+}
+
+#[test]
+fn include_import_precedence_and_resolver_security() {
+    let strings = pool();
+    let src = Document::parse_xml(
+        &strings,
+        br#"<doc><item kind="x">hi</item></doc>"#,
+    )
+    .unwrap();
+
+    // Deny-by-default: no resolver rejects xsl:import and xsl:include.
+    let no_res_imp = Document::parse_xml(
+        &strings,
+        br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+          <xsl:import href="lib.xsl"/>
+        </xsl:stylesheet>"#,
+    )
+    .unwrap();
+    assert_eq!(
+        Stylesheet::compile(&no_res_imp).unwrap_err().code(),
+        ErrorCode::Xtse0165
+    );
+    let no_res_inc = Document::parse_xml(
+        &strings,
+        br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+          <xsl:include href="lib.xsl"/>
+        </xsl:stylesheet>"#,
+    )
+    .unwrap();
+    assert_eq!(
+        Stylesheet::compile(&no_res_inc).unwrap_err().code(),
+        ErrorCode::Xtse0165
+    );
+
+    // Import precedence beats template priority and overrides named
+    // templates, globals, and functions.
+    let imported = Document::parse_xml(
+        &strings,
+        br#"<xsl:stylesheet version="4.0" exclude-result-prefixes="f" xmlns:f="urn:f" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+          <xsl:variable name="label" select="'imported'"/>
+          <xsl:function name="f:tag"><xsl:sequence select="'old'"/></xsl:function>
+          <xsl:template name="n"><n>old</n></xsl:template>
+          <xsl:template match="item" priority="100"><imp><xsl:value-of select="."/></imp></xsl:template>
+        </xsl:stylesheet>"#,
+    )
+    .unwrap();
+    let main_imp = Document::parse_xml(
+        &strings,
+        br#"<xsl:stylesheet version="4.0" exclude-result-prefixes="f" xmlns:f="urn:f" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+          <xsl:import href="../shared/base.xsl"/>
+          <xsl:variable name="label" select="'main'"/>
+          <xsl:function name="f:tag"><xsl:sequence select="'new'"/></xsl:function>
+          <xsl:template name="n"><n>new</n></xsl:template>
+          <xsl:template match="/doc">
+            <out label="{$label}" tag="{f:tag()}"><xsl:call-template name="n"/><xsl:apply-templates select="item"/></out>
+          </xsl:template>
+          <xsl:template match="item"><main><xsl:value-of select="."/></main></xsl:template>
+        </xsl:stylesheet>"#,
+    )
+    .unwrap();
+    let mut resolver = MemoryResolver::new();
+    resolver.add("shared/base.xsl", &imported);
+    let opts = CompileOptions::new()
+        .with_resolver(&resolver)
+        .with_base_uri("app/main.xsl");
+    let sheet = Stylesheet::compile_with(&main_imp, &opts).unwrap();
+    assert_eq!(
+        sheet.transform(&src).unwrap().to_xml().unwrap(),
+        r#"<out label="main" tag="new"><n>new</n><main>hi</main></out>"#
+    );
+
+    // Path traversal and URI schemes rejected uniformly with XTSE0165.
+    assert_eq!(
+        resolver
+            .resolve("../../etc/passwd", Some("app/main.xsl"))
+            .err()
+            .unwrap()
+            .code(),
+        ErrorCode::Xtse0165
+    );
+    assert_eq!(
+        resolver
+            .resolve("file:///etc/passwd", Some("app/main.xsl"))
+            .err()
+            .unwrap()
+            .code(),
+        ErrorCode::Xtse0165
+    );
+
+    // xsl:include keeps the same precedence so higher priority wins.
+    let inc_part = Document::parse_xml(
+        &strings,
+        br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+          <xsl:template match="item" priority="5"><hi-prio><xsl:value-of select="."/></hi-prio></xsl:template>
+        </xsl:stylesheet>"#,
+    )
+    .unwrap();
+    let main_inc = Document::parse_xml(
+        &strings,
+        br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+          <xsl:include href="part.xsl"/>
+          <xsl:template match="/doc"><out><xsl:apply-templates select="item"/></out></xsl:template>
+          <xsl:template match="item" priority="1"><lo-prio/></xsl:template>
+        </xsl:stylesheet>"#,
+    )
+    .unwrap();
+    let mut r_inc = MemoryResolver::new();
+    r_inc.add("part.xsl", &inc_part);
+    let inc_sheet = Stylesheet::compile_with(
+        &main_inc,
+        &CompileOptions::new().with_resolver(&r_inc).with_base_uri("main.xsl"),
+    )
+    .unwrap();
+    assert_eq!(
+        inc_sheet.transform(&src).unwrap().to_xml().unwrap(),
+        "<out><hi-prio>hi</hi-prio></out>"
+    );
+
+    // xsl:import after another declaration -> XTSE0200.
+    let late_imp = Document::parse_xml(
+        &strings,
+        br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+          <xsl:template match="/"><a/></xsl:template>
+          <xsl:import href="part.xsl"/>
+        </xsl:stylesheet>"#,
+    )
+    .unwrap();
+    assert_eq!(
+        Stylesheet::compile_with(
+            &late_imp,
+            &CompileOptions::new()
+                .with_resolver(&r_inc)
+                .with_base_uri("main.xsl"),
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::Xtse0200
+    );
+}
+
+#[test]
+fn include_import_cycles_diamonds_and_limits() {
+    let strings = pool();
+
+    // Circular xsl:include -> XTSE0180.
+    let inc_a = Document::parse_xml(
+        &strings,
+        br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:include href="b.xsl"/></xsl:stylesheet>"#,
+    )
+    .unwrap();
+    let inc_b = Document::parse_xml(
+        &strings,
+        br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:include href="a.xsl"/></xsl:stylesheet>"#,
+    )
+    .unwrap();
+    let mut r_inc = MemoryResolver::new();
+    r_inc.add("a.xsl", &inc_a);
+    r_inc.add("b.xsl", &inc_b);
+    assert_eq!(
+        Stylesheet::compile_with(
+            &inc_a,
+            &CompileOptions::new()
+                .with_resolver(&r_inc)
+                .with_base_uri("a.xsl"),
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::Xtse0180
+    );
+
+    // Circular xsl:import -> XTSE0210.
+    let imp_a = Document::parse_xml(
+        &strings,
+        br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:import href="b.xsl"/></xsl:stylesheet>"#,
+    )
+    .unwrap();
+    let imp_b = Document::parse_xml(
+        &strings,
+        br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:import href="a.xsl"/></xsl:stylesheet>"#,
+    )
+    .unwrap();
+    let mut r_imp = MemoryResolver::new();
+    r_imp.add("a.xsl", &imp_a);
+    r_imp.add("b.xsl", &imp_b);
+    assert_eq!(
+        Stylesheet::compile_with(
+            &imp_a,
+            &CompileOptions::new()
+                .with_resolver(&r_imp)
+                .with_base_uri("a.xsl"),
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::Xtse0210
+    );
+
+    // Diamond import deduplicates `common.xsl`.
+    let common = Document::parse_xml(
+        &strings,
+        br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:template match="c"><c/></xsl:template></xsl:stylesheet>"#,
+    )
+    .unwrap();
+    let left = Document::parse_xml(
+        &strings,
+        br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:import href="common.xsl"/><xsl:template match="l"><l/></xsl:template></xsl:stylesheet>"#,
+    )
+    .unwrap();
+    let right = Document::parse_xml(
+        &strings,
+        br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:import href="common.xsl"/><xsl:template match="r"><r/></xsl:template></xsl:stylesheet>"#,
+    )
+    .unwrap();
+    let top = Document::parse_xml(
+        &strings,
+        br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:import href="left.xsl"/><xsl:import href="right.xsl"/></xsl:stylesheet>"#,
+    )
+    .unwrap();
+    let mut r_dia = MemoryResolver::new();
+    r_dia.add("common.xsl", &common);
+    r_dia.add("left.xsl", &left);
+    r_dia.add("right.xsl", &right);
+    let sheet = Stylesheet::compile_with(
+        &top,
+        &CompileOptions::new().with_resolver(&r_dia).with_base_uri("top.xsl"),
+    )
+    .unwrap();
+    assert_eq!(sheet.template_count(), 3);
+
+    // max_depth and max_modules limits -> XTSE0165.
+    assert_eq!(
+        Stylesheet::compile_with(
+            &top,
+            &CompileOptions::new()
+                .with_resolver(&r_dia)
+                .with_base_uri("top.xsl")
+                .with_max_depth(1),
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::Xtse0165
+    );
+    assert_eq!(
+        Stylesheet::compile_with(
+            &top,
+            &CompileOptions::new()
+                .with_resolver(&r_dia)
+                .with_base_uri("top.xsl")
+                .with_max_modules(2),
+        )
+        .unwrap_err()
+        .code(),
+        ErrorCode::Xtse0165
     );
 }

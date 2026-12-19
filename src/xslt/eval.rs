@@ -207,18 +207,38 @@ impl Stylesheet {
             base_ctx.bind_var(name.clone(), val.clone());
         }
 
+        // Pick the highest (precedence, order) declaration for each
+        // global variable/param name so importing modules override
+        // imported ones.
+        let mut winning_globals: Vec<&crate::xslt::compile::GlobalDecl> =
+            Vec::new();
+        for g in &self.globals {
+            if let Some(pos) = winning_globals
+                .iter()
+                .position(|w| w.name.as_name() == g.name.as_name())
+            {
+                let cur = winning_globals[pos];
+                if (g.precedence, g.order) > (cur.precedence, cur.order) {
+                    winning_globals[pos] = g;
+                }
+            } else {
+                winning_globals.push(g);
+            }
+        }
+        winning_globals.sort_by_key(|g| g.order);
+
         // Build global variables with a temporary host so globals can
         // invoke `xsl:function`.
         let mut globals: Vec<(OwnedName, Sequence)> = Vec::new();
         let mut key_index: Vec<(OwnedName, Vec<(Atomic, Node)>)> = Vec::new();
-        for (name, default, is_param, sc) in &self.globals {
-            if *is_param
+        for g in winning_globals {
+            if g.is_param
                 && let Some((_, supplied)) = opts
                     .params
                     .iter()
-                    .find(|(k, _)| k.as_name() == name.as_name())
+                    .find(|(k, _)| k.as_name() == g.name.as_name())
             {
-                globals.push((name.clone(), supplied.clone()));
+                globals.push((g.name.clone(), supplied.clone()));
                 continue;
             }
             let tmp_host = XsltHost {
@@ -228,15 +248,16 @@ impl Stylesheet {
                 key_index: &key_index,
                 atomization: opts.atomization,
             };
-            let val = match default {
+            let val = match &g.default {
                 Some(vv) => {
-                    let gctx = base_ctx.clone().with_static(sc.clone());
+                    let gctx =
+                        base_ctx.clone().with_static(g.static_ctx.clone());
                     eval_var_value(self, vv, &gctx, source, &tmp_host)?
                 }
                 None => Sequence::empty(),
             };
-            base_ctx.bind_var(name.clone(), val.clone());
-            globals.push((name.clone(), val));
+            base_ctx.bind_var(g.name.clone(), val.clone());
+            globals.push((g.name.clone(), val));
         }
 
         if !self.keys.is_empty() {
@@ -289,10 +310,17 @@ impl HostFunctions for XsltHost<'_, '_, '_> {
         if name.as_name().is(FN_NS, "key") && args.len() == 2 {
             return Some(self.eval_key(&args[0], &args[1], ctx));
         }
-        // User-defined `xsl:function` matching `(name, arity)`.
-        let func = self.sheet.functions.iter().find(|f| {
-            f.name.as_name() == name.as_name() && f.params.len() == args.len()
-        })?;
+        // User-defined `xsl:function` matching `(name, arity)`,
+        // picking the highest `(precedence, order)`.
+        let func = self
+            .sheet
+            .functions
+            .iter()
+            .filter(|f| {
+                f.name.as_name() == name.as_name()
+                    && f.params.len() == args.len()
+            })
+            .max_by_key(|f| (f.precedence, f.order))?;
         Some(self.eval_user_function(func, args))
     }
 }
@@ -611,7 +639,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
         mode: &ModeName,
         ctx: &DynamicContext<'d, 'g>,
     ) -> Result<Option<&'s Template>> {
-        let mut best: Option<(&'s Template, f64, usize)> = None;
+        let mut best: Option<(&'s Template, usize, f64, usize)> = None;
         for tmpl in &self.sheet.templates {
             let Some(pat) = &tmpl.match_pattern else {
                 continue;
@@ -628,17 +656,20 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                 let eff = tmpl.priority.unwrap_or(default_prio);
                 let replace = match best {
                     None => true,
-                    Some((_, best_prio, best_ord)) => {
-                        eff > best_prio
-                            || (eff == best_prio && tmpl.order > best_ord)
+                    Some((_, best_prec, best_prio, best_ord)) => {
+                        tmpl.precedence > best_prec
+                            || (tmpl.precedence == best_prec
+                                && (eff > best_prio
+                                    || (eff == best_prio
+                                        && tmpl.order > best_ord)))
                     }
                 };
                 if replace {
-                    best = Some((tmpl, eff, tmpl.order));
+                    best = Some((tmpl, tmpl.precedence, eff, tmpl.order));
                 }
             }
         }
-        Ok(best.map(|(t, _, _)| t))
+        Ok(best.map(|(t, _, _, _)| t))
     }
 
     fn apply_templates(
@@ -862,11 +893,12 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         .sheet
                         .templates
                         .iter()
-                        .find(|t| {
+                        .filter(|t| {
                             t.name
                                 .as_ref()
                                 .is_some_and(|n| n.as_name() == name.as_name())
                         })
+                        .max_by_key(|t| (t.precedence, t.order))
                         .ok_or_else(|| {
                             Error::new(
                                 ErrorCode::Xtde0040,
