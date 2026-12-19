@@ -26,8 +26,8 @@ use alloc::vec::Vec;
 use crate::xdm::{Node, TreeView, XdmNodeKind};
 use crate::xpath::eval::match_node_test;
 use crate::xpath::{
-    Axis, BinaryOp, DynamicContext, Expr, NameTest, NodeTest, StaticContext,
-    Step, parse,
+    Axis, BinaryOp, DynamicContext, Expr, HostFunctions, NameTest, NodeTest,
+    StaticContext, Step, parse,
 };
 use crate::{Error, ErrorCode, Result};
 
@@ -125,10 +125,30 @@ impl Pattern {
         ctx: &DynamicContext<'_, '_>,
         static_ctx: &StaticContext,
     ) -> Result<Option<f64>> {
+        self.matched_priority_inner(node, ctx, static_ctx, None)
+    }
+
+    pub(crate) fn matched_priority_with_host(
+        &self,
+        node: &Node,
+        ctx: &DynamicContext<'_, '_>,
+        static_ctx: &StaticContext,
+        host: &dyn HostFunctions,
+    ) -> Result<Option<f64>> {
+        self.matched_priority_inner(node, ctx, static_ctx, Some(host))
+    }
+
+    fn matched_priority_inner(
+        &self,
+        node: &Node,
+        ctx: &DynamicContext<'_, '_>,
+        static_ctx: &StaticContext,
+        host: Option<&dyn HostFunctions>,
+    ) -> Result<Option<f64>> {
         let view = ctx.view(node.doc_id())?;
         let mut best: Option<f64> = None;
         for branch in &self.branches {
-            if branch_matches(branch, node, &view, ctx, static_ctx)? {
+            if branch_matches(branch, node, &view, ctx, static_ctx, host)? {
                 best = Some(match best {
                     None => branch.default_priority,
                     Some(cur) if branch.default_priority > cur => {
@@ -287,6 +307,7 @@ fn branch_matches(
     view: &TreeView<'_, '_>,
     ctx: &DynamicContext<'_, '_>,
     sc: &StaticContext,
+    host: Option<&dyn HostFunctions>,
 ) -> Result<bool> {
     if branch.steps.is_empty() {
         return Ok(branch.rooted
@@ -300,9 +321,11 @@ fn branch_matches(
         view,
         ctx,
         sc,
+        host,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn match_step_at(
     steps: &[PatternStep],
     rooted: bool,
@@ -311,13 +334,14 @@ fn match_step_at(
     view: &TreeView<'_, '_>,
     ctx: &DynamicContext<'_, '_>,
     sc: &StaticContext,
+    host: Option<&dyn HostFunctions>,
 ) -> Result<bool> {
     let step = &steps[idx];
     if !match_node_test(step.axis, &step.test, node, view, sc) {
         return Ok(false);
     }
     if !step.predicates.is_empty()
-        && !predicates_match(step, node, view, ctx, sc)?
+        && !predicates_match(step, node, view, ctx, sc, host)?
     {
         return Ok(false);
     }
@@ -337,7 +361,16 @@ fn match_step_at(
     if step.descendant_gap {
         let mut cur = parent_of(node, view);
         while let Some(anc) = cur {
-            if match_step_at(steps, rooted, idx - 1, &anc, view, ctx, sc)? {
+            if match_step_at(
+                steps,
+                rooted,
+                idx - 1,
+                &anc,
+                view,
+                ctx,
+                sc,
+                host,
+            )? {
                 return Ok(true);
             }
             cur = parent_of(&anc, view);
@@ -347,7 +380,7 @@ fn match_step_at(
         let Some(p) = parent_of(node, view) else {
             return Ok(false);
         };
-        match_step_at(steps, rooted, idx - 1, &p, view, ctx, sc)
+        match_step_at(steps, rooted, idx - 1, &p, view, ctx, sc, host)
     }
 }
 
@@ -366,6 +399,7 @@ fn predicates_match(
     view: &TreeView<'_, '_>,
     ctx: &DynamicContext<'_, '_>,
     sc: &StaticContext,
+    host: Option<&dyn HostFunctions>,
 ) -> Result<bool> {
     // Sibling peers matching this step's NodeTest supply positional
     // context for numeric predicates like `item[1]`.
@@ -400,7 +434,10 @@ fn predicates_match(
     base_ctx = base_ctx.with_static(sc.clone());
 
     for pred in &step.predicates {
-        let res = pred.evaluate(&base_ctx)?;
+        let res = match host {
+            Some(h) => pred.evaluate_with_host(&base_ctx, h)?,
+            None => pred.evaluate(&base_ctx)?,
+        };
         let keep = if res.len() == 1
             && let Some(crate::xdm::Item::Atomic(a)) = res.first()
             && a.atomic_type().is_numeric()

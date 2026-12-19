@@ -73,6 +73,8 @@ pub enum TokenKind {
     RParen,
     LBracket,
     RBracket,
+    LBrace,
+    RBrace,
     Pipe,
     PipePipe,
     Plus,
@@ -89,6 +91,7 @@ pub enum TokenKind {
     Dollar,
     Bang,
     Arrow,
+    Colon,
     ColonEq,
     Question,
 }
@@ -257,10 +260,8 @@ impl<'a> Lexer<'a> {
                     self.pos += 2;
                     TokenKind::ColonEq
                 } else {
-                    return Err(Error::new(
-                        ErrorCode::Xpst0003,
-                        format!("unexpected ':' at byte {start}"),
-                    ));
+                    self.pos += 1;
+                    TokenKind::Colon
                 }
             }
             '*' => {
@@ -306,6 +307,14 @@ impl<'a> Lexer<'a> {
             ']' => {
                 self.pos += 1;
                 TokenKind::RBracket
+            }
+            '{' => {
+                self.pos += 1;
+                TokenKind::LBrace
+            }
+            '}' => {
+                self.pos += 1;
+                TokenKind::RBrace
             }
             '+' => {
                 self.pos += 1;

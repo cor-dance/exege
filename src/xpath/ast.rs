@@ -198,6 +198,20 @@ pub enum BinaryOp {
     SimpleMap,
 }
 
+/// A key specifier for postfix or unary `?` lookup (XPath 4.0 §3.11.3).
+///
+/// ```
+/// use exege::xpath::LookupKey;
+/// assert_eq!(LookupKey::Name("id".into()), LookupKey::Name("id".into()));
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub enum LookupKey {
+    Name(Box<str>),
+    Integer(i64),
+    Expr(Box<Expr>),
+    Wildcard,
+}
+
 /// An XPath 4.0 expression node.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
@@ -218,6 +232,16 @@ pub enum Expr {
         base: Box<Expr>,
         predicates: Vec<Expr>,
     },
+    MapConstructor(Vec<(Expr, Expr)>),
+    ArrayConstructor {
+        square: bool,
+        items: Vec<Expr>,
+    },
+    Lookup {
+        base: Box<Expr>,
+        key: LookupKey,
+    },
+    UnaryLookup(LookupKey),
     Sequence(Vec<Expr>),
     Unary {
         op: UnaryOp,

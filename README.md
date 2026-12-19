@@ -3,21 +3,67 @@
 `exege` is a Rust crate targeting the W3C XPath 4.0, XQuery 4.0, and
 XSLT 4.0 drafts, built on [`exi`](https://github.com/arcriley/exi).
 
-## What it aims to do
+## What it does
 
-- XSLT 4.0 in Rust on `exi::dom::Document` as the immediate goal,
-  starting with XDM 4.0 and XPath 4.0.
-- XQuery 4.0 sharing the same core later.
-- A pure Rust crate for now, with a `no_std` core using `alloc` that
-  matches `exi`.
+- **XDM 4.0 (`xdm`)**: Atomic values (reusing `exi::Decimal`,
+  `exi::DateTime`, and `exi::Name`/`GlobalName`), items, maps, arrays,
+  sequences, and a `TreeView` / `DocSet` adapter over
+  `exi::dom::Document` that handles unmerged text nodes and offers both
+  default untyped atomization (with a zero-parse `fast_f64` fast path)
+  and opt-in typed mode.
+- **XPath 4.0 (`xpath`)**: Lexer (with nested comments, NCName hyphens,
+  and `Q{uri}local`), AST for all 13 axes, recursive-descent parser,
+  maps, arrays, `?` lookup, `HostFunctions`, and evaluator with
+  `GlobalName` integer matching and core F&O 4.0 functions.
+- **XSLT 4.0 (`xslt`, default feature)**: Attribute and text value
+  templates, match patterns with §6.5 default priorities, stylesheet
+  compiler, and transformer preserving typed `exi::Value` on `xsl:copy`
+  and `xsl:copy-of`. Supports templates, modes, priorities, params,
+  variables, `sort`, `if`, `choose`, `for-each`, `for-each-group`,
+  `number`, `xsl:key`/`key()`, `xsl:function`, `current()`, and dynamic
+  node constructors.
+- **Pure Rust, `no_std + alloc`**: Matches `exi`. XQuery 4.0 is planned
+  to share the same core.
+
+## Example
+
+```rust
+use exi::dom::Document;
+use exi::strings::{GlobalConfig, GlobalStrings};
+use exege::xpath::evaluate;
+use exege::xslt::Stylesheet;
+
+let strings = GlobalStrings::new(GlobalConfig::new())?;
+let src = Document::parse_xml(
+    &strings,
+    br#"<list><item name="a">1</item><item name="b">2</item></list>"#,
+)?;
+
+assert_eq!(evaluate("count(/list/item)", &src)?.first().unwrap()
+    .as_atomic().unwrap().to_xpath_string(), "2");
+
+let xsl = br#"<xsl:stylesheet version="4.0"
+    xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+  <xsl:template match="/list">
+    <ul><xsl:apply-templates select="item"/></ul>
+  </xsl:template>
+  <xsl:template match="item">
+    <li xsl:expand-text="yes">{@name}: {.}</li>
+  </xsl:template>
+</xsl:stylesheet>"#;
+let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+let out = sheet.transform(&src)?;
+assert_eq!(out.to_xml()?, "<ul><li>a: 1</li><li>b: 2</li></ul>");
+```
 
 ## Features
 
-The default feature is `std`.
+Default features: `std`, `xslt`.
 
 | Feature | Adds |
 |---|---|
 | `std` | Enables `exi/std` and standard library conveniences |
+| `xslt` | Enables the XSLT 4.0 compiler and transformer (`src/xslt/`) |
 
 ## Building and testing
 
@@ -25,15 +71,18 @@ The default feature is `std`.
 path dependency.
 
 ```sh
-cargo test                                # default features
-cargo build --lib --no-default-features   # the no_std + alloc crate
-cargo doc --all-features --no-deps        # documentation
+cargo test                                         # default features
+cargo test --no-default-features                   # XDM + XPath only
+cargo test --all-features                          # everything
+cargo build --lib --no-default-features            # no_std + alloc crate
+cargo doc --all-features --no-deps                 # documentation
 ```
 
 ## Status
 
-Early development. The basic crate layout is in place; XDM 4.0 and
-XPath 4.0 on `exi::dom::Document` are next.
+Early development. XDM 4.0, XPath 4.0 core, and XSLT 4.0 core are in
+place with doctests and integration tests; XQuery 4.0 is next on the
+roadmap.
 
 ## License
 

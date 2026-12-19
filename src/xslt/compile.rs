@@ -75,6 +75,41 @@ pub struct ParamDecl {
     pub static_ctx: StaticContext,
 }
 
+/// A compiled `<xsl:key>` declaration.
+#[derive(Clone, Debug)]
+pub struct KeyDecl {
+    pub name: OwnedName,
+    pub match_pattern: Pattern,
+    pub use_expr: Expr,
+    pub static_ctx: StaticContext,
+}
+
+/// A compiled `<xsl:function>` declaration.
+#[derive(Clone, Debug)]
+pub struct FunctionDecl {
+    pub name: OwnedName,
+    pub params: Vec<ParamDecl>,
+    pub body: Vec<Instruction>,
+    pub static_ctx: StaticContext,
+}
+
+/// Grouping criteria for `<xsl:for-each-group>`.
+#[derive(Clone, Debug)]
+pub enum GroupSpec {
+    GroupBy(Expr),
+    GroupAdjacent(Expr),
+    GroupStartingWith(Pattern),
+    GroupEndingWith(Pattern),
+}
+
+/// Counting level for `<xsl:number>`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum NumberLevel {
+    Single,
+    Multiple,
+    Any,
+}
+
 /// A compiled `<xsl:template>`.
 #[derive(Clone, Debug)]
 pub struct Template {
@@ -176,6 +211,21 @@ pub enum Instruction {
         select: Expr,
         static_ctx: StaticContext,
     },
+    ForEachGroup {
+        select: Expr,
+        spec: GroupSpec,
+        sorts: Vec<SortKey>,
+        body: Vec<Instruction>,
+        static_ctx: StaticContext,
+    },
+    Number {
+        value: Option<Expr>,
+        count: Option<Pattern>,
+        from: Option<Pattern>,
+        level: NumberLevel,
+        format: ValueTemplate,
+        static_ctx: StaticContext,
+    },
 }
 
 /// A compiled XSLT 4.0 stylesheet ready to run against source
@@ -198,6 +248,8 @@ pub enum Instruction {
 pub struct Stylesheet {
     pub(crate) version: Box<str>,
     pub(crate) templates: Vec<Template>,
+    pub(crate) keys: Vec<KeyDecl>,
+    pub(crate) functions: Vec<FunctionDecl>,
     pub(crate) globals:
         Vec<(OwnedName, Option<VarValue>, bool, StaticContext)>,
 }
@@ -252,6 +304,8 @@ impl Stylesheet {
         let root_state = update_state(root, &view, &base_state, true)?;
 
         let mut templates = Vec::new();
+        let mut keys = Vec::new();
+        let mut functions = Vec::new();
         let mut globals = Vec::new();
         for child in view.children(root) {
             if view.kind(child) != Some(XdmNodeKind::Element) {
@@ -271,6 +325,12 @@ impl Stylesheet {
                     templates.push(compile_template(
                         child, &view, &st, &sc, order,
                     )?);
+                }
+                "key" => {
+                    keys.push(compile_key(child, &view, &sc)?);
+                }
+                "function" => {
+                    functions.push(compile_function(child, &view, &st, &sc)?);
                 }
                 "variable" => {
                     let (vname, val) = compile_var(child, &view, &st, &sc)?;
@@ -292,6 +352,8 @@ impl Stylesheet {
         Ok(Stylesheet {
             version: version.into_boxed_str(),
             templates,
+            keys,
+            functions,
             globals,
         })
     }
@@ -326,6 +388,42 @@ impl Stylesheet {
     /// ```
     pub fn template_count(&self) -> usize {
         self.templates.len()
+    }
+
+    /// Returns the number of compiled `<xsl:key>` declarations.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xslt::Stylesheet;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    ///   <xsl:key name="by-id" match="item" use="@id"/>
+    /// </xsl:stylesheet>"#;
+    /// let doc = Document::parse_xml(&strings, xsl)?;
+    /// assert_eq!(Stylesheet::compile(&doc)?.key_count(), 1);
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    pub fn key_count(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Returns the number of compiled `<xsl:function>` declarations.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xslt::Stylesheet;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns:f="urn:f">
+    ///   <xsl:function name="f:id"><xsl:param name="x"/><xsl:sequence select="$x"/></xsl:function>
+    /// </xsl:stylesheet>"#;
+    /// let doc = Document::parse_xml(&strings, xsl)?;
+    /// assert_eq!(Stylesheet::compile(&doc)?.function_count(), 1);
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    pub fn function_count(&self) -> usize {
+        self.functions.len()
     }
 }
 
@@ -898,6 +996,96 @@ fn compile_xsl_instr(
             })?;
             Instruction::Sequence { select: parse(&raw_sel)?, static_ctx: sc }
         }
+        "for-each-group" => {
+            let raw_sel = doc.attribute(el, "select").ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Xtse0010,
+                    "xsl:for-each-group missing 'select'",
+                )
+            })?;
+            let select = parse(&raw_sel)?;
+            let gb = doc.attribute(el, "group-by");
+            let ga = doc.attribute(el, "group-adjacent");
+            let gs = doc.attribute(el, "group-starting-with");
+            let ge = doc.attribute(el, "group-ending-with");
+            let count =
+                [gb.is_some(), ga.is_some(), gs.is_some(), ge.is_some()]
+                    .into_iter()
+                    .filter(|b| *b)
+                    .count();
+            if count != 1 {
+                return Err(Error::new(
+                    ErrorCode::Xtse0010,
+                    "xsl:for-each-group requires exactly one grouping attribute",
+                ));
+            }
+            let spec = if let Some(s) = gb {
+                GroupSpec::GroupBy(parse(&s)?)
+            } else if let Some(s) = ga {
+                GroupSpec::GroupAdjacent(parse(&s)?)
+            } else if let Some(s) = gs {
+                GroupSpec::GroupStartingWith(Pattern::parse(&s)?)
+            } else {
+                GroupSpec::GroupEndingWith(Pattern::parse(&ge.unwrap())?)
+            };
+            let mut sorts = Vec::new();
+            let mut body = Vec::new();
+            for child in view.children(el) {
+                if view.kind(child) == Some(XdmNodeKind::Element)
+                    && let Some(cn) = view.node_name(child)
+                    && cn.uri() == XSL_NS
+                    && cn.local_name() == "sort"
+                {
+                    let sst = update_state(child, view, &state, true)?;
+                    let ssc = build_static_context(child, view, &sst);
+                    sorts.push(compile_sort(child, view, &ssc)?);
+                    continue;
+                }
+                if let Some(i) = compile_node(child, view, &state)? {
+                    body.push(i);
+                }
+            }
+            Instruction::ForEachGroup {
+                select,
+                spec,
+                sorts,
+                body,
+                static_ctx: sc,
+            }
+        }
+        "number" => {
+            let value =
+                doc.attribute(el, "value").map(|s| parse(&s)).transpose()?;
+            let count = doc
+                .attribute(el, "count")
+                .map(|s| Pattern::parse(&s))
+                .transpose()?;
+            let from = doc
+                .attribute(el, "from")
+                .map(|s| Pattern::parse(&s))
+                .transpose()?;
+            let level = match doc.attribute(el, "level").as_deref() {
+                None | Some("single") => NumberLevel::Single,
+                Some("multiple") => NumberLevel::Multiple,
+                Some("any") => NumberLevel::Any,
+                Some(other) => {
+                    return Err(Error::new(
+                        ErrorCode::Xtse0020,
+                        format!("invalid xsl:number level {other:?}"),
+                    ));
+                }
+            };
+            let fmt_raw =
+                doc.attribute(el, "format").unwrap_or_else(|| "1".into());
+            Instruction::Number {
+                value,
+                count,
+                from,
+                level,
+                format: ValueTemplate::parse(&fmt_raw)?,
+                static_ctx: sc,
+            }
+        }
         "fallback" => return Ok(None),
         other => {
             return Err(Error::new(
@@ -970,4 +1158,62 @@ fn compile_sort(
         }
     };
     Ok(SortKey { select, descending, numeric, static_ctx: sc.clone() })
+}
+
+fn compile_key(
+    el: NodeId,
+    view: &TreeView<'_, '_>,
+    sc: &StaticContext,
+) -> Result<KeyDecl> {
+    let doc = view.document();
+    let raw_name = doc.attribute(el, "name").ok_or_else(|| {
+        Error::new(ErrorCode::Xtse0010, "xsl:key missing 'name'")
+    })?;
+    let name = resolve_attr_qname(&raw_name, el, view)?;
+    let raw_match = doc.attribute(el, "match").ok_or_else(|| {
+        Error::new(ErrorCode::Xtse0010, "xsl:key missing 'match'")
+    })?;
+    let match_pattern = Pattern::parse(&raw_match)?;
+    let raw_use = doc.attribute(el, "use").ok_or_else(|| {
+        Error::new(ErrorCode::Xtse0010, "xsl:key missing 'use'")
+    })?;
+    let use_expr = parse(&raw_use)?;
+    Ok(KeyDecl { name, match_pattern, use_expr, static_ctx: sc.clone() })
+}
+
+fn compile_function(
+    el: NodeId,
+    view: &TreeView<'_, '_>,
+    state: &CompileState,
+    sc: &StaticContext,
+) -> Result<FunctionDecl> {
+    let doc = view.document();
+    let raw_name = doc.attribute(el, "name").ok_or_else(|| {
+        Error::new(ErrorCode::Xtse0740, "xsl:function missing 'name'")
+    })?;
+    let name = resolve_attr_qname(&raw_name, el, view)?;
+    if name.as_name().uri().is_empty() {
+        return Err(Error::new(
+            ErrorCode::Xtse0740,
+            "xsl:function name must be in a namespace",
+        ));
+    }
+    let mut params = Vec::new();
+    let mut body = Vec::new();
+    for child in view.children(el) {
+        if view.kind(child) == Some(XdmNodeKind::Element)
+            && let Some(cn) = view.node_name(child)
+            && cn.uri() == XSL_NS
+            && cn.local_name() == "param"
+        {
+            let pst = update_state(child, view, state, true)?;
+            let psc = build_static_context(child, view, &pst);
+            params.push(compile_param(child, view, &pst, &psc)?);
+            continue;
+        }
+        if let Some(instr) = compile_node(child, view, state)? {
+            body.push(instr);
+        }
+    }
+    Ok(FunctionDecl { name, params, body, static_ctx: sc.clone() })
 }

@@ -49,6 +49,8 @@ pub enum ErrorCode {
     Fodt0001,
     /// `err:FODT0002`: overflow or underflow in duration arithmetic.
     Fodt0002,
+    /// `err:FOAY0001`: array index out of bounds.
+    Foay0001,
     /// `err:FOCA0002`: invalid lexical value.
     Foca0002,
     /// `err:XPST0003`: static syntax error.
@@ -69,10 +71,14 @@ pub enum ErrorCode {
     Xtse0150,
     /// `err:XTSE0340`: invalid XSLT match pattern or value template.
     Xtse0340,
+    /// `err:XTSE0740`: invalid `xsl:function` declaration.
+    Xtse0740,
     /// `err:XTDE0040`: named template not found.
     Xtde0040,
     /// `err:XTDE0410`: invalid result tree construction.
     Xtde0410,
+    /// `err:XTDE1260`: unknown key name passed to `key()`.
+    Xtde1260,
     /// An error returned by [`exi`].
     Exi,
 }
@@ -97,6 +103,7 @@ impl ErrorCode {
             ErrorCode::Foar0002 => "FOAR0002",
             ErrorCode::Fodt0001 => "FODT0001",
             ErrorCode::Fodt0002 => "FODT0002",
+            ErrorCode::Foay0001 => "FOAY0001",
             ErrorCode::Foca0002 => "FOCA0002",
             ErrorCode::Xpst0003 => "XPST0003",
             ErrorCode::Xpst0008 => "XPST0008",
@@ -107,8 +114,10 @@ impl ErrorCode {
             ErrorCode::Xtse0020 => "XTSE0020",
             ErrorCode::Xtse0150 => "XTSE0150",
             ErrorCode::Xtse0340 => "XTSE0340",
+            ErrorCode::Xtse0740 => "XTSE0740",
             ErrorCode::Xtde0040 => "XTDE0040",
             ErrorCode::Xtde0410 => "XTDE0410",
+            ErrorCode::Xtde1260 => "XTDE1260",
             ErrorCode::Exi => "EXI",
         }
     }

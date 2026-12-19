@@ -20,7 +20,8 @@ use alloc::vec::Vec;
 
 use crate::xdm::{Atomic, DecimalValue, Integer};
 use crate::xpath::ast::{
-    Axis, BinaryOp, Expr, NameTest, NodeTest, QNameRef, Step, UnaryOp,
+    Axis, BinaryOp, Expr, LookupKey, NameTest, NodeTest, QNameRef, Step,
+    UnaryOp,
 };
 use crate::xpath::lexer::{Token, TokenKind, tokenize};
 use crate::{Error, ErrorCode, Result};
@@ -514,6 +515,8 @@ impl Parser {
                     | TokenKind::Dot
                     | TokenKind::DotDot
                     | TokenKind::LParen
+                    | TokenKind::LBracket
+                    | TokenKind::Question
                     | TokenKind::Dollar
                     | TokenKind::StringLit(_)
                     | TokenKind::IntLit(_)
@@ -524,8 +527,6 @@ impl Parser {
     }
 
     fn parse_step_expr(&mut self) -> Result<Expr> {
-        // Postfix expression: literals, variables, parenthesized expr,
-        // context item `.`, or function calls (not kind tests).
         let is_kind = self.is_kind_test_ahead();
         let is_axis = matches!(self.peek_kind(), Some(TokenKind::Name(_)))
             && self.peek_at(1) == Some(&TokenKind::ColonColon);
@@ -545,18 +546,32 @@ impl Parser {
             return Ok(Expr::Step(self.parse_axis_step()?));
         }
 
+        let is_map_ctor =
+            self.is_kw("map") && self.peek_at(1) == Some(&TokenKind::LBrace);
+        let is_array_ctor =
+            self.is_kw("array") && self.peek_at(1) == Some(&TokenKind::LBrace);
+
         match self.peek_kind() {
             Some(TokenKind::Dot) => {
                 self.pos += 1;
-                let preds = self.parse_predicates()?;
-                if preds.is_empty() {
-                    Ok(Expr::ContextItem)
-                } else {
-                    Ok(Expr::Filter {
-                        base: Box::new(Expr::ContextItem),
-                        predicates: preds,
-                    })
-                }
+                self.parse_postfix_tail(Expr::ContextItem)
+            }
+            Some(TokenKind::Question) => {
+                self.pos += 1;
+                let key = self.parse_lookup_key()?;
+                self.parse_postfix_tail(Expr::UnaryLookup(key))
+            }
+            Some(TokenKind::LBracket) => {
+                let arr = self.parse_square_array()?;
+                self.parse_postfix_tail(arr)
+            }
+            _ if is_map_ctor => {
+                let m = self.parse_map_ctor()?;
+                self.parse_postfix_tail(m)
+            }
+            _ if is_array_ctor => {
+                let a = self.parse_curly_array()?;
+                self.parse_postfix_tail(a)
             }
             Some(
                 TokenKind::StringLit(_)
@@ -567,33 +582,16 @@ impl Parser {
                 | TokenKind::LParen,
             ) => {
                 let base = self.parse_primary()?;
-                let preds = self.parse_predicates()?;
-                if preds.is_empty() {
-                    Ok(base)
-                } else {
-                    Ok(Expr::Filter {
-                        base: Box::new(base),
-                        predicates: preds,
-                    })
-                }
+                self.parse_postfix_tail(base)
             }
             Some(
                 TokenKind::Name(_)
                 | TokenKind::PrefixedName { .. }
                 | TokenKind::BracedName { .. },
             ) => {
-                // Function call if followed by `(`.
                 if self.peek_at(1) == Some(&TokenKind::LParen) {
                     let base = self.parse_primary()?;
-                    let preds = self.parse_predicates()?;
-                    if preds.is_empty() {
-                        Ok(base)
-                    } else {
-                        Ok(Expr::Filter {
-                            base: Box::new(base),
-                            predicates: preds,
-                        })
-                    }
+                    self.parse_postfix_tail(base)
                 } else {
                     Ok(Expr::Step(self.parse_axis_step()?))
                 }
@@ -603,6 +601,114 @@ impl Parser {
                 self.peek_kind()
             ))),
         }
+    }
+
+    fn parse_postfix_tail(&mut self, mut expr: Expr) -> Result<Expr> {
+        loop {
+            if self.eat(&TokenKind::LBracket) {
+                let pred = self.parse_expr()?;
+                self.expect(&TokenKind::RBracket, "']'")?;
+                match expr {
+                    Expr::Filter { ref mut predicates, .. } => {
+                        predicates.push(pred);
+                    }
+                    other => {
+                        expr = Expr::Filter {
+                            base: Box::new(other),
+                            predicates: vec![pred],
+                        };
+                    }
+                }
+            } else if self.eat(&TokenKind::Question) {
+                let key = self.parse_lookup_key()?;
+                expr = Expr::Lookup { base: Box::new(expr), key };
+            } else {
+                break;
+            }
+        }
+        Ok(expr)
+    }
+
+    fn parse_lookup_key(&mut self) -> Result<LookupKey> {
+        match self.peek_kind().cloned() {
+            Some(TokenKind::Star) => {
+                self.pos += 1;
+                Ok(LookupKey::Wildcard)
+            }
+            Some(TokenKind::Name(n)) => {
+                self.pos += 1;
+                Ok(LookupKey::Name(n))
+            }
+            Some(TokenKind::IntLit(s)) => {
+                self.pos += 1;
+                let idx = s.parse::<i64>().map_err(|_| {
+                    self.err(&format!("invalid lookup integer: {s}"))
+                })?;
+                Ok(LookupKey::Integer(idx))
+            }
+            Some(TokenKind::LParen) => {
+                self.pos += 1;
+                let inner = self.parse_expr()?;
+                self.expect(&TokenKind::RParen, "')'")?;
+                Ok(LookupKey::Expr(Box::new(inner)))
+            }
+            other => Err(self.err(&format!(
+                "expected lookup key after '?', found {other:?}"
+            ))),
+        }
+    }
+
+    fn parse_map_ctor(&mut self) -> Result<Expr> {
+        self.expect_kw("map")?;
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        let mut entries = Vec::new();
+        if self.eat(&TokenKind::RBrace) {
+            return Ok(Expr::MapConstructor(entries));
+        }
+        loop {
+            let key = self.parse_expr_single()?;
+            self.expect(&TokenKind::Colon, "':'")?;
+            let val = self.parse_expr_single()?;
+            entries.push((key, val));
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBrace, "'}'")?;
+        Ok(Expr::MapConstructor(entries))
+    }
+
+    fn parse_curly_array(&mut self) -> Result<Expr> {
+        self.expect_kw("array")?;
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        if self.eat(&TokenKind::RBrace) {
+            return Ok(Expr::ArrayConstructor {
+                square: false,
+                items: Vec::new(),
+            });
+        }
+        let body = self.parse_expr()?;
+        self.expect(&TokenKind::RBrace, "'}'")?;
+        Ok(Expr::ArrayConstructor { square: false, items: vec![body] })
+    }
+
+    fn parse_square_array(&mut self) -> Result<Expr> {
+        self.expect(&TokenKind::LBracket, "'['")?;
+        if self.eat(&TokenKind::RBracket) {
+            return Ok(Expr::ArrayConstructor {
+                square: true,
+                items: Vec::new(),
+            });
+        }
+        let mut items = Vec::new();
+        loop {
+            items.push(self.parse_expr_single()?);
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBracket, "']'")?;
+        Ok(Expr::ArrayConstructor { square: true, items })
     }
 
     fn parse_primary(&mut self) -> Result<Expr> {

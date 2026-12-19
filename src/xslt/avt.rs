@@ -20,7 +20,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::xpath::{DynamicContext, Expr, parse};
+use crate::xpath::{DynamicContext, Expr, HostFunctions, parse};
 use crate::{Error, ErrorCode, Result};
 
 /// One segment of a parsed [`ValueTemplate`].
@@ -135,12 +135,31 @@ impl ValueTemplate {
     /// # Ok::<(), exege::Error>(())
     /// ```
     pub fn evaluate(&self, ctx: &DynamicContext<'_, '_>) -> Result<String> {
+        self.evaluate_inner(ctx, None)
+    }
+
+    pub(crate) fn evaluate_with_host(
+        &self,
+        ctx: &DynamicContext<'_, '_>,
+        host: &dyn HostFunctions,
+    ) -> Result<String> {
+        self.evaluate_inner(ctx, Some(host))
+    }
+
+    fn evaluate_inner(
+        &self,
+        ctx: &DynamicContext<'_, '_>,
+        host: Option<&dyn HostFunctions>,
+    ) -> Result<String> {
         let mut out = String::new();
         for part in &self.parts {
             match part {
                 TemplatePart::Literal(s) => out.push_str(s),
                 TemplatePart::Expr(expr) => {
-                    let seq = expr.evaluate(ctx)?;
+                    let seq = match host {
+                        Some(h) => expr.evaluate_with_host(ctx, h)?,
+                        None => expr.evaluate(ctx)?,
+                    };
                     for (idx, item) in seq.iter().enumerate() {
                         if idx > 0 {
                             out.push(' ');

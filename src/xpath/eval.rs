@@ -38,10 +38,11 @@ use exi::dom::{Document, NodeId};
 
 use crate::xdm::{
     Atomic, AtomizationMode, DecimalValue, DocId, DocSet, Integer, Item, Node,
-    Sequence, TreeView, XdmNodeKind,
+    Sequence, TreeView, XdmArray, XdmMap, XdmNodeKind,
 };
 use crate::xpath::ast::{
-    Axis, BinaryOp, Expr, NameTest, NodeTest, QNameRef, Step, UnaryOp,
+    Axis, BinaryOp, Expr, LookupKey, NameTest, NodeTest, QNameRef, Step,
+    UnaryOp,
 };
 use crate::xpath::parser::parse;
 use crate::{Error, ErrorCode, Result};
@@ -49,6 +50,50 @@ use crate::{Error, ErrorCode, Result};
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 const XS_NS: &str = "http://www.w3.org/2001/XMLSchema";
 const FN_NS: &str = "http://www.w3.org/2005/xpath-functions";
+const MAP_NS: &str = "http://www.w3.org/2005/xpath-functions/map";
+const ARRAY_NS: &str = "http://www.w3.org/2005/xpath-functions/array";
+
+/// Hook for host languages (such as XSLT) to supply extra functions
+/// like `xsl:function` definitions and `fn:key()`.
+///
+/// ```
+/// use exege::xdm::{Atomic, DocSet, Sequence};
+/// use exege::xpath::{parse, DynamicContext, HostFunctions};
+/// use exege::Result;
+/// use exi::OwnedName;
+///
+/// struct DoubleFn;
+/// impl HostFunctions for DoubleFn {
+///     fn call(
+///         &self,
+///         name: &OwnedName,
+///         args: &[Sequence],
+///         _ctx: &DynamicContext<'_, '_>,
+///     ) -> Option<Result<Sequence>> {
+///         if name.as_name().is("urn:ex", "double") && args.len() == 1 {
+///             let n = args[0].first()?.as_atomic()?.to_f64().ok()?;
+///             return Some(Ok(Sequence::from(Atomic::double(n * 2.0))));
+///         }
+///         None
+///     }
+/// }
+///
+/// let mut ctx = DynamicContext::new(DocSet::new());
+/// ctx.bind_namespace("ex", "urn:ex");
+/// let seq = parse("ex:double(21)")?.evaluate_with_host(&ctx, &DoubleFn)?;
+/// assert_eq!(seq.first().unwrap().as_atomic().unwrap().to_f64()?, 42.0);
+/// # Ok::<(), exege::Error>(())
+/// ```
+pub trait HostFunctions {
+    /// Attempts to evaluate `name(args)` in `ctx`. Return `None` to
+    /// fall through to [`ErrorCode::Xpst0017`].
+    fn call(
+        &self,
+        name: &OwnedName,
+        args: &[Sequence],
+        ctx: &DynamicContext<'_, '_>,
+    ) -> Option<Result<Sequence>>;
+}
 
 /// Static context for namespace resolution during XPath evaluation.
 ///
@@ -89,6 +134,8 @@ impl StaticContext {
                 ("xml".into(), XML_NS.into()),
                 ("xs".into(), XS_NS.into()),
                 ("fn".into(), FN_NS.into()),
+                ("map".into(), MAP_NS.into()),
+                ("array".into(), ARRAY_NS.into()),
             ],
             default_element_ns: "".into(),
         }
@@ -237,6 +284,9 @@ impl StaticContext {
 pub struct DynamicContext<'d, 'g> {
     docs: DocSet<'d, 'g>,
     context_item: Option<Item>,
+    current_item: Option<Item>,
+    current_group: Option<Sequence>,
+    current_grouping_key: Option<Atomic>,
     position: usize,
     size: usize,
     vars: Vec<(OwnedName, Sequence)>,
@@ -257,6 +307,9 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
         DynamicContext {
             docs,
             context_item: None,
+            current_item: None,
+            current_group: None,
+            current_grouping_key: None,
             position: 0,
             size: 0,
             vars: Vec::new(),
@@ -283,13 +336,59 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
         let root_doc = Node::dom(id, doc.document_node());
         DynamicContext {
             docs,
-            context_item: Some(Item::Node(root_doc)),
+            context_item: Some(Item::Node(root_doc.clone())),
+            current_item: Some(Item::Node(root_doc)),
+            current_group: None,
+            current_grouping_key: None,
             position: 1,
             size: 1,
             vars: Vec::new(),
             static_ctx: StaticContext::new(),
             atomization: AtomizationMode::Untyped,
         }
+    }
+
+    /// Sets the XSLT `current()` item.
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, DocSet};
+    /// use exege::xpath::{parse, DynamicContext};
+    /// let ctx = DynamicContext::new(DocSet::new())
+    ///     .with_current_item(Atomic::integer(5).into());
+    /// assert_eq!(
+    ///     parse("current()")?.evaluate(&ctx)?.first().unwrap().as_atomic(),
+    ///     Some(&Atomic::integer(5))
+    /// );
+    /// # Ok::<(), exege::Error>(())
+    /// ```
+    pub fn with_current_item(mut self, item: Item) -> Self {
+        self.current_item = Some(item);
+        self
+    }
+
+    /// Sets the XSLT `current-group()` and `current-grouping-key()`.
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, DocSet, Sequence};
+    /// use exege::xpath::{parse, DynamicContext};
+    /// let ctx = DynamicContext::new(DocSet::new()).with_current_group(
+    ///     Sequence::from(Atomic::integer(1)),
+    ///     Some(Atomic::string("g")),
+    /// );
+    /// assert_eq!(
+    ///     parse("current-grouping-key()")?.evaluate(&ctx)?.first().unwrap().as_atomic(),
+    ///     Some(&Atomic::string("g"))
+    /// );
+    /// # Ok::<(), exege::Error>(())
+    /// ```
+    pub fn with_current_group(
+        mut self,
+        group: Sequence,
+        key: Option<Atomic>,
+    ) -> Self {
+        self.current_group = Some(group);
+        self.current_grouping_key = key;
+        self
     }
 
     /// Sets the context item (with position 1 and size 1).
@@ -526,11 +625,52 @@ impl Expr {
     /// # Ok::<(), exege::Error>(())
     /// ```
     pub fn evaluate(&self, ctx: &DynamicContext<'_, '_>) -> Result<Sequence> {
-        eval_expr(self, ctx)
+        eval_expr(self, ctx, None)
+    }
+
+    /// Evaluates this expression in `ctx` with host-provided functions.
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, DocSet, Sequence};
+    /// use exege::xpath::{parse, DynamicContext, HostFunctions};
+    /// use exege::Result;
+    /// use exi::OwnedName;
+    ///
+    /// struct Answer;
+    /// impl HostFunctions for Answer {
+    ///     fn call(
+    ///         &self,
+    ///         name: &OwnedName,
+    ///         _args: &[Sequence],
+    ///         _ctx: &DynamicContext<'_, '_>,
+    ///     ) -> Option<Result<Sequence>> {
+    ///         if name.as_name().is("urn:h", "answer") {
+    ///             return Some(Ok(Sequence::from(Atomic::integer(42))));
+    ///         }
+    ///         None
+    ///     }
+    /// }
+    ///
+    /// let mut ctx = DynamicContext::new(DocSet::new());
+    /// ctx.bind_namespace("h", "urn:h");
+    /// let seq = parse("h:answer()")?.evaluate_with_host(&ctx, &Answer)?;
+    /// assert_eq!(seq.first().unwrap().as_atomic(), Some(&Atomic::integer(42)));
+    /// # Ok::<(), exege::Error>(())
+    /// ```
+    pub fn evaluate_with_host(
+        &self,
+        ctx: &DynamicContext<'_, '_>,
+        host: &dyn HostFunctions,
+    ) -> Result<Sequence> {
+        eval_expr(self, ctx, Some(host))
     }
 }
 
-fn eval_expr(expr: &Expr, ctx: &DynamicContext<'_, '_>) -> Result<Sequence> {
+fn eval_expr(
+    expr: &Expr,
+    ctx: &DynamicContext<'_, '_>,
+    host: Option<&dyn HostFunctions>,
+) -> Result<Sequence> {
     match expr {
         Expr::Literal(a) => Ok(Sequence::from(a.clone())),
         Expr::ContextItem => {
@@ -548,12 +688,47 @@ fn eval_expr(expr: &Expr, ctx: &DynamicContext<'_, '_>) -> Result<Sequence> {
         Expr::Sequence(items) => {
             let mut out = Sequence::empty();
             for item in items {
-                out = out.concat(eval_expr(item, ctx)?);
+                out = out.concat(eval_expr(item, ctx, host)?);
             }
             Ok(out)
         }
+        Expr::MapConstructor(entries) => {
+            let mut m = XdmMap::new();
+            for (k_expr, v_expr) in entries {
+                let k_seq = eval_expr(k_expr, ctx, host)?;
+                let key = single_atomic(&k_seq, ctx)?;
+                let val = eval_expr(v_expr, ctx, host)?;
+                m.insert(key, val);
+            }
+            Ok(Sequence::from(Item::from(m)))
+        }
+        Expr::ArrayConstructor { square, items } => {
+            let members = if *square {
+                let mut v = Vec::with_capacity(items.len());
+                for item in items {
+                    v.push(eval_expr(item, ctx, host)?);
+                }
+                v
+            } else if items.is_empty() {
+                Vec::new()
+            } else {
+                eval_expr(&items[0], ctx, host)?
+                    .into_iter()
+                    .map(Sequence::one)
+                    .collect()
+            };
+            Ok(Sequence::from(Item::from(XdmArray::from_members(members))))
+        }
+        Expr::Lookup { base, key } => {
+            let seq = eval_expr(base, ctx, host)?;
+            eval_lookup(&seq, key, ctx, host)
+        }
+        Expr::UnaryLookup(key) => {
+            let item = ctx.require_context_item()?.clone();
+            eval_lookup(&Sequence::one(item), key, ctx, host)
+        }
         Expr::Unary { op, expr } => {
-            let seq = eval_expr(expr, ctx)?;
+            let seq = eval_expr(expr, ctx, host)?;
             if seq.is_empty() {
                 return Ok(Sequence::empty());
             }
@@ -574,60 +749,141 @@ fn eval_expr(expr: &Expr, ctx: &DynamicContext<'_, '_>) -> Result<Sequence> {
             };
             Ok(Sequence::from(Atomic::double(v)))
         }
-        Expr::Binary { op, left, right } => eval_binary(*op, left, right, ctx),
-        Expr::Step(step) => eval_step(step, ctx),
-        Expr::Path { base, step } => eval_path(base, step, ctx),
+        Expr::Binary { op, left, right } => {
+            eval_binary(*op, left, right, ctx, host)
+        }
+        Expr::Step(step) => eval_step(step, ctx, host),
+        Expr::Path { base, step } => eval_path(base, step, ctx, host),
         Expr::Filter { base, predicates } => {
-            let seq = eval_expr(base, ctx)?;
-            apply_predicates(seq, predicates, false, ctx)
+            let seq = eval_expr(base, ctx, host)?;
+            apply_predicates(seq, predicates, false, ctx, host)
         }
         Expr::If { cond, then_branch, else_branch } => {
-            if eval_expr(cond, ctx)?.effective_boolean_value()? {
-                eval_expr(then_branch, ctx)
+            if eval_expr(cond, ctx, host)?.effective_boolean_value()? {
+                eval_expr(then_branch, ctx, host)
             } else {
-                eval_expr(else_branch, ctx)
+                eval_expr(else_branch, ctx, host)
             }
         }
         Expr::Let { bindings, body } => {
             let mut inner = ctx.clone();
             for (name, val_expr) in bindings {
-                let val = eval_expr(val_expr, &inner)?;
+                let val = eval_expr(val_expr, &inner, host)?;
                 let qn = inner.static_ctx.resolve_var_name(name)?;
                 inner.bind_var(qn, val);
             }
-            eval_expr(body, &inner)
+            eval_expr(body, &inner, host)
         }
-        Expr::For { bindings, body } => eval_for(bindings, body, ctx),
+        Expr::For { bindings, body } => eval_for(bindings, body, ctx, host),
         Expr::Quantified { every, bindings, satisfies } => {
-            let res = eval_quantified(*every, bindings, satisfies, ctx)?;
+            let res = eval_quantified(*every, bindings, satisfies, ctx, host)?;
             Ok(Sequence::from(Atomic::boolean(res)))
         }
-        Expr::FunctionCall { name, args } => eval_call(name, args, ctx),
+        Expr::FunctionCall { name, args } => eval_call(name, args, ctx, host),
         Expr::Arrow { base, name, args } => {
             let mut all_args = Vec::with_capacity(args.len() + 1);
             all_args.push(base.as_ref().clone());
             all_args.extend(args.iter().cloned());
-            eval_call(name, &all_args, ctx)
+            eval_call(name, &all_args, ctx, host)
         }
     }
+}
+
+fn eval_lookup(
+    seq: &Sequence,
+    key: &LookupKey,
+    ctx: &DynamicContext<'_, '_>,
+    host: Option<&dyn HostFunctions>,
+) -> Result<Sequence> {
+    let mut out = Sequence::empty();
+    for item in seq.iter() {
+        match item {
+            Item::Map(m) => match key {
+                LookupKey::Name(n) => {
+                    if let Some(v) = m.get(&Atomic::string(n)) {
+                        out = out.concat(v.clone());
+                    }
+                }
+                LookupKey::Integer(i) => {
+                    if let Some(v) = m.get(&Atomic::integer(*i)) {
+                        out = out.concat(v.clone());
+                    }
+                }
+                LookupKey::Wildcard => {
+                    for (_, v) in m.entries() {
+                        out = out.concat(v.clone());
+                    }
+                }
+                LookupKey::Expr(e) => {
+                    let ks = eval_expr(e, ctx, host)?;
+                    for a in ctx.docs.atomize_sequence(&ks, ctx.atomization)? {
+                        if let Some(v) = m.get(&a) {
+                            out = out.concat(v.clone());
+                        }
+                    }
+                }
+            },
+            Item::Array(arr) => match key {
+                LookupKey::Integer(i) => {
+                    out = out.concat(array_get_1based(arr, *i)?);
+                }
+                LookupKey::Wildcard => {
+                    for mem in arr.members() {
+                        out = out.concat(mem.clone());
+                    }
+                }
+                LookupKey::Expr(e) => {
+                    let ks = eval_expr(e, ctx, host)?;
+                    for a in ctx.docs.atomize_sequence(&ks, ctx.atomization)? {
+                        let idx = a.to_f64()? as i64;
+                        out = out.concat(array_get_1based(arr, idx)?);
+                    }
+                }
+                LookupKey::Name(_) => {
+                    return Err(Error::new(
+                        ErrorCode::Xpty0004,
+                        "cannot look up NCName key in an array",
+                    ));
+                }
+            },
+            _ => {
+                return Err(Error::new(
+                    ErrorCode::Xpty0004,
+                    "lookup '?' requires a map or array",
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn array_get_1based(arr: &XdmArray, index: i64) -> Result<Sequence> {
+    if index < 1 || (index as usize) > arr.len() {
+        return Err(Error::new(
+            ErrorCode::Foay0001,
+            format!("array index {index} out of bounds (size {})", arr.len()),
+        ));
+    }
+    Ok(arr.get((index - 1) as usize).cloned().unwrap_or_default())
 }
 
 fn eval_for(
     bindings: &[(QNameRef, Expr)],
     body: &Expr,
     ctx: &DynamicContext<'_, '_>,
+    host: Option<&dyn HostFunctions>,
 ) -> Result<Sequence> {
     if bindings.is_empty() {
-        return eval_expr(body, ctx);
+        return eval_expr(body, ctx, host);
     }
     let (name, seq_expr) = &bindings[0];
     let qn = ctx.static_ctx.resolve_var_name(name)?;
-    let values = eval_expr(seq_expr, ctx)?;
+    let values = eval_expr(seq_expr, ctx, host)?;
     let mut out = Sequence::empty();
     for item in values.iter() {
         let mut inner = ctx.clone();
         inner.bind_var(qn.clone(), Sequence::from(item.clone()));
-        out = out.concat(eval_for(&bindings[1..], body, &inner)?);
+        out = out.concat(eval_for(&bindings[1..], body, &inner, host)?);
     }
     Ok(out)
 }
@@ -637,17 +893,19 @@ fn eval_quantified(
     bindings: &[(QNameRef, Expr)],
     satisfies: &Expr,
     ctx: &DynamicContext<'_, '_>,
+    host: Option<&dyn HostFunctions>,
 ) -> Result<bool> {
     if bindings.is_empty() {
-        return eval_expr(satisfies, ctx)?.effective_boolean_value();
+        return eval_expr(satisfies, ctx, host)?.effective_boolean_value();
     }
     let (name, seq_expr) = &bindings[0];
     let qn = ctx.static_ctx.resolve_var_name(name)?;
-    let values = eval_expr(seq_expr, ctx)?;
+    let values = eval_expr(seq_expr, ctx, host)?;
     for item in values.iter() {
         let mut inner = ctx.clone();
         inner.bind_var(qn.clone(), Sequence::from(item.clone()));
-        let ok = eval_quantified(every, &bindings[1..], satisfies, &inner)?;
+        let ok =
+            eval_quantified(every, &bindings[1..], satisfies, &inner, host)?;
         if every && !ok {
             return Ok(false);
         }
@@ -662,8 +920,9 @@ fn eval_path(
     base: &Expr,
     step: &Expr,
     ctx: &DynamicContext<'_, '_>,
+    host: Option<&dyn HostFunctions>,
 ) -> Result<Sequence> {
-    let base_seq = eval_expr(base, ctx)?;
+    let base_seq = eval_expr(base, ctx, host)?;
     let len = base_seq.len();
     let mut nodes: Vec<Node> = Vec::new();
     let mut values: Vec<Item> = Vec::new();
@@ -677,7 +936,7 @@ fn eval_path(
             ));
         }
         let sub_ctx = ctx.with_focus(item.clone(), idx + 1, len);
-        let res = eval_expr(step, &sub_ctx)?;
+        let res = eval_expr(step, &sub_ctx, host)?;
         for r in res.iter() {
             match r {
                 Item::Node(n) => {
@@ -705,7 +964,11 @@ fn eval_path(
     }
 }
 
-fn eval_step(step: &Step, ctx: &DynamicContext<'_, '_>) -> Result<Sequence> {
+fn eval_step(
+    step: &Step,
+    ctx: &DynamicContext<'_, '_>,
+    host: Option<&dyn HostFunctions>,
+) -> Result<Sequence> {
     let node = ctx.require_context_node()?;
     let view = ctx.view(node.doc_id())?;
     let mut candidates = axis_nodes(step.axis, node, &view);
@@ -716,8 +979,13 @@ fn eval_step(step: &Step, ctx: &DynamicContext<'_, '_>) -> Result<Sequence> {
         match_node_test(step.axis, &step.test, n, &view, &ctx.static_ctx)
     });
     let seq: Sequence = candidates.into_iter().map(Item::Node).collect();
-    let filtered =
-        apply_predicates(seq, &step.predicates, step.axis.is_reverse(), ctx)?;
+    let filtered = apply_predicates(
+        seq,
+        &step.predicates,
+        step.axis.is_reverse(),
+        ctx,
+        host,
+    )?;
     if step.axis.is_reverse() {
         let mut nodes: Vec<Node> = filtered
             .into_iter()
@@ -738,6 +1006,7 @@ fn apply_predicates(
     predicates: &[Expr],
     _reverse: bool,
     ctx: &DynamicContext<'_, '_>,
+    host: Option<&dyn HostFunctions>,
 ) -> Result<Sequence> {
     for pred in predicates {
         let size = seq.len();
@@ -745,7 +1014,7 @@ fn apply_predicates(
         for (idx, item) in seq.iter().enumerate() {
             let pos = idx + 1;
             let pctx = ctx.with_focus(item.clone(), pos, size);
-            let res = eval_expr(pred, &pctx)?;
+            let res = eval_expr(pred, &pctx, host)?;
             let keep = if res.len() == 1
                 && let Some(Item::Atomic(a)) = res.first()
                 && a.atomic_type().is_numeric()
@@ -1007,37 +1276,38 @@ fn eval_binary(
     left: &Expr,
     right: &Expr,
     ctx: &DynamicContext<'_, '_>,
+    host: Option<&dyn HostFunctions>,
 ) -> Result<Sequence> {
     match op {
         BinaryOp::Or => {
-            let l = eval_expr(left, ctx)?.effective_boolean_value()?;
+            let l = eval_expr(left, ctx, host)?.effective_boolean_value()?;
             if l {
                 return Ok(Sequence::from(Atomic::boolean(true)));
             }
-            let r = eval_expr(right, ctx)?.effective_boolean_value()?;
+            let r = eval_expr(right, ctx, host)?.effective_boolean_value()?;
             Ok(Sequence::from(Atomic::boolean(r)))
         }
         BinaryOp::And => {
-            let l = eval_expr(left, ctx)?.effective_boolean_value()?;
+            let l = eval_expr(left, ctx, host)?.effective_boolean_value()?;
             if !l {
                 return Ok(Sequence::from(Atomic::boolean(false)));
             }
-            let r = eval_expr(right, ctx)?.effective_boolean_value()?;
+            let r = eval_expr(right, ctx, host)?.effective_boolean_value()?;
             Ok(Sequence::from(Atomic::boolean(r)))
         }
         BinaryOp::SimpleMap => {
-            let lhs = eval_expr(left, ctx)?;
+            let lhs = eval_expr(left, ctx, host)?;
             let len = lhs.len();
             let mut out = Sequence::empty();
             for (idx, item) in lhs.iter().enumerate() {
                 let sub = ctx.with_focus(item.clone(), idx + 1, len);
-                out = out.concat(eval_expr(right, &sub)?);
+                out = out.concat(eval_expr(right, &sub, host)?);
             }
             Ok(out)
         }
         BinaryOp::Concat => {
-            let l = eval_expr(left, ctx)?;
-            let r = eval_expr(right, ctx)?;
+            let l = eval_expr(left, ctx, host)?;
+            let r = eval_expr(right, ctx, host)?;
             let mut s = if let Some(i) = l.first() {
                 ctx.item_string(i)?
             } else {
@@ -1049,8 +1319,8 @@ fn eval_binary(
             Ok(Sequence::from(Atomic::string(&s)))
         }
         BinaryOp::To => {
-            let l = eval_expr(left, ctx)?;
-            let r = eval_expr(right, ctx)?;
+            let l = eval_expr(left, ctx, host)?;
+            let r = eval_expr(right, ctx, host)?;
             if l.is_empty() || r.is_empty() {
                 return Ok(Sequence::empty());
             }
@@ -1062,8 +1332,8 @@ fn eval_binary(
             Ok((start..=end).map(|i| Item::from(Atomic::integer(i))).collect())
         }
         BinaryOp::Union | BinaryOp::Intersect | BinaryOp::Except => {
-            let mut l = extract_nodes(&eval_expr(left, ctx)?)?;
-            let mut r = extract_nodes(&eval_expr(right, ctx)?)?;
+            let mut l = extract_nodes(&eval_expr(left, ctx, host)?)?;
+            let mut r = extract_nodes(&eval_expr(right, ctx, host)?)?;
             sort_and_dedup_nodes(&mut l, ctx);
             sort_and_dedup_nodes(&mut r, ctx);
             let mut out = match op {
@@ -1083,8 +1353,8 @@ fn eval_binary(
             Ok(out.into_iter().map(Item::Node).collect())
         }
         BinaryOp::Is | BinaryOp::Precedes | BinaryOp::Follows => {
-            let l = eval_expr(left, ctx)?;
-            let r = eval_expr(right, ctx)?;
+            let l = eval_expr(left, ctx, host)?;
+            let r = eval_expr(right, ctx, host)?;
             if l.is_empty() || r.is_empty() {
                 return Ok(Sequence::empty());
             }
@@ -1106,19 +1376,19 @@ fn eval_binary(
         | BinaryOp::Mul
         | BinaryOp::Div
         | BinaryOp::Idiv
-        | BinaryOp::Mod => eval_arith(op, left, right, ctx),
+        | BinaryOp::Mod => eval_arith(op, left, right, ctx, host),
         BinaryOp::GenEq
         | BinaryOp::GenNe
         | BinaryOp::GenLt
         | BinaryOp::GenLe
         | BinaryOp::GenGt
-        | BinaryOp::GenGe => eval_general_cmp(op, left, right, ctx),
+        | BinaryOp::GenGe => eval_general_cmp(op, left, right, ctx, host),
         BinaryOp::ValEq
         | BinaryOp::ValNe
         | BinaryOp::ValLt
         | BinaryOp::ValLe
         | BinaryOp::ValGt
-        | BinaryOp::ValGe => eval_value_cmp(op, left, right, ctx),
+        | BinaryOp::ValGe => eval_value_cmp(op, left, right, ctx, host),
     }
 }
 
@@ -1127,9 +1397,10 @@ fn eval_arith(
     left: &Expr,
     right: &Expr,
     ctx: &DynamicContext<'_, '_>,
+    host: Option<&dyn HostFunctions>,
 ) -> Result<Sequence> {
-    let l = eval_expr(left, ctx)?;
-    let r = eval_expr(right, ctx)?;
+    let l = eval_expr(left, ctx, host)?;
+    let r = eval_expr(right, ctx, host)?;
     if l.is_empty() || r.is_empty() {
         return Ok(Sequence::empty());
     }
@@ -1208,11 +1479,14 @@ fn eval_general_cmp(
     left: &Expr,
     right: &Expr,
     ctx: &DynamicContext<'_, '_>,
+    host: Option<&dyn HostFunctions>,
 ) -> Result<Sequence> {
-    let l =
-        ctx.docs.atomize_sequence(&eval_expr(left, ctx)?, ctx.atomization)?;
-    let r =
-        ctx.docs.atomize_sequence(&eval_expr(right, ctx)?, ctx.atomization)?;
+    let l = ctx
+        .docs
+        .atomize_sequence(&eval_expr(left, ctx, host)?, ctx.atomization)?;
+    let r = ctx
+        .docs
+        .atomize_sequence(&eval_expr(right, ctx, host)?, ctx.atomization)?;
     for a in &l {
         for b in &r {
             if compare_atomic(a, b, true)?
@@ -1230,9 +1504,10 @@ fn eval_value_cmp(
     left: &Expr,
     right: &Expr,
     ctx: &DynamicContext<'_, '_>,
+    host: Option<&dyn HostFunctions>,
 ) -> Result<Sequence> {
-    let l = eval_expr(left, ctx)?;
-    let r = eval_expr(right, ctx)?;
+    let l = eval_expr(left, ctx, host)?;
+    let r = eval_expr(right, ctx, host)?;
     if l.is_empty() || r.is_empty() {
         return Ok(Sequence::empty());
     }
@@ -1396,19 +1671,31 @@ fn eval_call(
     name: &QNameRef,
     args: &[Expr],
     ctx: &DynamicContext<'_, '_>,
+    host: Option<&dyn HostFunctions>,
 ) -> Result<Sequence> {
     let qn = ctx.static_ctx.resolve_function_name(name)?;
     let uri = qn.as_name().uri();
     let local = qn.as_name().local_name();
     let mut vals = Vec::with_capacity(args.len());
     for a in args {
-        vals.push(eval_expr(a, ctx)?);
+        vals.push(eval_expr(a, ctx, host)?);
     }
 
     if uri == XS_NS {
         return eval_xs_cast(local, &vals, ctx);
     }
+    if uri == MAP_NS {
+        return eval_map_fn(local, &vals, ctx);
+    }
+    if uri == ARRAY_NS {
+        return eval_array_fn(local, &vals, ctx);
+    }
     if uri != FN_NS {
+        if let Some(h) = host
+            && let Some(res) = h.call(&qn, &vals, ctx)
+        {
+            return res;
+        }
         return Err(Error::new(
             ErrorCode::Xpst0017,
             format!("unknown function {{{uri}}}{local}/{}", vals.len()),
@@ -1711,9 +1998,165 @@ fn eval_call(
             .into_iter()
             .map(Item::Atomic)
             .collect()),
+        ("current", []) => {
+            let item = ctx.current_item.as_ref().ok_or_else(|| {
+                Error::new(ErrorCode::Xpdy0002, "current() item is absent")
+            })?;
+            Ok(Sequence::one(item.clone()))
+        }
+        ("current-group", []) => {
+            Ok(ctx.current_group.clone().unwrap_or_default())
+        }
+        ("current-grouping-key", []) => Ok(ctx
+            .current_grouping_key
+            .clone()
+            .map(Sequence::from)
+            .unwrap_or_default()),
+        _ => {
+            if let Some(h) = host
+                && let Some(res) = h.call(&qn, &vals, ctx)
+            {
+                return res;
+            }
+            Err(Error::new(
+                ErrorCode::Xpst0017,
+                format!("unknown function fn:{local}/{}", vals.len()),
+            ))
+        }
+    }
+}
+
+fn single_map(seq: &Sequence) -> Result<&XdmMap> {
+    if seq.len() != 1 {
+        return Err(Error::new(ErrorCode::Xpty0004, "expected map item"));
+    }
+    seq.first()
+        .and_then(Item::as_map)
+        .ok_or_else(|| Error::new(ErrorCode::Xpty0004, "expected map item"))
+}
+
+fn single_array(seq: &Sequence) -> Result<&XdmArray> {
+    if seq.len() != 1 {
+        return Err(Error::new(ErrorCode::Xpty0004, "expected array item"));
+    }
+    seq.first()
+        .and_then(Item::as_array)
+        .ok_or_else(|| Error::new(ErrorCode::Xpty0004, "expected array item"))
+}
+
+fn eval_map_fn(
+    local: &str,
+    vals: &[Sequence],
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Sequence> {
+    match (local, vals) {
+        ("size", [m]) => {
+            Ok(Sequence::from(Atomic::integer(single_map(m)?.len() as i64)))
+        }
+        ("keys", [m]) => Ok(single_map(m)?
+            .entries()
+            .iter()
+            .map(|(k, _)| Item::from(k.clone()))
+            .collect()),
+        ("contains", [m, k]) => {
+            let key = single_atomic(k, ctx)?;
+            Ok(Sequence::from(Atomic::boolean(
+                single_map(m)?.contains_key(&key),
+            )))
+        }
+        ("get", [m, k]) => {
+            let key = single_atomic(k, ctx)?;
+            Ok(single_map(m)?.get(&key).cloned().unwrap_or_default())
+        }
+        ("put", [m, k, v]) => {
+            let key = single_atomic(k, ctx)?;
+            Ok(Sequence::from(Item::from(single_map(m)?.put(key, v.clone()))))
+        }
+        ("remove", [m, ks]) => {
+            let map = single_map(m)?;
+            let remove_keys =
+                ctx.docs.atomize_sequence(ks, ctx.atomization)?;
+            let mut out = XdmMap::new();
+            for (k, v) in map.entries() {
+                if !remove_keys.iter().any(|rk| k.same_key(rk)) {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            Ok(Sequence::from(Item::from(out)))
+        }
+        ("merge", [maps]) => {
+            let mut out = XdmMap::new();
+            for item in maps.iter() {
+                let m = item.as_map().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Xpty0004,
+                        "map:merge expects a sequence of maps",
+                    )
+                })?;
+                for (k, v) in m.entries() {
+                    if !out.contains_key(k) {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            Ok(Sequence::from(Item::from(out)))
+        }
         _ => Err(Error::new(
             ErrorCode::Xpst0017,
-            format!("unknown function fn:{local}/{}", vals.len()),
+            format!("unknown function map:{local}/{}", vals.len()),
+        )),
+    }
+}
+
+fn eval_array_fn(
+    local: &str,
+    vals: &[Sequence],
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Sequence> {
+    match (local, vals) {
+        ("size", [a]) => {
+            Ok(Sequence::from(Atomic::integer(single_array(a)?.len() as i64)))
+        }
+        ("get", [a, idx]) => {
+            let i = single_atomic(idx, ctx)?.to_f64()? as i64;
+            array_get_1based(single_array(a)?, i)
+        }
+        ("head", [a]) => array_get_1based(single_array(a)?, 1),
+        ("tail", [a]) => {
+            let arr = single_array(a)?;
+            if arr.is_empty() {
+                return Err(Error::new(
+                    ErrorCode::Foay0001,
+                    "array:tail on empty array",
+                ));
+            }
+            Ok(Sequence::from(Item::from(XdmArray::from_members(
+                arr.members()[1..].to_vec(),
+            ))))
+        }
+        ("flatten", [seq]) => {
+            let mut out = Sequence::empty();
+            for item in seq.iter() {
+                match item {
+                    Item::Array(arr) => out = out.concat(arr.flatten()),
+                    other => out.push(other.clone()),
+                }
+            }
+            Ok(out)
+        }
+        ("reverse", [a]) => {
+            let mut members = single_array(a)?.members().to_vec();
+            members.reverse();
+            Ok(Sequence::from(Item::from(XdmArray::from_members(members))))
+        }
+        ("append", [a, v]) => {
+            let mut members = single_array(a)?.members().to_vec();
+            members.push(v.clone());
+            Ok(Sequence::from(Item::from(XdmArray::from_members(members))))
+        }
+        _ => Err(Error::new(
+            ErrorCode::Xpst0017,
+            format!("unknown function array:{local}/{}", vals.len()),
         )),
     }
 }

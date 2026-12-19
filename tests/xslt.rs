@@ -271,3 +271,131 @@ fn xslt_error_codes() {
         ErrorCode::Xtde0410
     );
 }
+
+#[test]
+fn current_and_xsl_key() {
+    let strings = pool();
+    let src = Document::parse_xml(
+        &strings,
+        br#"<doc><defs><def id="a">Alpha</def><def id="b">Beta</def></defs><refs><ref to="b"/><ref to="a"/></refs></doc>"#,
+    )
+    .unwrap();
+    let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+      <xsl:key name="defs" match="def" use="@id"/>
+      <xsl:template match="/doc">
+        <out>
+          <by-cur><xsl:for-each select="refs/ref"><xsl:value-of select="/doc/defs/def[@id = current()/@to]"/></xsl:for-each></by-cur>
+          <by-key><xsl:for-each select="refs/ref"><xsl:value-of select="key('defs', @to)"/></xsl:for-each></by-key>
+        </out>
+      </xsl:template>
+    </xsl:stylesheet>"#;
+    let sheet =
+        Stylesheet::compile(&Document::parse_xml(&strings, xsl).unwrap())
+            .unwrap();
+    let out = sheet.transform(&src).unwrap();
+    assert_eq!(
+        out.to_xml().unwrap(),
+        "<out><by-cur>BetaAlpha</by-cur><by-key>BetaAlpha</by-key></out>"
+    );
+
+    let bad_key = Document::parse_xml(
+        &strings,
+        br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:template match="/"><x><xsl:value-of select="key('missing', '1')"/></x></xsl:template></xsl:stylesheet>"#,
+    )
+    .unwrap();
+    assert_eq!(
+        Stylesheet::compile(&bad_key)
+            .unwrap()
+            .transform(&src)
+            .err()
+            .unwrap()
+            .code(),
+        ErrorCode::Xtde1260
+    );
+}
+
+#[test]
+fn xsl_function_recursion_and_errors() {
+    let strings = pool();
+    let src = Document::parse_xml(&strings, br#"<r/>"#).unwrap();
+    let xsl = br#"<xsl:stylesheet version="4.0" exclude-result-prefixes="f" xmlns:f="urn:f" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+      <xsl:function name="f:fact">
+        <xsl:param name="n"/>
+        <xsl:choose>
+          <xsl:when test="$n &lt;= 1"><xsl:sequence select="1"/></xsl:when>
+          <xsl:otherwise><xsl:sequence select="$n * f:fact($n - 1)"/></xsl:otherwise>
+        </xsl:choose>
+      </xsl:function>
+      <xsl:function name="f:meta">
+        <xsl:param name="k"/>
+        <xsl:param name="v"/>
+        <xsl:sequence select="map { $k: $v }"/>
+      </xsl:function>
+      <xsl:template match="/r">
+        <out fact="{f:fact(5)}" m="{f:meta('ok', 7)?ok}"/>
+      </xsl:template>
+    </xsl:stylesheet>"#;
+    let sheet =
+        Stylesheet::compile(&Document::parse_xml(&strings, xsl).unwrap())
+            .unwrap();
+    let out = sheet.transform(&src).unwrap();
+    assert_eq!(out.to_xml().unwrap(), r#"<out fact="120" m="7"/>"#);
+
+    let bad_fn = Document::parse_xml(
+        &strings,
+        br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:function name="bare"><xsl:sequence select="1"/></xsl:function></xsl:stylesheet>"#,
+    )
+    .unwrap();
+    assert_eq!(
+        Stylesheet::compile(&bad_fn).unwrap_err().code(),
+        ErrorCode::Xtse0740
+    );
+}
+
+#[test]
+fn xsl_for_each_group_and_number() {
+    let strings = pool();
+    let src = Document::parse_xml(
+        &strings,
+        br#"<doc>
+          <item cat="b">b1</item>
+          <item cat="a">a1</item>
+          <item cat="b">b2</item>
+          <item cat="a">a2</item>
+          <item cat="a">a3</item>
+          <sec><sub/><sub/></sec>
+        </doc>"#,
+    )
+    .unwrap();
+    let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+      <xsl:template match="/doc">
+        <out>
+          <by>
+            <xsl:for-each-group select="item" group-by="@cat">
+              <xsl:sort select="current-grouping-key()"/>
+              <g key="{current-grouping-key()}" n="{count(current-group())}"/>
+            </xsl:for-each-group>
+          </by>
+          <adj>
+            <xsl:for-each-group select="item" group-adjacent="@cat">
+              <g key="{current-grouping-key()}" n="{count(current-group())}"/>
+            </xsl:for-each-group>
+          </adj>
+          <nums>
+            <v><xsl:number value="3" format="01"/></v>
+            <a><xsl:number value="2" format="a"/></a>
+            <r><xsl:number value="9" format="I"/></r>
+            <m><xsl:for-each select="sec/sub"><xsl:number level="multiple" count="sec|sub" format="1.1"/></xsl:for-each></m>
+          </nums>
+        </out>
+      </xsl:template>
+    </xsl:stylesheet>"#;
+    let sheet =
+        Stylesheet::compile(&Document::parse_xml(&strings, xsl).unwrap())
+            .unwrap();
+    let out = sheet.transform(&src).unwrap();
+    assert_eq!(
+        out.to_xml().unwrap(),
+        r#"<out><by><g key="a" n="3"/><g key="b" n="2"/></by><adj><g key="b" n="1"/><g key="a" n="1"/><g key="b" n="1"/><g key="a" n="2"/></adj><nums><v>03</v><a>b</a><r>IX</r><m>1.11.2</m></nums></out>"#
+    );
+}

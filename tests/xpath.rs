@@ -241,3 +241,40 @@ fn xpath_error_codes() {
         ErrorCode::Foar0001
     );
 }
+
+#[test]
+fn maps_arrays_and_lookup() {
+    let strings = pool();
+    let doc = Document::new(&strings);
+
+    assert_eq!(eval_str("map { 'a': 1, 'b': 2 }?a", &doc), "1");
+    assert_eq!(eval_str("map:size(map { 'a': 1, 'b': 2 })", &doc), "2");
+    assert_eq!(eval_str("map:contains(map { 'a': 1 }, 'a')", &doc), "true");
+    assert_eq!(eval_str("map:get(map:put(map {}, 'x', 9), 'x')", &doc), "9");
+    assert_eq!(
+        eval_str("map:size(map:remove(map { 'a': 1, 'b': 2 }, 'a'))", &doc),
+        "1"
+    );
+    assert_eq!(
+        eval_str(
+            "map:size(map:merge((map { 'a': 1 }, map { 'b': 2 })))",
+            &doc
+        ),
+        "2"
+    );
+    assert_eq!(eval_str("[1, (2, 3)] => array:size()", &doc), "2");
+    assert_eq!(eval_str("array { 1 to 3 } => array:size()", &doc), "3");
+    assert_eq!(eval_str("[10, 20, 30]?2", &doc), "20");
+    assert_eq!(eval_str("array:get([10, 20], 1)", &doc), "10");
+    assert_eq!(eval_str("array:flatten([1, [2, 3]])", &doc), "1,2,3");
+    assert_eq!(eval_str("array:append([1], 2)?*", &doc), "1,2");
+    assert_eq!(
+        eval_str("(map { 'n': 'a' }, map { 'n': 'b' }) ! ?n", &doc),
+        "a,b"
+    );
+    assert_eq!(eval_str("map { 'items': [100, 200] }?items?2", &doc), "200");
+    assert_eq!(
+        evaluate("[1, 2]?5", &doc).unwrap_err().code(),
+        ErrorCode::Foay0001
+    );
+}
