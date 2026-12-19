@@ -23,5 +23,6 @@ exi = { path = "../exi", default-features = false, features = ["dom"] }
 exi = { path = "../exi", default-features = false, features = ["dom", "xml"] }
 
 [features]
-default = ["std"]
+default = ["std", "xslt"]
 std = ["exi/std"]
+xslt = []

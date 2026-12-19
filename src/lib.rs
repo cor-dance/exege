@@ -22,6 +22,7 @@
 //! | [`error`] | W3C error codes and [`Error`] |
 //! | [`xdm`] | XDM 4.0 values, sequences, and [`exi::dom::Document`] view |
 //! | [`xpath`] | XPath 4.0 lexer, parser, and evaluator |
+//! | `xslt` | XSLT 4.0 compiler and transformer (feature `xslt`) |
 //!
 //! # Example
 //!
@@ -52,5 +53,7 @@ extern crate std;
 pub mod error;
 pub mod xdm;
 pub mod xpath;
+#[cfg(feature = "xslt")]
+pub mod xslt;
 
 pub use error::{Error, ErrorCode, Result};

@@ -410,7 +410,17 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
         &self.static_ctx
     }
 
-    fn with_focus(&self, item: Item, position: usize, size: usize) -> Self {
+    #[cfg_attr(not(feature = "xslt"), allow(dead_code))]
+    pub(crate) fn clear_vars(&mut self) {
+        self.vars.clear();
+    }
+
+    pub(crate) fn with_focus(
+        &self,
+        item: Item,
+        position: usize,
+        size: usize,
+    ) -> Self {
         let mut c = self.clone();
         c.context_item = Some(item);
         c.position = position;
@@ -450,13 +460,13 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
         }
     }
 
-    fn view(&self, doc: DocId) -> Result<TreeView<'d, 'g>> {
+    pub(crate) fn view(&self, doc: DocId) -> Result<TreeView<'d, 'g>> {
         self.docs.get(doc).ok_or_else(|| {
             Error::new(ErrorCode::Xpty0004, "unknown document id")
         })
     }
 
-    fn item_string(&self, item: &Item) -> Result<String> {
+    pub(crate) fn item_string(&self, item: &Item) -> Result<String> {
         match item {
             Item::Atomic(a) => Ok(a.to_xpath_string()),
             Item::Node(n) => {
@@ -470,7 +480,7 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
         }
     }
 
-    fn item_f64(&self, item: &Item) -> Result<f64> {
+    pub(crate) fn item_f64(&self, item: &Item) -> Result<f64> {
         match item {
             Item::Atomic(a) => a.to_f64(),
             Item::Node(Node::Dom { doc, id }) => {
@@ -839,7 +849,7 @@ fn axis_nodes(axis: Axis, node: &Node, view: &TreeView<'_, '_>) -> Vec<Node> {
     }
 }
 
-fn match_node_test(
+pub(crate) fn match_node_test(
     axis: Axis,
     test: &NodeTest,
     node: &Node,

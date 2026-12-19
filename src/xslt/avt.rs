@@ -1,0 +1,210 @@
+// src/xslt/avt.rs
+//
+// XSLT 4.0 attribute and text value templates
+// Copyright © 2026 Arc Riley
+//
+// This file is free software and available for distribution by
+// the terms of the Apache 2.0 or MIT licenses. Code contributions
+// are welcome only if this notice remains unchanged clearly
+// communicating that changes are made under these same conditions.
+//
+//! Attribute and text value templates (W3C XSLT 4.0 §5.6–§5.7).
+//!
+//! Braces interpolate XPath expressions (`{expr}`). Doubled braces
+//! `{{` and `}}` emit literal `{` and `}`. String literals and nested
+//! `(: ... :)` comments inside `{...}` do not terminate the
+//! expression.
+
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::xpath::{DynamicContext, Expr, parse};
+use crate::{Error, ErrorCode, Result};
+
+/// One segment of a parsed [`ValueTemplate`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum TemplatePart {
+    Literal(Box<str>),
+    Expr(Expr),
+}
+
+/// A compiled XSLT attribute value template (AVT) or text value
+/// template (TVT).
+///
+/// ```
+/// use exege::xdm::DocSet;
+/// use exege::xpath::DynamicContext;
+/// use exege::xslt::ValueTemplate;
+/// let vt = ValueTemplate::parse("item-{1 + 2}-{{ok}}")?;
+/// let ctx = DynamicContext::new(DocSet::new());
+/// assert_eq!(vt.evaluate(&ctx)?, "item-3-{ok}");
+/// # Ok::<(), exege::Error>(())
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub struct ValueTemplate {
+    parts: Vec<TemplatePart>,
+}
+
+impl ValueTemplate {
+    /// Parses an attribute or text value template string.
+    ///
+    /// Returns [`ErrorCode::Xtse0340`] on an unclosed `{` or an
+    /// unescaped `}`.
+    ///
+    /// ```
+    /// use exege::ErrorCode;
+    /// use exege::xslt::ValueTemplate;
+    /// assert!(ValueTemplate::parse("plain")?.is_literal());
+    /// assert_eq!(ValueTemplate::parse("{1 + 2").unwrap_err().code(), ErrorCode::Xtse0340);
+    /// assert_eq!(ValueTemplate::parse("}").unwrap_err().code(), ErrorCode::Xtse0340);
+    /// # Ok::<(), exege::Error>(())
+    /// ```
+    pub fn parse(input: &str) -> Result<Self> {
+        let mut parts = Vec::new();
+        let mut lit = String::new();
+        let bytes = input.as_bytes();
+        let mut i = 0usize;
+
+        while i < bytes.len() {
+            match bytes[i] {
+                b'{' => {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                        lit.push('{');
+                        i += 2;
+                        continue;
+                    }
+                    if !lit.is_empty() {
+                        parts.push(TemplatePart::Literal(
+                            core::mem::take(&mut lit).into_boxed_str(),
+                        ));
+                    }
+                    let expr_start = i + 1;
+                    let expr_end = find_expr_end(input, expr_start)?;
+                    let expr_src = &input[expr_start..expr_end];
+                    parts.push(TemplatePart::Expr(parse(expr_src)?));
+                    i = expr_end + 1;
+                }
+                b'}' => {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+                        lit.push('}');
+                        i += 2;
+                    } else {
+                        return Err(Error::new(
+                            ErrorCode::Xtse0340,
+                            format!("unmatched '}}' at byte {i}"),
+                        ));
+                    }
+                }
+                _ => {
+                    let ch = input[i..].chars().next().expect("valid UTF-8");
+                    lit.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        }
+        if !lit.is_empty() {
+            parts.push(TemplatePart::Literal(lit.into_boxed_str()));
+        }
+        Ok(ValueTemplate { parts })
+    }
+
+    /// Tests whether this template has no interpolated expressions.
+    ///
+    /// ```
+    /// use exege::xslt::ValueTemplate;
+    /// assert!(ValueTemplate::parse("static {{brace}}")?.is_literal());
+    /// assert!(!ValueTemplate::parse("{1}")?.is_literal());
+    /// # Ok::<(), exege::Error>(())
+    /// ```
+    pub fn is_literal(&self) -> bool {
+        self.parts.iter().all(|p| matches!(p, TemplatePart::Literal(_)))
+    }
+
+    /// Evaluates the template in `ctx`, joining sequence items with a
+    /// single space (XSLT 4.0 §5.7.2).
+    ///
+    /// ```
+    /// use exege::xdm::DocSet;
+    /// use exege::xpath::DynamicContext;
+    /// use exege::xslt::ValueTemplate;
+    /// let vt = ValueTemplate::parse("nums={(1, 2, 3)}")?;
+    /// let ctx = DynamicContext::new(DocSet::new());
+    /// assert_eq!(vt.evaluate(&ctx)?, "nums=1 2 3");
+    /// # Ok::<(), exege::Error>(())
+    /// ```
+    pub fn evaluate(&self, ctx: &DynamicContext<'_, '_>) -> Result<String> {
+        let mut out = String::new();
+        for part in &self.parts {
+            match part {
+                TemplatePart::Literal(s) => out.push_str(s),
+                TemplatePart::Expr(expr) => {
+                    let seq = expr.evaluate(ctx)?;
+                    for (idx, item) in seq.iter().enumerate() {
+                        if idx > 0 {
+                            out.push(' ');
+                        }
+                        out.push_str(&ctx.item_string(item)?);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn find_expr_end(input: &str, start: usize) -> Result<usize> {
+    let bytes = input.as_bytes();
+    let mut i = start;
+    let mut comment_depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        if let Some(q) = in_quote {
+            if bytes[i] == q {
+                if i + 1 < bytes.len() && bytes[i + 1] == q {
+                    i += 2;
+                } else {
+                    in_quote = None;
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if comment_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'(' && bytes[i + 1] == b':'
+            {
+                comment_depth += 1;
+                i += 2;
+            } else if i + 1 < bytes.len()
+                && bytes[i] == b':'
+                && bytes[i + 1] == b')'
+            {
+                comment_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        match bytes[i] {
+            b'\'' | b'"' => {
+                in_quote = Some(bytes[i]);
+                i += 1;
+            }
+            b'(' if i + 1 < bytes.len() && bytes[i + 1] == b':' => {
+                comment_depth = 1;
+                i += 2;
+            }
+            b'}' => return Ok(i),
+            _ => i += 1,
+        }
+    }
+    Err(Error::new(
+        ErrorCode::Xtse0340,
+        format!("unclosed '{{' at byte {}", start.saturating_sub(1)),
+    ))
+}

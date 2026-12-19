@@ -76,20 +76,22 @@ relationship to `exi`, and what is still open.
 | `src/error.rs` | W3C error codes and `Error` type |
 | `src/xdm/` | XDM 4.0 values, items, sequences, and `exi::dom::Document` adapter |
 | `src/xpath/` | XPath 4.0 lexer, AST, parser, and evaluator |
-| `tests/` | Integration tests for `xdm` and `xpath` |
+| `src/xslt/` | XSLT 4.0 AVTs, patterns, compiler, and engine (feature `xslt`) |
+| `tests/` | Integration tests for `xdm`, `xpath`, and `xslt` |
 | `README.md` | Project overview, build commands, and status |
 | `AGENTS.md` | Conventions, `exi` boundary, and open design questions |
 | `rustfmt.toml` | Formatting rules matching `exi` |
 
 ## Features
 
-Default: `std`.
+Default: `std`, `xslt`.
 
 | Feature | Adds |
 |---|---|
 | `std` | Enables `exi/std` and standard library conveniences |
+| `xslt` | Enables the XSLT 4.0 compiler and transformer (`src/xslt/`) |
 
-XSLT and XQuery will layer onto XPath as features once designed.
+XQuery will layer onto XPath as a feature once designed.
 
 ## Build and test
 

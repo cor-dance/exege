@@ -61,6 +61,18 @@ pub enum ErrorCode {
     Xpst0081,
     /// `err:XPDY0002`: missing dynamic context item.
     Xpdy0002,
+    /// `err:XTSE0010`: XSLT syntax or structure error.
+    Xtse0010,
+    /// `err:XTSE0020`: invalid attribute value on an XSLT element.
+    Xtse0020,
+    /// `err:XTSE0150`: invalid stylesheet root element.
+    Xtse0150,
+    /// `err:XTSE0340`: invalid XSLT match pattern or value template.
+    Xtse0340,
+    /// `err:XTDE0040`: named template not found.
+    Xtde0040,
+    /// `err:XTDE0410`: invalid result tree construction.
+    Xtde0410,
     /// An error returned by [`exi`].
     Exi,
 }
@@ -91,6 +103,12 @@ impl ErrorCode {
             ErrorCode::Xpst0017 => "XPST0017",
             ErrorCode::Xpst0081 => "XPST0081",
             ErrorCode::Xpdy0002 => "XPDY0002",
+            ErrorCode::Xtse0010 => "XTSE0010",
+            ErrorCode::Xtse0020 => "XTSE0020",
+            ErrorCode::Xtse0150 => "XTSE0150",
+            ErrorCode::Xtse0340 => "XTSE0340",
+            ErrorCode::Xtde0040 => "XTDE0040",
+            ErrorCode::Xtde0410 => "XTDE0410",
             ErrorCode::Exi => "EXI",
         }
     }
