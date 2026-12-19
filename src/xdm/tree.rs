@@ -1,0 +1,1232 @@
+// src/xdm/tree.rs
+//
+// XDM 4.0 tree adapter over exi::dom::Document
+// Copyright © 2026 Arc Riley
+//
+// This file is free software and available for distribution by
+// the terms of the Apache 2.0 or MIT licenses. Code contributions
+// are welcome only if this notice remains unchanged clearly
+// communicating that changes are made under these same conditions.
+//
+//! Adapts [`exi::dom::Document`] to the W3C XQuery and XPath Data Model
+//! (XDM) 4.0 draft (§2.4 Document Order, §5 Accessors, §6 Nodes).
+//!
+//! # Key design choices (two-way doors)
+//!
+//! - **Seven XDM node kinds**: `Doctype` and `EntityReference` are not
+//!   XDM nodes and are skipped on axis walks. Namespace nodes are
+//!   synthesized from in-scope declarations as [`NamespaceNode`]s.
+//! - **Unmerged text nodes**: `exi::dom` in Rust currently leaves
+//!   adjacent text nodes separate and allows empty text nodes.
+//!   [`TreeView`] treats each contiguous non-empty run of text siblings
+//!   as one XDM text node, represented by the first non-empty
+//!   [`NodeId`] in the run. Once `exi` merges adjacent text nodes, the
+//!   run scan exits after one check.
+//! - **Fast name matching**: [`TreeView::global_name`] and
+//!   [`TreeView::lookup_name`] expose `exi::GlobalName` integer IDs so
+//!   name tests avoid string comparisons.
+//! - **Atomization modes**: [`AtomizationMode::Untyped`] is the Basic
+//!   XSLT default (every element/attribute/text atomizes to
+//!   `xs:untypedAtomic`, matching XML text behavior). Callers can use
+//!   [`TreeView::fast_f64`] for zero-parse numeric reads over
+//!   `exi::Value`, or opt into [`AtomizationMode::Typed`] to expose
+//!   schema-informed EXI types directly.
+
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cmp::Ordering;
+
+use exi::dom::{Document, NodeId, NodeKind};
+use exi::{GlobalName, Name, Value};
+
+use crate::xdm::atomic::{Atomic, exi_value_to_f64};
+use crate::xdm::item::{DocId, Item, NamespaceNode, Node, Sequence};
+use crate::{Error, ErrorCode, Result};
+
+const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+
+/// The seven node kinds of XDM 4.0 (§6).
+///
+/// ```
+/// use exege::xdm::XdmNodeKind;
+/// assert_ne!(XdmNodeKind::Element, XdmNodeKind::Attribute);
+/// ```
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum XdmNodeKind {
+    Document,
+    Element,
+    Attribute,
+    Namespace,
+    ProcessingInstruction,
+    Comment,
+    Text,
+}
+
+/// How [`TreeView::atomize`] interprets typed [`exi::Value`] payloads.
+///
+/// ```
+/// use exege::xdm::AtomizationMode;
+/// assert_eq!(AtomizationMode::default(), AtomizationMode::Untyped);
+/// ```
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AtomizationMode {
+    /// Basic XSLT semantics: elements, attributes, and text atomize
+    /// to `xs:untypedAtomic`.
+    #[default]
+    Untyped,
+    /// Schema-informed EXI semantics: non-`Str` [`exi::Value`]
+    /// payloads atomize to their typed XDM atomic values.
+    Typed,
+}
+
+/// Read-only XDM 4.0 view over a borrowed [`exi::dom::Document`].
+///
+/// ```
+/// # use exi::dom::Document;
+/// # use exi::strings::{GlobalConfig, GlobalStrings};
+/// use exege::xdm::{AtomizationMode, TreeView, XdmNodeKind};
+/// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+/// let mut doc = Document::new(&strings);
+/// let root = doc.new_element("item")?;
+/// doc.set_root(root)?;
+/// doc.set_attribute_value(root, "qty", exi::OwnedValue::Int(3))?;
+/// let view = TreeView::new(&doc);
+/// assert_eq!(view.kind(root), Some(XdmNodeKind::Element));
+/// let attr = doc.attribute_node(root, "qty").unwrap();
+/// assert_eq!(view.fast_f64(attr)?, 3.0);
+/// assert_eq!(
+///     view.atomize(attr, AtomizationMode::Typed)?,
+///     [exege::xdm::Atomic::integer(3)]
+/// );
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
+#[derive(Copy, Clone)]
+pub struct TreeView<'d, 'g> {
+    doc: &'d Document<'g>,
+    doc_id: DocId,
+}
+
+impl<'d, 'g> TreeView<'d, 'g> {
+    /// Wraps `doc` with `DocId(0)`.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::{DocId, TreeView};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let doc = Document::new(&strings);
+    /// assert_eq!(TreeView::new(&doc).doc_id(), DocId(0));
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn new(doc: &'d Document<'g>) -> Self {
+        TreeView { doc, doc_id: DocId(0) }
+    }
+
+    /// Wraps `doc` with an explicit [`DocId`].
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::{DocId, TreeView};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let doc = Document::new(&strings);
+    /// assert_eq!(TreeView::with_doc_id(&doc, DocId(5)).doc_id(), DocId(5));
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn with_doc_id(doc: &'d Document<'g>, doc_id: DocId) -> Self {
+        TreeView { doc, doc_id }
+    }
+
+    /// Returns the underlying [`exi::dom::Document`].
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::TreeView;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let doc = Document::new(&strings);
+    /// assert!(core::ptr::eq(TreeView::new(&doc).document(), &doc));
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn document(&self) -> &'d Document<'g> {
+        self.doc
+    }
+
+    /// Returns this view's [`DocId`].
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::{DocId, TreeView};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let doc = Document::new(&strings);
+    /// assert_eq!(TreeView::new(&doc).doc_id(), DocId(0));
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn doc_id(&self) -> DocId {
+        self.doc_id
+    }
+
+    /// Returns the document root node id.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::{TreeView, XdmNodeKind};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let doc = Document::new(&strings);
+    /// let view = TreeView::new(&doc);
+    /// assert_eq!(view.kind(view.document_node()), Some(XdmNodeKind::Document));
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn document_node(&self) -> NodeId {
+        self.doc.document_node()
+    }
+
+    /// Maps a DOM node to its [`XdmNodeKind`], or `None` for non-XDM
+    /// nodes (`Doctype`, `EntityReference`).
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::{TreeView, XdmNodeKind};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let dtd = doc.set_doctype(exi::Doctype {
+    ///     name: "root",
+    ///     public_id: "",
+    ///     system_id: "",
+    ///     text: "",
+    /// });
+    /// let comment = doc.new_comment("note");
+    /// let view = TreeView::new(&doc);
+    /// assert_eq!(view.kind(dtd), None);
+    /// assert_eq!(view.kind(comment), Some(XdmNodeKind::Comment));
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn kind(&self, id: NodeId) -> Option<XdmNodeKind> {
+        match self.doc.kind(id) {
+            NodeKind::Document => Some(XdmNodeKind::Document),
+            NodeKind::Element => Some(XdmNodeKind::Element),
+            NodeKind::Attribute => Some(XdmNodeKind::Attribute),
+            NodeKind::Text => Some(XdmNodeKind::Text),
+            NodeKind::Comment => Some(XdmNodeKind::Comment),
+            NodeKind::ProcessingInstruction => {
+                Some(XdmNodeKind::ProcessingInstruction)
+            }
+            NodeKind::EntityReference | NodeKind::Doctype => None,
+        }
+    }
+
+    /// Returns the XDM `dm:node-name` of an element, attribute, or
+    /// processing instruction.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::TreeView;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let el = doc.new_element(("urn:ex", "entry"))?;
+    /// let pi = doc.new_pi("target", "data");
+    /// let txt = doc.new_text("hello");
+    /// let view = TreeView::new(&doc);
+    /// assert!(view.node_name(el).unwrap().is("urn:ex", "entry"));
+    /// assert!(view.node_name(pi).unwrap().is("", "target"));
+    /// assert!(view.node_name(txt).is_none());
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn node_name(&self, id: NodeId) -> Option<Name<'d>> {
+        match self.doc.kind(id) {
+            NodeKind::Element | NodeKind::Attribute => self.doc.name(id),
+            NodeKind::ProcessingInstruction => {
+                Some(Name::local(self.doc.node_name(id)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the interned [`exi::GlobalName`] for integer matching.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::TreeView;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element(("urn:ex", "row"))?;
+    /// doc.set_root(root)?;
+    /// let view = TreeView::new(&doc);
+    /// let want = view.lookup_name("urn:ex", "row").unwrap();
+    /// assert_eq!(view.global_name(root), Some(want));
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn global_name(&self, id: NodeId) -> Option<GlobalName> {
+        self.doc.global_name(id)
+    }
+
+    /// Looks up a [`exi::GlobalName`] in the document's string pool.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::TreeView;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let _ = doc.new_element("item")?;
+    /// let view = TreeView::new(&doc);
+    /// assert!(view.lookup_name("", "item").is_some());
+    /// assert!(view.lookup_name("", "absent").is_none());
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn lookup_name(&self, uri: &str, local: &str) -> Option<GlobalName> {
+        self.doc.lookup_name(uri, local)
+    }
+
+    fn text_run_bounds(&self, id: NodeId) -> (NodeId, NodeId) {
+        let mut first = id;
+        while let Some(prev) = self.doc.prev_sibling(first) {
+            if self.doc.kind(prev) == NodeKind::Text {
+                first = prev;
+            } else {
+                break;
+            }
+        }
+        let mut last = id;
+        while let Some(next) = self.doc.next_sibling(last) {
+            if self.doc.kind(next) == NodeKind::Text {
+                last = next;
+            } else {
+                break;
+            }
+        }
+        (first, last)
+    }
+
+    fn node_is_empty_text(&self, id: NodeId) -> bool {
+        match self.doc.value(id) {
+            Some(Value::Str(s)) => s.is_empty(),
+            Some(_) => false,
+            None => self.doc.content(id).is_empty(),
+        }
+    }
+
+    /// Returns the canonical [`NodeId`] for a text node's contiguous
+    /// run (the first non-empty text sibling), or `None` if `id` is not
+    /// text or the entire run is empty.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::TreeView;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element("root")?;
+    /// doc.set_root(root)?;
+    /// let t0 = doc.new_text("");
+    /// let t1 = doc.new_text("hel");
+    /// let t2 = doc.new_text("lo");
+    /// doc.append_child(root, t0)?;
+    /// doc.append_child(root, t1)?;
+    /// doc.append_child(root, t2)?;
+    /// let view = TreeView::new(&doc);
+    /// assert_eq!(view.canonical_text(t0), Some(t1));
+    /// assert_eq!(view.canonical_text(t2), Some(t1));
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn canonical_text(&self, id: NodeId) -> Option<NodeId> {
+        if self.doc.kind(id) != NodeKind::Text {
+            return None;
+        }
+        let (first, last) = self.text_run_bounds(id);
+        let mut cur = Some(first);
+        while let Some(n) = cur {
+            if !self.node_is_empty_text(n) {
+                return Some(n);
+            }
+            if n == last {
+                break;
+            }
+            cur = self.doc.next_sibling(n);
+        }
+        None
+    }
+
+    /// Returns the parent node id (`None` for the document node and
+    /// detached nodes).
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::TreeView;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element("root")?;
+    /// doc.set_root(root)?;
+    /// let view = TreeView::new(&doc);
+    /// assert_eq!(view.parent(root), Some(view.document_node()));
+    /// assert_eq!(view.parent(view.document_node()), None);
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn parent(&self, id: NodeId) -> Option<NodeId> {
+        self.doc.parent(id)
+    }
+
+    /// Returns the XDM children of a document or element node.
+    ///
+    /// Non-XDM nodes (`Doctype`, `EntityReference`) and empty text runs
+    /// are omitted, and adjacent text nodes are coalesced to the first
+    /// non-empty node in each run.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::TreeView;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element("root")?;
+    /// doc.set_root(root)?;
+    /// let empty = doc.new_text("");
+    /// let a = doc.new_text("foo");
+    /// let b = doc.new_text("bar");
+    /// let el = doc.new_element("x")?;
+    /// doc.append_child(root, empty)?;
+    /// doc.append_child(root, a)?;
+    /// doc.append_child(root, b)?;
+    /// doc.append_child(root, el)?;
+    /// let view = TreeView::new(&doc);
+    /// assert_eq!(view.children(root), [a, el]);
+    /// assert_eq!(view.string_value(a), "foobar");
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn children(&self, id: NodeId) -> Vec<NodeId> {
+        if !matches!(self.doc.kind(id), NodeKind::Document | NodeKind::Element)
+        {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut in_text_run = false;
+        let mut run_canon: Option<NodeId> = None;
+        for child in self.doc.children(id) {
+            match self.doc.kind(child) {
+                NodeKind::Text => {
+                    if !in_text_run {
+                        in_text_run = true;
+                        run_canon = None;
+                    }
+                    if run_canon.is_none() && !self.node_is_empty_text(child) {
+                        run_canon = Some(child);
+                        out.push(child);
+                    }
+                }
+                NodeKind::Element
+                | NodeKind::Comment
+                | NodeKind::ProcessingInstruction => {
+                    in_text_run = false;
+                    run_canon = None;
+                    out.push(child);
+                }
+                _ => {
+                    in_text_run = false;
+                    run_canon = None;
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns the attribute nodes of an element node.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::TreeView;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element("root")?;
+    /// doc.set_root(root)?;
+    /// let attr = doc.set_attribute(root, "id", "1")?;
+    /// let view = TreeView::new(&doc);
+    /// assert_eq!(view.attributes(root), [attr]);
+    /// assert!(view.attributes(attr).is_empty());
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn attributes(&self, id: NodeId) -> Vec<NodeId> {
+        if self.doc.kind(id) != NodeKind::Element {
+            return Vec::new();
+        }
+        self.doc.attributes(id).collect()
+    }
+
+    /// Returns the in-scope [`NamespaceNode`]s for an element node
+    /// (XDM 4.0 §6.2 / §6.6).
+    ///
+    /// Walks ancestors from `id` upward, keeps the nearest declaration
+    /// for each prefix, omits an undeclared default namespace (`""`),
+    /// and always includes `xml`.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::TreeView;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element(("urn:default", "root"))?;
+    /// doc.set_root(root)?;
+    /// doc.declare_ns(root, Some("p"), "urn:outer")?;
+    /// let child = doc.new_element("child")?;
+    /// doc.append_child(root, child)?;
+    /// // `child` is in no namespace, so appending it under `root`
+    /// // already declares `xmlns=""` to undeclare `urn:default`.
+    /// doc.declare_ns(child, Some("p"), "urn:inner")?;
+    /// let view = TreeView::new(&doc);
+    /// let nss = view.namespace_nodes(child);
+    /// assert!(nss.iter().any(|n| n.prefix() == Some("p") && n.uri() == "urn:inner"));
+    /// assert!(nss.iter().any(|n| n.prefix() == Some("xml")));
+    /// assert!(nss.iter().all(|n| n.prefix().is_some()));
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn namespace_nodes(&self, id: NodeId) -> Vec<NamespaceNode> {
+        if self.doc.kind(id) != NodeKind::Element {
+            return Vec::new();
+        }
+        let mut seen: Vec<Option<&str>> = Vec::new();
+        let mut out: Vec<NamespaceNode> = Vec::new();
+        let mut cur = Some(id);
+        while let Some(el) = cur {
+            if self.doc.kind(el) != NodeKind::Element {
+                break;
+            }
+            for (prefix, uri) in self.doc.namespaces(el) {
+                if !seen.contains(&prefix) {
+                    seen.push(prefix);
+                    if !uri.is_empty() {
+                        out.push(NamespaceNode::new(
+                            self.doc_id,
+                            id,
+                            prefix,
+                            uri,
+                        ));
+                    }
+                }
+            }
+            cur = self.doc.parent(el);
+        }
+        if !seen.contains(&Some("xml")) {
+            out.push(NamespaceNode::new(self.doc_id, id, Some("xml"), XML_NS));
+        }
+        out
+    }
+
+    /// Returns the XDM `dm:string-value` of `id`.
+    ///
+    /// For text nodes, concatenates the entire contiguous run of text
+    /// siblings so unmerged `exi::dom` text nodes behave as one.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::TreeView;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element("p")?;
+    /// doc.set_root(root)?;
+    /// let t1 = doc.new_text("hello ");
+    /// let t2 = doc.new_text("world");
+    /// doc.append_child(root, t1)?;
+    /// doc.append_child(root, t2)?;
+    /// let view = TreeView::new(&doc);
+    /// assert_eq!(view.string_value(t1), "hello world");
+    /// assert_eq!(view.string_value(t2), "hello world");
+    /// assert_eq!(view.string_value(root), "hello world");
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn string_value(&self, id: NodeId) -> String {
+        if self.doc.kind(id) != NodeKind::Text {
+            return self.doc.content(id);
+        }
+        let (first, last) = self.text_run_bounds(id);
+        let mut out = String::new();
+        let mut cur = Some(first);
+        while let Some(n) = cur {
+            out.push_str(&self.doc.content(n));
+            if n == last {
+                break;
+            }
+            cur = self.doc.next_sibling(n);
+        }
+        out
+    }
+
+    /// Returns the XDM `dm:string-value` of a [`Node`] handle belonging
+    /// to this document (`None` if `node` belongs to another `DocId`).
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::{DocId, Node, TreeView};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element("root")?;
+    /// let ns = Node::namespace(DocId(0), root, Some("p"), "urn:p");
+    /// let view = TreeView::new(&doc);
+    /// assert_eq!(view.node_string_value(&ns).as_deref(), Some("urn:p"));
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn node_string_value(&self, node: &Node) -> Option<String> {
+        if node.doc_id() != self.doc_id {
+            return None;
+        }
+        match node {
+            Node::Dom { id, .. } => Some(self.string_value(*id)),
+            Node::Namespace(ns) => Some(ns.uri().into()),
+        }
+    }
+
+    /// Returns the typed [`exi::Value`] backing `id`, when unambiguous.
+    ///
+    /// - `Text`: only when the text node has no adjacent non-empty text
+    ///   sibling.
+    /// - `Attribute`: directly from [`Document::value`].
+    /// - `Element`: when the element has exactly one child node and
+    ///   that child is a text node.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::TreeView;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let el = doc.new_element("price")?;
+    /// let val = doc.new_value(exi::OwnedValue::Decimal(exi::Decimal::new(false, 9, 99, 2)));
+    /// doc.append_child(el, val)?;
+    /// let view = TreeView::new(&doc);
+    /// assert!(matches!(view.exi_value(el), Some(exi::Value::Decimal(_))));
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn exi_value(&self, id: NodeId) -> Option<Value<'d>> {
+        match self.doc.kind(id) {
+            NodeKind::Text => {
+                let (first, last) = self.text_run_bounds(id);
+                let mut non_empty: Option<NodeId> = None;
+                let mut cur = Some(first);
+                while let Some(n) = cur {
+                    if !self.node_is_empty_text(n) {
+                        if non_empty.is_some() {
+                            return None;
+                        }
+                        non_empty = Some(n);
+                    }
+                    if n == last {
+                        break;
+                    }
+                    cur = self.doc.next_sibling(n);
+                }
+                self.doc.value(non_empty.unwrap_or(id))
+            }
+            NodeKind::Attribute => self.doc.value(id),
+            NodeKind::Element => {
+                let first = self.doc.first_child(id)?;
+                if self.doc.next_sibling(first).is_some() {
+                    return None;
+                }
+                if self.doc.kind(first) == NodeKind::Text {
+                    self.doc.value(first)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Atomizes a DOM node (`fn:data`) in the selected
+    /// [`AtomizationMode`].
+    ///
+    /// Comments and processing instructions always atomize to
+    /// `xs:string`.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::{Atomic, AtomizationMode, TreeView};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let el = doc.new_element("n")?;
+    /// let v = doc.new_value(exi::OwnedValue::Int(7));
+    /// doc.append_child(el, v)?;
+    /// let list_attr = doc.set_attribute_value(
+    ///     el,
+    ///     "nums",
+    ///     exi::OwnedValue::List(vec![exi::OwnedValue::Int(1), exi::OwnedValue::Int(2)]),
+    /// )?;
+    /// let view = TreeView::new(&doc);
+    /// assert_eq!(view.atomize(el, AtomizationMode::Untyped)?, [Atomic::untyped("7")]);
+    /// assert_eq!(view.atomize(el, AtomizationMode::Typed)?, [Atomic::integer(7)]);
+    /// assert_eq!(
+    ///     view.atomize(list_attr, AtomizationMode::Typed)?,
+    ///     [Atomic::integer(1), Atomic::integer(2)]
+    /// );
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    pub fn atomize(
+        &self,
+        id: NodeId,
+        mode: AtomizationMode,
+    ) -> Result<Vec<Atomic>> {
+        match self.doc.kind(id) {
+            NodeKind::Comment | NodeKind::ProcessingInstruction => {
+                Ok(vec![Atomic::string(&self.string_value(id))])
+            }
+            NodeKind::Document
+            | NodeKind::Element
+            | NodeKind::Attribute
+            | NodeKind::Text => {
+                if mode == AtomizationMode::Typed {
+                    if let Some(val) = self.exi_value(id) {
+                        if !matches!(val, Value::Str(_)) {
+                            return Atomic::from_exi(val);
+                        }
+                    }
+                }
+                Ok(vec![Atomic::untyped(&self.string_value(id))])
+            }
+            NodeKind::EntityReference | NodeKind::Doctype => {
+                Err(Error::new(ErrorCode::Foty0012, "node is not an XDM node"))
+            }
+        }
+    }
+
+    /// Atomizes a [`Node`] handle belonging to this document.
+    ///
+    /// Namespace nodes always atomize to `xs:string`.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::{Atomic, AtomizationMode, DocId, Node, TreeView};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element("root")?;
+    /// let ns = Node::namespace(DocId(0), root, Some("p"), "urn:p");
+    /// let view = TreeView::new(&doc);
+    /// assert_eq!(view.atomize_node(&ns, AtomizationMode::Typed)?, [Atomic::string("urn:p")]);
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    pub fn atomize_node(
+        &self,
+        node: &Node,
+        mode: AtomizationMode,
+    ) -> Result<Vec<Atomic>> {
+        if node.doc_id() != self.doc_id {
+            return Err(Error::new(
+                ErrorCode::Xpty0004,
+                "node belongs to a different document",
+            ));
+        }
+        match node {
+            Node::Dom { id, .. } => self.atomize(*id, mode),
+            Node::Namespace(ns) => Ok(vec![Atomic::string(ns.uri())]),
+        }
+    }
+
+    /// Zero-parse fast path to read a node as `f64`.
+    ///
+    /// Reads numeric [`exi::Value`] payloads directly without
+    /// formatting and re-parsing strings.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::TreeView;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element("root")?;
+    /// let a = doc.set_attribute_value(root, "i", exi::OwnedValue::Int(42))?;
+    /// let b = doc.set_attribute(root, "s", "3.5")?;
+    /// let view = TreeView::new(&doc);
+    /// assert_eq!(view.fast_f64(a)?, 42.0);
+    /// assert_eq!(view.fast_f64(b)?, 3.5);
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    pub fn fast_f64(&self, id: NodeId) -> Result<f64> {
+        if let Some(f) = self.exi_value(id).and_then(exi_value_to_f64) {
+            return Ok(f);
+        }
+        Atomic::untyped(&self.string_value(id)).to_f64()
+    }
+
+    /// Compares two DOM nodes in XDM 4.0 document order (§2.4).
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use core::cmp::Ordering;
+    /// use exege::xdm::TreeView;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element("root")?;
+    /// doc.set_root(root)?;
+    /// let attr = doc.set_attribute(root, "a", "1")?;
+    /// let child = doc.new_child(root, "c", None)?;
+    /// let view = TreeView::new(&doc);
+    /// assert_eq!(view.compare_order(view.document_node(), root), Ordering::Less);
+    /// assert_eq!(view.compare_order(root, attr), Ordering::Less);
+    /// assert_eq!(view.compare_order(attr, child), Ordering::Less);
+    /// assert_eq!(view.compare_order(child, child), Ordering::Equal);
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn compare_order(&self, a: NodeId, b: NodeId) -> Ordering {
+        if a == b {
+            return Ordering::Equal;
+        }
+        let mut path_a = self.ancestor_chain(a);
+        let mut path_b = self.ancestor_chain(b);
+        path_a.reverse();
+        path_b.reverse();
+        let common = path_a
+            .iter()
+            .zip(path_b.iter())
+            .take_while(|(x, y)| x == y)
+            .count();
+        if common == 0 {
+            return path_a[0].cmp(&path_b[0]);
+        }
+        if common == path_a.len() {
+            return Ordering::Less;
+        }
+        if common == path_b.len() {
+            return Ordering::Greater;
+        }
+        let parent = path_a[common - 1];
+        let step_a = path_a[common];
+        let step_b = path_b[common];
+        let a_attr = self.doc.kind(step_a) == NodeKind::Attribute;
+        let b_attr = self.doc.kind(step_b) == NodeKind::Attribute;
+        match (a_attr, b_attr) {
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (true, true) => {
+                for attr in self.doc.attributes(parent) {
+                    if attr == step_a {
+                        return Ordering::Less;
+                    }
+                    if attr == step_b {
+                        return Ordering::Greater;
+                    }
+                }
+                Ordering::Equal
+            }
+            (false, false) => {
+                for child in self.doc.children(parent) {
+                    if child == step_a {
+                        return Ordering::Less;
+                    }
+                    if child == step_b {
+                        return Ordering::Greater;
+                    }
+                }
+                Ordering::Equal
+            }
+        }
+    }
+
+    /// Compares two [`Node`] handles in XDM 4.0 document order (§2.4).
+    ///
+    /// Orders by [`DocId`] first. Within a document, namespace nodes
+    /// follow their owning element and precede its attributes and
+    /// children, ordered by `(prefix, uri)`.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use core::cmp::Ordering;
+    /// use exege::xdm::{DocId, Node, TreeView};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element("root")?;
+    /// doc.set_root(root)?;
+    /// let attr = doc.set_attribute(root, "a", "1")?;
+    /// let ns = Node::namespace(DocId(0), root, Some("p"), "urn:p");
+    /// let view = TreeView::new(&doc);
+    /// assert_eq!(view.compare_nodes(&Node::dom(DocId(0), root), &ns), Ordering::Less);
+    /// assert_eq!(view.compare_nodes(&ns, &Node::dom(DocId(0), attr)), Ordering::Less);
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn compare_nodes(&self, a: &Node, b: &Node) -> Ordering {
+        if a.doc_id() != b.doc_id() {
+            return a.doc_id().cmp(&b.doc_id());
+        }
+        match (a, b) {
+            (Node::Dom { id: ia, .. }, Node::Dom { id: ib, .. }) => {
+                self.compare_order(*ia, *ib)
+            }
+            (Node::Namespace(na), Node::Namespace(nb)) => {
+                if na.parent() == nb.parent() {
+                    na.prefix()
+                        .cmp(&nb.prefix())
+                        .then_with(|| na.uri().cmp(nb.uri()))
+                } else {
+                    self.compare_order(na.parent(), nb.parent())
+                }
+            }
+            (Node::Namespace(ns), Node::Dom { id, .. }) => {
+                if *id == ns.parent() {
+                    Ordering::Greater
+                } else {
+                    self.compare_order(ns.parent(), *id)
+                }
+            }
+            (Node::Dom { .. }, Node::Namespace(_)) => {
+                self.compare_nodes(b, a).reverse()
+            }
+        }
+    }
+
+    fn ancestor_chain(&self, id: NodeId) -> Vec<NodeId> {
+        let mut chain = Vec::new();
+        let mut cur = Some(id);
+        while let Some(n) = cur {
+            chain.push(n);
+            cur = self.doc.parent(n);
+        }
+        chain
+    }
+
+    /// Returns the ancestors of `id`, nearest first.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::TreeView;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element("root")?;
+    /// doc.set_root(root)?;
+    /// let child = doc.new_child(root, "child", None)?;
+    /// let view = TreeView::new(&doc);
+    /// assert_eq!(view.ancestors(child), [root, view.document_node()]);
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn ancestors(&self, id: NodeId) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut cur = self.doc.parent(id);
+        while let Some(p) = cur {
+            out.push(p);
+            cur = self.doc.parent(p);
+        }
+        out
+    }
+
+    /// Returns the descendants of `id` in document order.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::TreeView;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element("root")?;
+    /// doc.set_root(root)?;
+    /// let a = doc.new_child(root, "a", None)?;
+    /// let b = doc.new_child(a, "b", None)?;
+    /// let c = doc.new_child(root, "c", None)?;
+    /// let view = TreeView::new(&doc);
+    /// assert_eq!(view.descendants(root), [a, b, c]);
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn descendants(&self, id: NodeId) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        self.collect_descendants(id, &mut out);
+        out
+    }
+
+    fn collect_descendants(&self, id: NodeId, out: &mut Vec<NodeId>) {
+        for child in self.children(id) {
+            out.push(child);
+            if self.doc.kind(child) == NodeKind::Element {
+                self.collect_descendants(child, out);
+            }
+        }
+    }
+
+    /// Returns the following siblings of `id` in document order.
+    ///
+    /// Attributes always return an empty vector (XPath 4.0 §3.3.2).
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::TreeView;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element("root")?;
+    /// doc.set_root(root)?;
+    /// let a = doc.new_child(root, "a", None)?;
+    /// let b = doc.new_child(root, "b", None)?;
+    /// let c = doc.new_child(root, "c", None)?;
+    /// let attr = doc.set_attribute(root, "x", "1")?;
+    /// let view = TreeView::new(&doc);
+    /// assert_eq!(view.following_siblings(a), [b, c]);
+    /// assert!(view.following_siblings(attr).is_empty());
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn following_siblings(&self, id: NodeId) -> Vec<NodeId> {
+        if self.doc.kind(id) == NodeKind::Attribute {
+            return Vec::new();
+        }
+        let Some(parent) = self.doc.parent(id) else {
+            return Vec::new();
+        };
+        let target = self.canonical_text(id).unwrap_or(id);
+        let sibs = self.children(parent);
+        match sibs.iter().position(|&n| n == target) {
+            Some(pos) => sibs[pos + 1..].to_vec(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Returns the preceding siblings of `id` in document order.
+    ///
+    /// Attributes always return an empty vector (XPath 4.0 §3.3.2).
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::TreeView;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element("root")?;
+    /// doc.set_root(root)?;
+    /// let a = doc.new_child(root, "a", None)?;
+    /// let b = doc.new_child(root, "b", None)?;
+    /// let c = doc.new_child(root, "c", None)?;
+    /// let view = TreeView::new(&doc);
+    /// assert_eq!(view.preceding_siblings(c), [a, b]);
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn preceding_siblings(&self, id: NodeId) -> Vec<NodeId> {
+        if self.doc.kind(id) == NodeKind::Attribute {
+            return Vec::new();
+        }
+        let Some(parent) = self.doc.parent(id) else {
+            return Vec::new();
+        };
+        let target = self.canonical_text(id).unwrap_or(id);
+        let sibs = self.children(parent);
+        match sibs.iter().position(|&n| n == target) {
+            Some(pos) => sibs[..pos].to_vec(),
+            None => Vec::new(),
+        }
+    }
+}
+
+/// Collection of borrowed [`exi::dom::Document`]s indexed by [`DocId`].
+///
+/// ```
+/// # use exi::dom::Document;
+/// # use exi::strings::{GlobalConfig, GlobalStrings};
+/// use exege::xdm::{AtomizationMode, DocSet, Item, Node, Sequence};
+/// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+/// let mut doc = Document::new(&strings);
+/// let root = doc.new_element("n")?;
+/// doc.set_root(root)?;
+/// let v = doc.new_value(exi::OwnedValue::Int(5));
+/// doc.append_child(root, v)?;
+/// let docs = DocSet::from_doc(&doc);
+/// let seq = Sequence::one(Item::from(Node::dom(exege::xdm::DocId(0), root)));
+/// assert_eq!(
+///     docs.atomize_sequence(&seq, AtomizationMode::Typed)?,
+///     [exege::xdm::Atomic::integer(5)]
+/// );
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
+#[derive(Default)]
+pub struct DocSet<'d, 'g> {
+    docs: Vec<&'d Document<'g>>,
+}
+
+impl<'d, 'g> DocSet<'d, 'g> {
+    /// Creates an empty document set.
+    ///
+    /// ```
+    /// use exege::xdm::{DocId, DocSet};
+    /// let docs = DocSet::new();
+    /// assert!(docs.get(DocId(0)).is_none());
+    /// ```
+    pub fn new() -> Self {
+        DocSet { docs: Vec::new() }
+    }
+
+    /// Creates a document set containing `doc` at `DocId(0)`.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::{DocId, DocSet};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let doc = Document::new(&strings);
+    /// let docs = DocSet::from_doc(&doc);
+    /// assert!(docs.get(DocId(0)).is_some());
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn from_doc(doc: &'d Document<'g>) -> Self {
+        DocSet { docs: vec![doc] }
+    }
+
+    /// Adds a document and returns its assigned [`DocId`].
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::{DocId, DocSet};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let d1 = Document::new(&strings);
+    /// let d2 = Document::new(&strings);
+    /// let mut docs = DocSet::new();
+    /// assert_eq!(docs.add(&d1), DocId(0));
+    /// assert_eq!(docs.add(&d2), DocId(1));
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn add(&mut self, doc: &'d Document<'g>) -> DocId {
+        let id = DocId(self.docs.len() as u32);
+        self.docs.push(doc);
+        id
+    }
+
+    /// Returns a [`TreeView`] for `id`, or `None` if unknown.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::{DocId, DocSet};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let doc = Document::new(&strings);
+    /// let docs = DocSet::from_doc(&doc);
+    /// assert_eq!(docs.get(DocId(0)).unwrap().doc_id(), DocId(0));
+    /// assert!(docs.get(DocId(1)).is_none());
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn get(&self, id: DocId) -> Option<TreeView<'d, 'g>> {
+        self.docs.get(id.0 as usize).map(|&doc| TreeView::with_doc_id(doc, id))
+    }
+
+    /// Atomizes one [`Item`] (`fn:data`). Maps fail with
+    /// [`ErrorCode::Foty0013`]; arrays flatten recursively.
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, AtomizationMode, DocSet, Item, XdmMap};
+    /// use exege::ErrorCode;
+    /// let docs = DocSet::new();
+    /// assert_eq!(
+    ///     docs.atomize_item(&Item::from(Atomic::integer(9)), AtomizationMode::Untyped)?,
+    ///     [Atomic::integer(9)]
+    /// );
+    /// assert_eq!(
+    ///     docs.atomize_item(&Item::from(XdmMap::new()), AtomizationMode::Untyped)
+    ///         .unwrap_err()
+    ///         .code(),
+    ///     ErrorCode::Foty0013
+    /// );
+    /// # Ok::<(), exege::Error>(())
+    /// ```
+    pub fn atomize_item(
+        &self,
+        item: &Item,
+        mode: AtomizationMode,
+    ) -> Result<Vec<Atomic>> {
+        let mut out = Vec::new();
+        self.push_atomized(item, mode, &mut out)?;
+        Ok(out)
+    }
+
+    fn push_atomized(
+        &self,
+        item: &Item,
+        mode: AtomizationMode,
+        out: &mut Vec<Atomic>,
+    ) -> Result<()> {
+        match item {
+            Item::Atomic(a) => {
+                out.push(a.clone());
+                Ok(())
+            }
+            Item::Node(node) => {
+                let view = self.get(node.doc_id()).ok_or_else(|| {
+                    Error::new(ErrorCode::Xpty0004, "unknown document id")
+                })?;
+                out.extend(view.atomize_node(node, mode)?);
+                Ok(())
+            }
+            Item::Array(arr) => {
+                for member in arr.members() {
+                    for sub in member.iter() {
+                        self.push_atomized(sub, mode, out)?;
+                    }
+                }
+                Ok(())
+            }
+            Item::Map(_) => Err(Error::new(
+                ErrorCode::Foty0013,
+                "cannot atomize a map item",
+            )),
+        }
+    }
+
+    /// Atomizes every item in a [`Sequence`].
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, AtomizationMode, DocSet, Sequence, XdmArray};
+    /// let docs = DocSet::new();
+    /// let arr = XdmArray::from_members(vec![
+    ///     Sequence::from(Atomic::integer(1)),
+    ///     Sequence::from(Atomic::integer(2)),
+    /// ]);
+    /// let seq = Sequence::from_items([arr.into(), Atomic::integer(3).into()]);
+    /// assert_eq!(
+    ///     docs.atomize_sequence(&seq, AtomizationMode::Untyped)?,
+    ///     [Atomic::integer(1), Atomic::integer(2), Atomic::integer(3)]
+    /// );
+    /// # Ok::<(), exege::Error>(())
+    /// ```
+    pub fn atomize_sequence(
+        &self,
+        seq: &Sequence,
+        mode: AtomizationMode,
+    ) -> Result<Vec<Atomic>> {
+        let mut out = Vec::new();
+        for item in seq.iter() {
+            self.push_atomized(item, mode, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// Compares two nodes across documents in this set.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use core::cmp::Ordering;
+    /// use exege::xdm::{DocSet, Node};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut d1 = Document::new(&strings);
+    /// let r1 = d1.new_element("a")?;
+    /// let mut d2 = Document::new(&strings);
+    /// let r2 = d2.new_element("b")?;
+    /// let mut docs = DocSet::new();
+    /// let id1 = docs.add(&d1);
+    /// let id2 = docs.add(&d2);
+    /// assert_eq!(
+    ///     docs.compare_nodes(&Node::dom(id1, r1), &Node::dom(id2, r2)),
+    ///     Some(Ordering::Less)
+    /// );
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn compare_nodes(&self, a: &Node, b: &Node) -> Option<Ordering> {
+        if a.doc_id() != b.doc_id() {
+            return Some(a.doc_id().cmp(&b.doc_id()));
+        }
+        self.get(a.doc_id()).map(|view| view.compare_nodes(a, b))
+    }
+}

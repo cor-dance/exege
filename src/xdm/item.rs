@@ -1,0 +1,901 @@
+// src/xdm/item.rs
+//
+// XDM 4.0 nodes, maps, arrays, items, and sequences
+// Copyright © 2026 Arc Riley
+//
+// This file is free software and available for distribution by
+// the terms of the Apache 2.0 or MIT licenses. Code contributions
+// are welcome only if this notice remains unchanged clearly
+// communicating that changes are made under these same conditions.
+//
+//! Items, nodes, maps, arrays, and sequences from the W3C XQuery and
+//! XPath Data Model (XDM) 4.0 draft.
+//!
+//! # Spec rules implemented here
+//!
+//! - XDM 4.0 §2.5: Sequences (flat, ordered collections of zero or more
+//!   items; a single item is identical to a sequence of length 1).
+//! - XDM 4.0 §2.6: Items (nodes, atomic values, maps, and arrays).
+//! - XDM 4.0 §2.8: Maps and arrays (`op:same-key` lookup for maps).
+//! - XPath 4.0 §2.4.3: Effective Boolean Value (`fn:boolean`).
+
+use alloc::boxed::Box;
+use alloc::rc::Rc;
+use alloc::vec::Vec;
+use core::iter::FromIterator;
+
+use exi::dom::NodeId;
+
+use crate::xdm::atomic::Atomic;
+use crate::{Error, ErrorCode, Result};
+
+/// Identifier for a document within a [`DocSet`](super::tree::DocSet).
+///
+/// ```
+/// use exege::xdm::DocId;
+/// assert_eq!(DocId::default(), DocId(0));
+/// assert!(DocId(0) < DocId(1));
+/// ```
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+pub struct DocId(pub u32);
+
+/// A synthesized XDM namespace node (XDM 4.0 §6.6).
+///
+/// `exi::dom` stores namespace declarations as `RawNs` structs rather
+/// than [`NodeId`]s, so XDM represents each in-scope binding as a
+/// `NamespaceNode` tied to its parent element.
+///
+/// ```
+/// # use exi::dom::Document;
+/// # use exi::strings::{GlobalConfig, GlobalStrings};
+/// use exege::xdm::{DocId, NamespaceNode};
+/// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+/// let mut doc = Document::new(&strings);
+/// let root = doc.new_element("root")?;
+/// let ns = NamespaceNode::new(DocId(0), root, Some("ex"), "urn:example");
+/// assert_eq!(ns.prefix(), Some("ex"));
+/// assert_eq!(ns.uri(), "urn:example");
+/// assert_eq!(ns.parent(), root);
+/// # Ok::<(), exi::Error>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct NamespaceNode {
+    doc: DocId,
+    parent: NodeId,
+    prefix: Option<Box<str>>,
+    uri: Box<str>,
+}
+
+impl NamespaceNode {
+    /// Creates a namespace node attached to `parent` in `doc`.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::{DocId, NamespaceNode};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element("root")?;
+    /// let def = NamespaceNode::new(DocId(0), root, None, "urn:default");
+    /// assert_eq!(def.prefix(), None);
+    /// assert_eq!(def.doc_id(), DocId(0));
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn new(
+        doc: DocId,
+        parent: NodeId,
+        prefix: Option<&str>,
+        uri: &str,
+    ) -> Self {
+        NamespaceNode {
+            doc,
+            parent,
+            prefix: prefix.filter(|p| !p.is_empty()).map(Into::into),
+            uri: uri.into(),
+        }
+    }
+
+    /// Returns the owning document identifier.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::{DocId, NamespaceNode};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element("root")?;
+    /// let ns = NamespaceNode::new(DocId(2), root, Some("p"), "urn:p");
+    /// assert_eq!(ns.doc_id(), DocId(2));
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn doc_id(&self) -> DocId {
+        self.doc
+    }
+
+    /// Returns the element node that owns this namespace node.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::{DocId, NamespaceNode};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element("root")?;
+    /// let ns = NamespaceNode::new(DocId(0), root, Some("p"), "urn:p");
+    /// assert_eq!(ns.parent(), root);
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn parent(&self) -> NodeId {
+        self.parent
+    }
+
+    /// Returns the namespace prefix, or `None` for the default
+    /// namespace.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::{DocId, NamespaceNode};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element("root")?;
+    /// let ns = NamespaceNode::new(DocId(0), root, Some("p"), "urn:p");
+    /// assert_eq!(ns.prefix(), Some("p"));
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn prefix(&self) -> Option<&str> {
+        self.prefix.as_deref()
+    }
+
+    /// Returns the bound namespace URI.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::{DocId, NamespaceNode};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element("root")?;
+    /// let ns = NamespaceNode::new(DocId(0), root, Some("p"), "urn:p");
+    /// assert_eq!(ns.uri(), "urn:p");
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn uri(&self) -> &str {
+        &self.uri
+    }
+}
+
+/// An XDM 4.0 node handle referencing either an `exi::dom::NodeId` or a
+/// synthesized [`NamespaceNode`].
+///
+/// ```
+/// # use exi::dom::Document;
+/// # use exi::strings::{GlobalConfig, GlobalStrings};
+/// use exege::xdm::{DocId, Node};
+/// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+/// let mut doc = Document::new(&strings);
+/// let root = doc.new_element("root")?;
+/// let node = Node::dom(DocId(0), root);
+/// assert_eq!(node.doc_id(), DocId(0));
+/// assert_eq!(node.as_dom(), Some((DocId(0), root)));
+/// assert!(node.as_namespace().is_none());
+/// # Ok::<(), exi::Error>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Node {
+    Dom { doc: DocId, id: NodeId },
+    Namespace(Box<NamespaceNode>),
+}
+
+impl Node {
+    /// Creates a handle for a DOM node.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::{DocId, Node};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element("root")?;
+    /// assert_eq!(Node::dom(DocId(1), root).as_dom(), Some((DocId(1), root)));
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn dom(doc: DocId, id: NodeId) -> Self {
+        Node::Dom { doc, id }
+    }
+
+    /// Creates a handle for a namespace node.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::{DocId, Node};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element("root")?;
+    /// let ns = Node::namespace(DocId(0), root, Some("xml"), "http://www.w3.org/XML/1998/namespace");
+    /// assert_eq!(ns.as_namespace().unwrap().prefix(), Some("xml"));
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn namespace(
+        doc: DocId,
+        parent: NodeId,
+        prefix: Option<&str>,
+        uri: &str,
+    ) -> Self {
+        Node::Namespace(Box::new(NamespaceNode::new(doc, parent, prefix, uri)))
+    }
+
+    /// Returns the owning document identifier.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::{DocId, Node};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element("root")?;
+    /// assert_eq!(Node::dom(DocId(3), root).doc_id(), DocId(3));
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn doc_id(&self) -> DocId {
+        match self {
+            Node::Dom { doc, .. } => *doc,
+            Node::Namespace(ns) => ns.doc_id(),
+        }
+    }
+
+    /// Returns `(doc, id)` if this is a DOM node.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::{DocId, Node};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element("root")?;
+    /// assert_eq!(Node::dom(DocId(0), root).as_dom(), Some((DocId(0), root)));
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn as_dom(&self) -> Option<(DocId, NodeId)> {
+        match self {
+            Node::Dom { doc, id } => Some((*doc, *id)),
+            Node::Namespace(_) => None,
+        }
+    }
+
+    /// Returns the [`NamespaceNode`] if this is a namespace node.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::{DocId, Node};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element("root")?;
+    /// let ns = Node::namespace(DocId(0), root, None, "urn:ex");
+    /// assert_eq!(ns.as_namespace().unwrap().uri(), "urn:ex");
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn as_namespace(&self) -> Option<&NamespaceNode> {
+        match self {
+            Node::Namespace(ns) => Some(ns),
+            Node::Dom { .. } => None,
+        }
+    }
+}
+
+/// An XDM 4.0 map (keyed by [`Atomic::same_key`]).
+///
+/// ```
+/// use exege::xdm::{Atomic, Sequence, XdmMap};
+/// let mut m = XdmMap::new();
+/// m.insert(Atomic::string("a"), Sequence::from(Atomic::integer(1)));
+/// assert_eq!(m.len(), 1);
+/// assert!(m.contains_key(&Atomic::untyped("a")));
+/// let got = m.get(&Atomic::untyped("a")).unwrap().first().unwrap();
+/// assert_eq!(got.as_atomic(), Some(&Atomic::integer(1)));
+/// ```
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct XdmMap {
+    entries: Vec<(Atomic, Sequence)>,
+}
+
+impl XdmMap {
+    /// Creates an empty map.
+    ///
+    /// ```
+    /// use exege::xdm::XdmMap;
+    /// assert!(XdmMap::new().is_empty());
+    /// ```
+    pub fn new() -> Self {
+        XdmMap { entries: Vec::new() }
+    }
+
+    /// Returns the number of entries.
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, Sequence, XdmMap};
+    /// let m = XdmMap::new().put(Atomic::integer(1), Sequence::empty());
+    /// assert_eq!(m.len(), 1);
+    /// ```
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Tests whether the map has no entries.
+    ///
+    /// ```
+    /// use exege::xdm::XdmMap;
+    /// assert!(XdmMap::new().is_empty());
+    /// ```
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Looks up the value for `key` using [`Atomic::same_key`].
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, Sequence, XdmMap};
+    /// let m = XdmMap::new().put(Atomic::integer(2), Sequence::from(Atomic::string("two")));
+    /// assert_eq!(
+    ///     m.get(&Atomic::double(2.0)).unwrap().first().unwrap().as_atomic(),
+    ///     Some(&Atomic::string("two"))
+    /// );
+    /// ```
+    pub fn get(&self, key: &Atomic) -> Option<&Sequence> {
+        self.entries.iter().find(|(k, _)| k.same_key(key)).map(|(_, v)| v)
+    }
+
+    /// Tests whether `key` is present using [`Atomic::same_key`].
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, Sequence, XdmMap};
+    /// let m = XdmMap::new().put(Atomic::double(f64::NAN), Sequence::empty());
+    /// assert!(m.contains_key(&Atomic::float(f32::NAN)));
+    /// ```
+    pub fn contains_key(&self, key: &Atomic) -> bool {
+        self.entries.iter().any(|(k, _)| k.same_key(key))
+    }
+
+    /// Inserts or replaces the entry matching `key` in place.
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, Sequence, XdmMap};
+    /// let mut m = XdmMap::new();
+    /// m.insert(Atomic::integer(1), Sequence::from(Atomic::string("one")));
+    /// m.insert(Atomic::double(1.0), Sequence::from(Atomic::string("ONE")));
+    /// assert_eq!(m.len(), 1);
+    /// assert_eq!(
+    ///     m.get(&Atomic::integer(1)).unwrap().first().unwrap().as_atomic(),
+    ///     Some(&Atomic::string("ONE"))
+    /// );
+    /// ```
+    pub fn insert(&mut self, key: Atomic, value: Sequence) {
+        if let Some((_, slot)) =
+            self.entries.iter_mut().find(|(k, _)| k.same_key(&key))
+        {
+            *slot = value;
+        } else {
+            self.entries.push((key, value));
+        }
+    }
+
+    /// Returns a new map with `(key, value)` inserted or replaced.
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, Sequence, XdmMap};
+    /// let a = XdmMap::new();
+    /// let b = a.put(Atomic::string("k"), Sequence::from(Atomic::boolean(true)));
+    /// assert!(a.is_empty());
+    /// assert_eq!(b.len(), 1);
+    /// ```
+    pub fn put(&self, key: Atomic, value: Sequence) -> Self {
+        let mut out = self.clone();
+        out.insert(key, value);
+        out
+    }
+
+    /// Returns the stored key/value pairs in insertion order.
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, Sequence, XdmMap};
+    /// let m = XdmMap::new().put(Atomic::string("x"), Sequence::empty());
+    /// assert_eq!(m.entries().len(), 1);
+    /// ```
+    pub fn entries(&self) -> &[(Atomic, Sequence)] {
+        &self.entries
+    }
+}
+
+/// An XDM 4.0 array (ordered list of member [`Sequence`]s).
+///
+/// [`get`](Self::get) is zero-based in Rust (XPath's `array:get` adds
+/// the 1-based adjustment).
+///
+/// ```
+/// use exege::xdm::{Atomic, Sequence, XdmArray};
+/// let arr = XdmArray::from_members(vec![
+///     Sequence::from(Atomic::integer(1)),
+///     Sequence::from_items([Atomic::integer(2).into(), Atomic::integer(3).into()]),
+/// ]);
+/// assert_eq!(arr.len(), 2);
+/// assert_eq!(arr.flatten().len(), 3);
+/// ```
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct XdmArray {
+    members: Vec<Sequence>,
+}
+
+impl XdmArray {
+    /// Creates an empty array.
+    ///
+    /// ```
+    /// use exege::xdm::XdmArray;
+    /// assert!(XdmArray::new().is_empty());
+    /// ```
+    pub fn new() -> Self {
+        XdmArray { members: Vec::new() }
+    }
+
+    /// Creates an array from its member sequences.
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, Sequence, XdmArray};
+    /// let arr = XdmArray::from_members(vec![Sequence::from(Atomic::string("a"))]);
+    /// assert_eq!(arr.len(), 1);
+    /// ```
+    pub fn from_members(members: Vec<Sequence>) -> Self {
+        XdmArray { members }
+    }
+
+    /// Returns the number of members.
+    ///
+    /// ```
+    /// use exege::xdm::XdmArray;
+    /// assert_eq!(XdmArray::new().len(), 0);
+    /// ```
+    pub fn len(&self) -> usize {
+        self.members.len()
+    }
+
+    /// Tests whether the array has no members.
+    ///
+    /// ```
+    /// use exege::xdm::XdmArray;
+    /// assert!(XdmArray::new().is_empty());
+    /// ```
+    pub fn is_empty(&self) -> bool {
+        self.members.is_empty()
+    }
+
+    /// Returns the member at zero-based `index`, or `None` if out of
+    /// bounds.
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, Sequence, XdmArray};
+    /// let arr = XdmArray::from_members(vec![Sequence::from(Atomic::integer(10))]);
+    /// assert_eq!(arr.get(0).unwrap().first().unwrap().as_atomic(), Some(&Atomic::integer(10)));
+    /// assert!(arr.get(1).is_none());
+    /// ```
+    pub fn get(&self, index: usize) -> Option<&Sequence> {
+        self.members.get(index)
+    }
+
+    /// Returns the slice of member sequences.
+    ///
+    /// ```
+    /// use exege::xdm::{Sequence, XdmArray};
+    /// let arr = XdmArray::from_members(vec![Sequence::empty()]);
+    /// assert_eq!(arr.members().len(), 1);
+    /// ```
+    pub fn members(&self) -> &[Sequence] {
+        &self.members
+    }
+
+    /// Recursively flattens all members into one [`Sequence`]
+    /// (`array:flatten`).
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, Item, Sequence, XdmArray};
+    /// let inner = XdmArray::from_members(vec![Sequence::from(Atomic::integer(2))]);
+    /// let outer = XdmArray::from_members(vec![
+    ///     Sequence::from(Atomic::integer(1)),
+    ///     Sequence::one(Item::from(inner)),
+    /// ]);
+    /// assert_eq!(outer.flatten().len(), 2);
+    /// ```
+    pub fn flatten(&self) -> Sequence {
+        let mut out = Sequence::empty();
+        for member in &self.members {
+            for item in member.iter() {
+                match item {
+                    Item::Array(nested) => {
+                        out = out.concat(nested.flatten());
+                    }
+                    other => out.push(other.clone()),
+                }
+            }
+        }
+        out
+    }
+}
+
+/// A single XDM 4.0 item.
+///
+/// ```
+/// use exege::xdm::{Atomic, Item};
+/// let item: Item = Atomic::integer(5).into();
+/// assert_eq!(item.as_atomic(), Some(&Atomic::integer(5)));
+/// assert!(item.as_node().is_none());
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub enum Item {
+    Node(Node),
+    Atomic(Atomic),
+    Map(Rc<XdmMap>),
+    Array(Rc<XdmArray>),
+}
+
+impl Item {
+    /// Returns the inner [`Node`] if this item is a node.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::{DocId, Item, Node};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element("root")?;
+    /// let node = Node::dom(DocId(0), root);
+    /// assert_eq!(Item::from(node.clone()).as_node(), Some(&node));
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn as_node(&self) -> Option<&Node> {
+        match self {
+            Item::Node(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// Returns the inner [`Atomic`] if this item is an atomic value.
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, Item};
+    /// assert_eq!(Item::from(Atomic::boolean(false)).as_atomic(), Some(&Atomic::boolean(false)));
+    /// ```
+    pub fn as_atomic(&self) -> Option<&Atomic> {
+        match self {
+            Item::Atomic(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    /// Returns the inner [`XdmMap`] if this item is a map.
+    ///
+    /// ```
+    /// use exege::xdm::{Item, XdmMap};
+    /// assert!(Item::from(XdmMap::new()).as_map().unwrap().is_empty());
+    /// ```
+    pub fn as_map(&self) -> Option<&XdmMap> {
+        match self {
+            Item::Map(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Returns the inner [`XdmArray`] if this item is an array.
+    ///
+    /// ```
+    /// use exege::xdm::{Item, XdmArray};
+    /// assert!(Item::from(XdmArray::new()).as_array().unwrap().is_empty());
+    /// ```
+    pub fn as_array(&self) -> Option<&XdmArray> {
+        match self {
+            Item::Array(a) => Some(a),
+            _ => None,
+        }
+    }
+}
+
+impl From<Node> for Item {
+    fn from(n: Node) -> Self {
+        Item::Node(n)
+    }
+}
+
+impl From<Atomic> for Item {
+    fn from(a: Atomic) -> Self {
+        Item::Atomic(a)
+    }
+}
+
+impl From<XdmMap> for Item {
+    fn from(m: XdmMap) -> Self {
+        Item::Map(Rc::new(m))
+    }
+}
+
+impl From<XdmArray> for Item {
+    fn from(a: XdmArray) -> Self {
+        Item::Array(Rc::new(a))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Repr {
+    #[default]
+    Empty,
+    One(Item),
+    Many(Vec<Item>),
+}
+
+/// An ordered, flat sequence of zero or more XDM 4.0 [`Item`]s.
+///
+/// ```
+/// use exege::xdm::{Atomic, Item, Sequence};
+/// let empty = Sequence::empty();
+/// assert!(empty.is_empty());
+/// let one = Sequence::from(Atomic::integer(7));
+/// assert_eq!(one.len(), 1);
+/// let many = one.concat(Sequence::from(Atomic::string("seven")));
+/// assert_eq!(many.len(), 2);
+/// assert_eq!(many.get(1), Some(&Item::from(Atomic::string("seven"))));
+/// ```
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Sequence {
+    repr: Repr,
+}
+
+impl Sequence {
+    /// Creates an empty sequence.
+    ///
+    /// ```
+    /// use exege::xdm::Sequence;
+    /// assert_eq!(Sequence::empty().len(), 0);
+    /// ```
+    pub fn empty() -> Self {
+        Sequence { repr: Repr::Empty }
+    }
+
+    /// Creates a singleton sequence holding `item`.
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, Sequence};
+    /// let s = Sequence::one(Atomic::boolean(true).into());
+    /// assert_eq!(s.len(), 1);
+    /// ```
+    pub fn one(item: Item) -> Self {
+        Sequence { repr: Repr::One(item) }
+    }
+
+    /// Builds a sequence from an iterator of items.
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, Sequence};
+    /// let s = Sequence::from_items([Atomic::integer(1).into(), Atomic::integer(2).into()]);
+    /// assert_eq!(s.len(), 2);
+    /// ```
+    pub fn from_items(iter: impl IntoIterator<Item = Item>) -> Self {
+        iter.into_iter().collect()
+    }
+
+    /// Returns the number of items.
+    ///
+    /// ```
+    /// use exege::xdm::Sequence;
+    /// assert_eq!(Sequence::empty().len(), 0);
+    /// ```
+    pub fn len(&self) -> usize {
+        match &self.repr {
+            Repr::Empty => 0,
+            Repr::One(_) => 1,
+            Repr::Many(v) => v.len(),
+        }
+    }
+
+    /// Tests whether the sequence is empty.
+    ///
+    /// ```
+    /// use exege::xdm::Sequence;
+    /// assert!(Sequence::empty().is_empty());
+    /// ```
+    pub fn is_empty(&self) -> bool {
+        matches!(self.repr, Repr::Empty)
+    }
+
+    /// Returns the first item, or `None` if empty.
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, Sequence};
+    /// let s = Sequence::from(Atomic::integer(3));
+    /// assert_eq!(s.first().unwrap().as_atomic(), Some(&Atomic::integer(3)));
+    /// ```
+    pub fn first(&self) -> Option<&Item> {
+        self.get(0)
+    }
+
+    /// Returns the item at zero-based index `i`.
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, Sequence};
+    /// let s = Sequence::from_items([Atomic::integer(1).into(), Atomic::integer(2).into()]);
+    /// assert_eq!(s.get(1).unwrap().as_atomic(), Some(&Atomic::integer(2)));
+    /// assert!(s.get(2).is_none());
+    /// ```
+    pub fn get(&self, i: usize) -> Option<&Item> {
+        match &self.repr {
+            Repr::Empty => None,
+            Repr::One(item) => (i == 0).then_some(item),
+            Repr::Many(v) => v.get(i),
+        }
+    }
+
+    /// Iterates over the items by reference.
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, Sequence};
+    /// let s = Sequence::from_items([Atomic::integer(1).into(), Atomic::integer(2).into()]);
+    /// assert_eq!(s.iter().count(), 2);
+    /// ```
+    pub fn iter(&self) -> SequenceIter<'_> {
+        SequenceIter { seq: self, index: 0 }
+    }
+
+    /// Appends one item to the end of this sequence.
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, Sequence};
+    /// let mut s = Sequence::empty();
+    /// s.push(Atomic::integer(1).into());
+    /// s.push(Atomic::integer(2).into());
+    /// assert_eq!(s.len(), 2);
+    /// ```
+    pub fn push(&mut self, item: Item) {
+        match core::mem::take(&mut self.repr) {
+            Repr::Empty => self.repr = Repr::One(item),
+            Repr::One(first) => {
+                self.repr = Repr::Many(alloc::vec![first, item]);
+            }
+            Repr::Many(mut v) => {
+                v.push(item);
+                self.repr = Repr::Many(v);
+            }
+        }
+    }
+
+    /// Concatenates `other` onto the end of `self`.
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, Sequence};
+    /// let a = Sequence::from(Atomic::integer(1));
+    /// let b = Sequence::from(Atomic::integer(2));
+    /// assert_eq!(a.concat(b).len(), 2);
+    /// ```
+    pub fn concat(mut self, other: Self) -> Self {
+        match other.repr {
+            Repr::Empty => self,
+            Repr::One(item) => {
+                self.push(item);
+                self
+            }
+            Repr::Many(mut items) => match self.repr {
+                Repr::Empty => Sequence { repr: Repr::Many(items) },
+                Repr::One(first) => {
+                    items.insert(0, first);
+                    Sequence { repr: Repr::Many(items) }
+                }
+                Repr::Many(mut v) => {
+                    v.append(&mut items);
+                    Sequence { repr: Repr::Many(v) }
+                }
+            },
+        }
+    }
+
+    /// Computes the Effective Boolean Value (XPath 4.0 §2.4.3).
+    ///
+    /// - Empty sequence -> `false`.
+    /// - First item is a node -> `true`.
+    /// - Singleton atomic value -> [`Atomic::effective_boolean_value`].
+    /// - Anything else -> [`ErrorCode::Forg0006`].
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, Sequence};
+    /// use exege::ErrorCode;
+    /// assert!(!Sequence::empty().effective_boolean_value()?);
+    /// assert!(Sequence::from(Atomic::string("x")).effective_boolean_value()?);
+    /// let two = Sequence::from_items([Atomic::integer(1).into(), Atomic::integer(2).into()]);
+    /// assert_eq!(two.effective_boolean_value().unwrap_err().code(), ErrorCode::Forg0006);
+    /// # Ok::<(), exege::Error>(())
+    /// ```
+    pub fn effective_boolean_value(&self) -> Result<bool> {
+        match &self.repr {
+            Repr::Empty => Ok(false),
+            Repr::One(Item::Node(_)) => Ok(true),
+            Repr::One(Item::Atomic(a)) => a.effective_boolean_value(),
+            Repr::Many(v) if matches!(v.first(), Some(Item::Node(_))) => {
+                Ok(true)
+            }
+            _ => Err(Error::new(
+                ErrorCode::Forg0006,
+                "effective boolean value is not defined for this sequence",
+            )),
+        }
+    }
+}
+
+/// Iterator over references to items in a [`Sequence`].
+pub struct SequenceIter<'a> {
+    seq: &'a Sequence,
+    index: usize,
+}
+
+impl<'a> Iterator for SequenceIter<'a> {
+    type Item = &'a Item;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = self.seq.get(self.index)?;
+        self.index += 1;
+        Some(item)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.seq.len().saturating_sub(self.index);
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for SequenceIter<'_> {}
+
+impl From<Item> for Sequence {
+    fn from(item: Item) -> Self {
+        Sequence::one(item)
+    }
+}
+
+impl From<Atomic> for Sequence {
+    fn from(a: Atomic) -> Self {
+        Sequence::one(Item::Atomic(a))
+    }
+}
+
+impl From<Node> for Sequence {
+    fn from(n: Node) -> Self {
+        Sequence::one(Item::Node(n))
+    }
+}
+
+impl FromIterator<Item> for Sequence {
+    fn from_iter<T: IntoIterator<Item = Item>>(iter: T) -> Self {
+        let mut seq = Sequence::empty();
+        for item in iter {
+            seq.push(item);
+        }
+        seq
+    }
+}
+
+impl<'a> IntoIterator for &'a Sequence {
+    type Item = &'a Item;
+    type IntoIter = SequenceIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl IntoIterator for Sequence {
+    type Item = Item;
+    type IntoIter = alloc::vec::IntoIter<Item>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match self.repr {
+            Repr::Empty => Vec::new().into_iter(),
+            Repr::One(item) => alloc::vec![item].into_iter(),
+            Repr::Many(v) => v.into_iter(),
+        }
+    }
+}

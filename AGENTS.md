@@ -73,6 +73,8 @@ relationship to `exi`, and what is still open.
 |---|---|
 | `Cargo.toml` | Package metadata, `exi` path dependency, and features |
 | `src/lib.rs` | Crate docs, lints, and module list |
+| `src/error.rs` | W3C error codes and `Error` type |
+| `src/xdm/` | XDM 4.0 values, items, sequences, and `exi::dom::Document` adapter |
 | `README.md` | Project overview, build commands, and status |
 | `AGENTS.md` | Conventions, `exi` boundary, and open design questions |
 | `rustfmt.toml` | Formatting rules matching `exi` |

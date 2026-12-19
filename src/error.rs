@@ -1,0 +1,174 @@
+// src/error.rs
+//
+// W3C XPath / XDM 4.0 errors
+// Copyright © 2026 Arc Riley
+//
+// This file is free software and available for distribution by
+// the terms of the Apache 2.0 or MIT licenses. Code contributions
+// are welcome only if this notice remains unchanged clearly
+// communicating that changes are made under these same conditions.
+//
+//! Error codes and [`Error`] values for XDM, XPath, XQuery, and XSLT.
+//!
+//! Codes follow the W3C XPath and XQuery Functions and Operators 4.0
+//! draft (`http://www.w3.org/2005/xqt-errors`). [`ErrorCode::Exi`]
+//! wraps errors returned by [`exi`].
+
+use alloc::borrow::Cow;
+use alloc::format;
+use core::fmt;
+
+/// A W3C error code or an [`exi`] error wrapper.
+///
+/// ```
+/// use exege::ErrorCode;
+/// assert_eq!(ErrorCode::Forg0001.as_str(), "FORG0001");
+/// assert_eq!(ErrorCode::Forg0006.to_string(), "FORG0006");
+/// assert_eq!(ErrorCode::Exi.as_str(), "EXI");
+/// ```
+#[non_exhaustive]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ErrorCode {
+    /// `err:FORG0001`: invalid value for cast or constructor.
+    Forg0001,
+    /// `err:FORG0006`: invalid argument type.
+    Forg0006,
+    /// `err:FOTY0012`: atomizing a node with no typed value.
+    Foty0012,
+    /// `err:FOTY0013`: atomizing a function item (including a map).
+    Foty0013,
+    /// `err:FOTY0014`: string value of a function item.
+    Foty0014,
+    /// `err:XPTY0004`: general type error.
+    Xpty0004,
+    /// `err:FOAR0001`: division by zero.
+    Foar0001,
+    /// `err:FOAR0002`: numeric overflow or underflow.
+    Foar0002,
+    /// `err:FODT0001`: overflow or underflow in date/time arithmetic.
+    Fodt0001,
+    /// `err:FODT0002`: overflow or underflow in duration arithmetic.
+    Fodt0002,
+    /// An error returned by [`exi`].
+    Exi,
+}
+
+impl ErrorCode {
+    /// Returns the specification code string, such as `"FORG0001"`.
+    ///
+    /// ```
+    /// use exege::ErrorCode;
+    /// assert_eq!(ErrorCode::Xpty0004.as_str(), "XPTY0004");
+    /// assert_eq!(ErrorCode::Foty0013.as_str(), "FOTY0013");
+    /// ```
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ErrorCode::Forg0001 => "FORG0001",
+            ErrorCode::Forg0006 => "FORG0006",
+            ErrorCode::Foty0012 => "FOTY0012",
+            ErrorCode::Foty0013 => "FOTY0013",
+            ErrorCode::Foty0014 => "FOTY0014",
+            ErrorCode::Xpty0004 => "XPTY0004",
+            ErrorCode::Foar0001 => "FOAR0001",
+            ErrorCode::Foar0002 => "FOAR0002",
+            ErrorCode::Fodt0001 => "FODT0001",
+            ErrorCode::Fodt0002 => "FODT0002",
+            ErrorCode::Exi => "EXI",
+        }
+    }
+}
+
+impl fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// An error with a W3C [`ErrorCode`] and a short description.
+///
+/// ```
+/// use exege::{Error, ErrorCode};
+/// let err = Error::new(ErrorCode::Forg0001, "invalid integer");
+/// assert_eq!(err.code(), ErrorCode::Forg0001);
+/// assert_eq!(err.detail(), "invalid integer");
+/// assert_eq!(err.to_string(), "err:FORG0001: invalid integer");
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Error {
+    code: ErrorCode,
+    detail: Cow<'static, str>,
+}
+
+impl Error {
+    /// Creates an error with `code` and a human-readable `detail`.
+    ///
+    /// ```
+    /// use exege::{Error, ErrorCode};
+    /// let err = Error::new(ErrorCode::Foar0001, "divide by zero");
+    /// assert_eq!(err.code(), ErrorCode::Foar0001);
+    /// ```
+    pub fn new(code: ErrorCode, detail: impl Into<Cow<'static, str>>) -> Self {
+        Error { code, detail: detail.into() }
+    }
+
+    /// Returns the error's code.
+    ///
+    /// ```
+    /// use exege::{Error, ErrorCode};
+    /// let err = Error::new(ErrorCode::Foty0013, "cannot atomize map");
+    /// assert_eq!(err.code(), ErrorCode::Foty0013);
+    /// ```
+    pub fn code(&self) -> ErrorCode {
+        self.code
+    }
+
+    /// Returns the error's detail message.
+    ///
+    /// ```
+    /// use exege::{Error, ErrorCode};
+    /// let err = Error::new(ErrorCode::Foty0014, "no string value");
+    /// assert_eq!(err.detail(), "no string value");
+    /// ```
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.code {
+            ErrorCode::Exi => write!(f, "EXI: {}", self.detail),
+            code => write!(f, "err:{code}: {}", self.detail),
+        }
+    }
+}
+
+impl core::error::Error for Error {}
+
+impl From<exi::Error> for Error {
+    /// Wraps an [`exi::Error`] as [`ErrorCode::Exi`].
+    ///
+    /// ```
+    /// use exege::{Error, ErrorCode};
+    /// let exi_err = exi::OwnedName::parse_clark("").unwrap_err();
+    /// let err: Error = exi_err.into();
+    /// assert_eq!(err.code(), ErrorCode::Exi);
+    /// assert!(err.to_string().starts_with("EXI: "));
+    /// ```
+    fn from(err: exi::Error) -> Self {
+        Error::new(ErrorCode::Exi, format!("{err}"))
+    }
+}
+
+/// Alias for `core::result::Result<T, Error>`.
+///
+/// ```
+/// use exege::{Error, ErrorCode, Result};
+/// fn ok() -> Result<i64> {
+///     Ok(42)
+/// }
+/// assert_eq!(ok(), Ok(42));
+/// let fail: Result<()> = Err(Error::new(ErrorCode::Xpty0004, "bad"));
+/// assert!(fail.is_err());
+/// ```
+pub type Result<T> = core::result::Result<T, Error>;
