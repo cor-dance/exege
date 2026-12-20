@@ -40,7 +40,14 @@ fn prolog_functions_and_external_vars() {
     assert_eq!(q.function_count(), 1);
     assert_eq!(q.var_count(), 1);
     assert_eq!(
-        q.evaluate(&doc).unwrap().first().unwrap().as_atomic().unwrap().to_f64().unwrap(),
+        q.evaluate(&doc)
+            .unwrap()
+            .first()
+            .unwrap()
+            .as_atomic()
+            .unwrap()
+            .to_f64()
+            .unwrap(),
         130.0
     );
     let opts = QueryOptions::new().with_var(
@@ -104,7 +111,10 @@ fn computed_constructors_and_limits() {
     )
     .unwrap();
     let out = q.evaluate_to_doc(&doc, &QueryOptions::new()).unwrap();
-    assert_eq!(out.to_xml().unwrap(), r#"<root kind="demo"><note>hello</note></root>"#);
+    assert_eq!(
+        out.to_xml().unwrap(),
+        r#"<root kind="demo"><note>hello</note></root>"#
+    );
 
     let inf =
         Query::compile("declare function local:f() { local:f() }; local:f()")

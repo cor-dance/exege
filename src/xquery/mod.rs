@@ -17,8 +17,8 @@
 //!   `declare variable` (including `external`), and `declare function`
 //!   (with `local` pre-bound to
 //!   `http://www.w3.org/2005/xquery-local-functions`)
-//! - Full FLWOR: `for $x [at $pos] in`, `let $y :=`, `where`,
-//!   `order by ... [ascending|descending]`, `count $c`, `return`
+//! - Full FLWOR: `for $x [at $pos] in`, `let $y :=`, `where`, `order by
+//!   ... [ascending|descending]`, `count $c`, `return`
 //! - Direct XML element constructors (`<el a="{expr}">text{expr}</el>`)
 //!   and computed constructors (`element`, `attribute`, `text`,
 //!   `comment`, `processing-instruction`)
@@ -77,20 +77,10 @@ pub struct FunctionDecl {
 /// A single clause in a FLWOR expression.
 #[derive(Clone, Debug)]
 pub enum FlworClause {
-    For {
-        var: OwnedName,
-        pos_var: Option<OwnedName>,
-        expr: Expr,
-    },
-    Let {
-        var: OwnedName,
-        expr: XQExpr,
-    },
+    For { var: OwnedName, pos_var: Option<OwnedName>, expr: Expr },
+    Let { var: OwnedName, expr: XQExpr },
     Where(Expr),
-    OrderBy {
-        expr: Expr,
-        descending: bool,
-    },
+    OrderBy { expr: Expr, descending: bool },
     Count(OwnedName),
 }
 

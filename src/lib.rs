@@ -54,9 +54,9 @@ extern crate std;
 pub mod error;
 pub mod xdm;
 pub mod xpath;
-#[cfg(feature = "xslt")]
-pub mod xslt;
 #[cfg(feature = "xquery")]
 pub mod xquery;
+#[cfg(feature = "xslt")]
+pub mod xslt;
 
 pub use error::{Error, ErrorCode, Result};

@@ -33,15 +33,15 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-use exi::{DateTimeKind, OwnedName};
 use exi::dom::{Document, NodeId};
+use exi::{DateTimeKind, OwnedName};
 
 use crate::xdm::atomic::{
     add_months, datetime_from_utc_nanos, datetime_to_utc_nanos,
 };
 use crate::xdm::{
-    Atomic, AtomicType, AtomizationMode, DecimalValue, DocId, DocSet, Duration,
-    DurationKind, Integer, Item, Node, Sequence, TreeView, XdmArray,
+    Atomic, AtomicType, AtomizationMode, DecimalValue, DocId, DocSet,
+    Duration, DurationKind, Integer, Item, Node, Sequence, TreeView, XdmArray,
     XdmFunction, XdmMap, XdmNodeKind, parse_date_time,
 };
 use crate::xpath::ast::{

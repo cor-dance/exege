@@ -80,7 +80,9 @@ impl<'a> JsonParser<'a> {
         match self.peek() {
             Some(b'{') => self.parse_object(),
             Some(b'[') => self.parse_array(),
-            Some(b'"') => Ok(Sequence::from(Atomic::string(&self.parse_string()?))),
+            Some(b'"') => {
+                Ok(Sequence::from(Atomic::string(&self.parse_string()?)))
+            }
             Some(b't') => {
                 self.expect_bytes(b"true")?;
                 Ok(Sequence::from(Atomic::boolean(true)))
@@ -141,7 +143,9 @@ impl<'a> JsonParser<'a> {
                     self.pos += 1;
                     break;
                 }
-                _ => return Err(self.err("expected ',' or '}' in JSON object")),
+                _ => {
+                    return Err(self.err("expected ',' or '}' in JSON object"));
+                }
             }
         }
         self.depth -= 1;
@@ -161,7 +165,9 @@ impl<'a> JsonParser<'a> {
         if self.peek() == Some(b']') {
             self.pos += 1;
             self.depth -= 1;
-            return Ok(Sequence::one(Item::from(XdmArray::from_members(members))));
+            return Ok(Sequence::one(Item::from(XdmArray::from_members(
+                members,
+            ))));
         }
         loop {
             members.push(self.parse_value()?);
@@ -262,7 +268,8 @@ impl<'a> JsonParser<'a> {
             Some(b'0') => self.pos += 1,
             Some(b'1'..=b'9') => {
                 self.pos += 1;
-                while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit)
+                {
                     self.pos += 1;
                 }
             }

@@ -310,8 +310,8 @@ impl Stylesheet {
         Ok(self.transform_full(source, opts)?.primary)
     }
 
-    /// Transforms `source` with explicit [`TransformOptions`], returning
-    /// both the primary result document and any secondary
+    /// Transforms `source` with explicit [`TransformOptions`],
+    /// returning both the primary result document and any secondary
     /// `xsl:result-document` outputs.
     pub fn transform_full<'g>(
         &self,
@@ -556,8 +556,7 @@ impl HostFunctions for XsltHost<'_, '_, '_> {
                     return Ok(Sequence::from(Atomic::boolean(false)));
                 };
                 let uri = ctx.item_string(item)?;
-                let ok =
-                    self.ext_docs.iter().any(|(k, _)| k.as_ref() == uri);
+                let ok = self.ext_docs.iter().any(|(k, _)| k.as_ref() == uri);
                 Ok(Sequence::from(Atomic::boolean(ok)))
             })());
         }
@@ -1970,8 +1969,9 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         tunnel_params,
                         &mut sec_builder,
                     )?;
-                    builder.node_count =
-                        builder.node_count.saturating_add(sec_builder.node_count);
+                    builder.node_count = builder
+                        .node_count
+                        .saturating_add(sec_builder.node_count);
                     self.secondary.push((uri.into_boxed_str(), sec_doc));
                 }
             }
@@ -2011,7 +2011,13 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     active,
                 )?;
                 let sctx = ctx.clone().with_static(set.static_ctx.clone());
-                self.exec_body(&set.attrs, &sctx, mode, tunnel_params, builder)?;
+                self.exec_body(
+                    &set.attrs,
+                    &sctx,
+                    mode,
+                    tunnel_params,
+                    builder,
+                )?;
             }
             active.pop();
         }

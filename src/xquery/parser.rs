@@ -10,7 +10,8 @@
 //
 //! Parser for the W3C XQuery 4.0 core subset: prolog declarations,
 //! full FLWOR clauses, direct XML element constructors, and computed
-//! node constructors, delegating expressions to [`crate::xpath::parse`].
+//! node constructors, delegating expressions to
+//! [`crate::xpath::parse`].
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -149,10 +150,7 @@ impl<'a> XQParser<'a> {
     }
 
     fn err(&self, msg: &str) -> Error {
-        Error::new(
-            ErrorCode::Xpst0003,
-            format!("{msg} at byte {}", self.pos),
-        )
+        Error::new(ErrorCode::Xpst0003, format!("{msg} at byte {}", self.pos))
     }
 
     fn skip_ws_and_comments(&mut self) -> Result<()> {
@@ -380,7 +378,8 @@ impl<'a> XQParser<'a> {
                     && (after.starts_with('{')
                         || after.chars().next().is_some_and(is_name_start))
                 {
-                    // Ensure there is a `{` following the constructor name.
+                    // Ensure there is a `{` following the constructor
+                    // name.
                     if let Some(brace) = after.find('{') {
                         let head = after[..brace].trim();
                         if !head.contains('/')
@@ -552,9 +551,10 @@ impl<'a> XQParser<'a> {
                     "element" => {
                         XQExpr::ComputedElement { name, body: Box::new(body) }
                     }
-                    "attribute" => {
-                        XQExpr::ComputedAttribute { name, body: Box::new(body) }
-                    }
+                    "attribute" => XQExpr::ComputedAttribute {
+                        name,
+                        body: Box::new(body),
+                    },
                     _ => XQExpr::ComputedPI { name, body: Box::new(body) },
                 })
             }
@@ -654,7 +654,9 @@ impl<'a> XQParser<'a> {
             }
             if self.is_direct_element_start() {
                 if !text.is_empty() {
-                    content.push(DirContent::Text(core::mem::take(&mut text).into_boxed_str()));
+                    content.push(DirContent::Text(
+                        core::mem::take(&mut text).into_boxed_str(),
+                    ));
                 }
                 content.push(DirContent::Element(self.parse_dir_element()?));
                 continue;
@@ -671,7 +673,9 @@ impl<'a> XQParser<'a> {
             }
             if self.eat_char('{') {
                 if !text.is_empty() {
-                    content.push(DirContent::Text(core::mem::take(&mut text).into_boxed_str()));
+                    content.push(DirContent::Text(
+                        core::mem::take(&mut text).into_boxed_str(),
+                    ));
                 }
                 let expr = self.parse_xq_expr_until(&['}'])?;
                 self.skip_ws_and_comments()?;
@@ -740,7 +744,9 @@ impl<'a> XQParser<'a> {
             }
             if self.eat_char('{') {
                 if !text.is_empty() {
-                    parts.push(DirContent::Text(core::mem::take(&mut text).into_boxed_str()));
+                    parts.push(DirContent::Text(
+                        core::mem::take(&mut text).into_boxed_str(),
+                    ));
                 }
                 let expr = self.parse_xq_expr_until(&['}'])?;
                 self.skip_ws_and_comments()?;
@@ -786,7 +792,8 @@ impl<'a> XQParser<'a> {
                         self.pos += 2;
                         depth -= 1;
                     } else {
-                        self.pos += self.rest().chars().next().unwrap().len_utf8();
+                        self.pos +=
+                            self.rest().chars().next().unwrap().len_utf8();
                     }
                 }
                 continue;
@@ -815,7 +822,9 @@ impl<'a> XQParser<'a> {
                         .chars()
                         .next_back()
                         .is_some_and(is_name_cont);
-                if prev_is_boundary && stop_kws.iter().any(|kw| self.starts_kw(kw)) {
+                if prev_is_boundary
+                    && stop_kws.iter().any(|kw| self.starts_kw(kw))
+                {
                     break;
                 }
             }

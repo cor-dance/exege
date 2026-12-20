@@ -870,7 +870,9 @@ impl Duration {
             })?;
         let total_seconds = days
             .checked_mul(86_400)
-            .and_then(|d| hours.checked_mul(3_600).and_then(|h| d.checked_add(h)))
+            .and_then(|d| {
+                hours.checked_mul(3_600).and_then(|h| d.checked_add(h))
+            })
             .and_then(|s| mins.checked_mul(60).and_then(|m| s.checked_add(m)))
             .and_then(|s| s.checked_add(secs))
             .ok_or_else(|| {
@@ -1519,9 +1521,10 @@ fn split_tz(s: &str) -> Result<(&str, Option<i16>)> {
         let sign = s.as_bytes()[sign_idx];
         if (sign == b'+' || sign == b'-') && s.as_bytes()[sign_idx + 3] == b':'
         {
-            let h: i16 = s[sign_idx + 1..sign_idx + 3].parse().map_err(|_| {
-                Error::new(ErrorCode::Forg0001, "invalid timezone hour")
-            })?;
+            let h: i16 =
+                s[sign_idx + 1..sign_idx + 3].parse().map_err(|_| {
+                    Error::new(ErrorCode::Forg0001, "invalid timezone hour")
+                })?;
             let m: i16 = s[sign_idx + 4..].parse().map_err(|_| {
                 Error::new(ErrorCode::Forg0001, "invalid timezone minute")
             })?;
@@ -1723,7 +1726,8 @@ pub(crate) fn datetime_from_utc_nanos(
     utc_nanos: i128,
     tz_minutes: Option<i16>,
 ) -> DateTime {
-    let local_nanos = utc_nanos + (tz_minutes.unwrap_or(0) as i128) * 60_000_000_000;
+    let local_nanos =
+        utc_nanos + (tz_minutes.unwrap_or(0) as i128) * 60_000_000_000;
     let total_secs = local_nanos.div_euclid(1_000_000_000);
     let rem_nanos = local_nanos.rem_euclid(1_000_000_000) as u64;
     let days = total_secs.div_euclid(86_400) as i64;

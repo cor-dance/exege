@@ -672,14 +672,20 @@ impl<'g> DirResolver<'g> {
         root: impl AsRef<std::path::Path>,
         mut parse: impl FnMut(&[u8]) -> Result<Document<'g>>,
     ) -> Result<Self> {
-        let canon_root = std::fs::canonicalize(root.as_ref()).map_err(|_| {
-            Error::new(
-                ErrorCode::Xtse0165,
-                "module root directory is not accessible",
-            )
-        })?;
+        let canon_root =
+            std::fs::canonicalize(root.as_ref()).map_err(|_| {
+                Error::new(
+                    ErrorCode::Xtse0165,
+                    "module root directory is not accessible",
+                )
+            })?;
         let mut modules = Vec::new();
-        load_dir_recursive(&canon_root, &canon_root, &mut parse, &mut modules)?;
+        load_dir_recursive(
+            &canon_root,
+            &canon_root,
+            &mut parse,
+            &mut modules,
+        )?;
         Ok(DirResolver { root: canon_root, modules })
     }
 
@@ -2278,8 +2284,7 @@ fn compile_xsl_instr(
                     "xsl:analyze-string missing 'regex'",
                 )
             })?;
-            let flags_raw =
-                doc.attribute(el, "flags").unwrap_or_default();
+            let flags_raw = doc.attribute(el, "flags").unwrap_or_default();
             let mut matching = Vec::new();
             let mut non_matching = Vec::new();
             for child in view.children(el) {
@@ -2320,8 +2325,7 @@ fn compile_xsl_instr(
             }
         }
         "result-document" => {
-            let raw_href =
-                doc.attribute(el, "href").unwrap_or_default();
+            let raw_href = doc.attribute(el, "href").unwrap_or_default();
             Instruction::ResultDocument {
                 href: ValueTemplate::parse(&raw_href)?,
                 body: compile_body(el, view, &state)?,

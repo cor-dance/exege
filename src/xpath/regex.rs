@@ -250,11 +250,7 @@ impl Regex {
         Ok(out)
     }
 
-    fn find_from(
-        &self,
-        chars: &[char],
-        from: usize,
-    ) -> Result<Option<Match>> {
+    fn find_from(&self, chars: &[char], from: usize) -> Result<Option<Match>> {
         let mut steps = 0usize;
         for start in from..=chars.len() {
             let mut caps = vec![None; self.group_count + 1];
@@ -433,11 +429,18 @@ fn match_node(
             let start = pos;
             let idx = *index;
             let prev = caps[idx];
-            let res =
-                match_node(inner, chars, pos, flags, caps, steps, &|p, c, s| {
+            let res = match_node(
+                inner,
+                chars,
+                pos,
+                flags,
+                caps,
+                steps,
+                &|p, c, s| {
                     c[idx] = Some((start, p));
                     cont(p, c, s)
-                })?;
+                },
+            )?;
             if res.is_none() {
                 caps[idx] = prev;
             }
@@ -476,14 +479,25 @@ fn match_quant(
         }
         caps.copy_from_slice(&saved);
     }
-    let res = match_node(inner, chars, pos, flags, caps, steps, &|p, c, s| {
-        if p == pos && count >= min {
-            return Ok(None);
-        }
-        match_quant(
-            inner, min, max, greedy, count + 1, chars, p, flags, c, s, cont,
-        )
-    })?;
+    let res =
+        match_node(inner, chars, pos, flags, caps, steps, &|p, c, s| {
+            if p == pos && count >= min {
+                return Ok(None);
+            }
+            match_quant(
+                inner,
+                min,
+                max,
+                greedy,
+                count + 1,
+                chars,
+                p,
+                flags,
+                c,
+                s,
+                cont,
+            )
+        })?;
     if res.is_some() {
         return Ok(res);
     }
@@ -507,7 +521,9 @@ fn atom_matches(atom: &Atom, ch: char, flags: &RegexFlags) -> bool {
         Atom::Any => flags.dot_all || (ch != '\n' && ch != '\r'),
         Atom::Class { negated, items } => {
             let hit = items.iter().any(|it| match it {
-                ClassItem::Single(c) => char_eq(ch, *c, flags.case_insensitive),
+                ClassItem::Single(c) => {
+                    char_eq(ch, *c, flags.case_insensitive)
+                }
                 ClassItem::Range(a, b) => {
                     if flags.case_insensitive {
                         let lc = ch.to_lowercase().next().unwrap_or(ch);
@@ -700,7 +716,9 @@ impl Parser {
                 }
                 self.pos += 1;
                 Ok(match index {
-                    Some(i) => Node::Group { index: i, inner: Box::new(inner) },
+                    Some(i) => {
+                        Node::Group { index: i, inner: Box::new(inner) }
+                    }
                     None => inner,
                 })
             }
@@ -793,10 +811,7 @@ impl Parser {
             }
             self.pos += 1;
             if self.chars.get(self.pos) == Some(&'-')
-                && self
-                    .chars
-                    .get(self.pos + 1)
-                    .is_some_and(|&c| c != ']')
+                && self.chars.get(self.pos + 1).is_some_and(|&c| c != ']')
             {
                 self.pos += 1; // '-'
                 let end = self.chars[self.pos];
@@ -824,9 +839,6 @@ impl Parser {
                 items.push(ClassItem::Single(ch));
             }
         }
-        Err(Error::new(
-            ErrorCode::Forx0002,
-            "unclosed '[' in regex",
-        ))
+        Err(Error::new(ErrorCode::Forx0002, "unclosed '[' in regex"))
     }
 }

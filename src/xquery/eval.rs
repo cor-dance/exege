@@ -20,7 +20,9 @@ use exi::dom::{Document, NodeId};
 
 use crate::xdm::{Atomic, AtomizationMode, Item, Node, Sequence};
 use crate::xpath::{DynamicContext, HostFunctions};
-use crate::xquery::{DirContent, DirElement, FlworClause, FunctionDecl, Query, XQExpr};
+use crate::xquery::{
+    DirContent, DirElement, FlworClause, FunctionDecl, Query, XQExpr,
+};
 use crate::{Error, ErrorCode, Result};
 
 const DEFAULT_MAX_DEPTH: usize = 256;
@@ -182,7 +184,8 @@ impl Query {
         self.evaluate_with(doc, &QueryOptions::default())
     }
 
-    /// Evaluates the query against `doc` with explicit [`QueryOptions`].
+    /// Evaluates the query against `doc` with explicit
+    /// [`QueryOptions`].
     ///
     /// ```
     /// # use exi::dom::Document;
@@ -295,7 +298,8 @@ impl Query {
             globals.push((vd.name.clone(), val));
         }
 
-        let host = XQHost { query: self, globals: &globals, source: doc, opts };
+        let host =
+            XQHost { query: self, globals: &globals, source: doc, opts };
         let seq = eval_xq(&self.body, &mut ctx, &host, &mut out_doc, None)?;
         Ok((seq, out_doc))
     }
@@ -315,14 +319,10 @@ impl HostFunctions for XQHost<'_, '_, '_, '_> {
         args: &[Sequence],
         ctx: &DynamicContext<'_, '_>,
     ) -> Option<Result<Sequence>> {
-        let f: &FunctionDecl = self
-            .query
-            .functions
-            .iter()
-            .find(|fd| {
-                fd.name.as_name() == name.as_name()
-                    && fd.params.len() == args.len()
-            })?;
+        let f: &FunctionDecl = self.query.functions.iter().find(|fd| {
+            fd.name.as_name() == name.as_name()
+                && fd.params.len() == args.len()
+        })?;
         let next_depth = ctx.call_depth().saturating_add(1);
         if next_depth > self.opts.max_depth {
             return Some(Err(Error::new(
@@ -400,10 +400,7 @@ fn eval_xq<'d, 'g>(
         }
         XQExpr::DirectElement(el) => {
             let id = build_dir_element(el, ctx, host, dst, parent)?;
-            Ok(Sequence::one(Item::Node(Node::dom(
-                crate::xdm::DocId(0),
-                id,
-            ))))
+            Ok(Sequence::one(Item::Node(Node::dom(crate::xdm::DocId(0), id))))
         }
         XQExpr::ComputedElement { name, body } => {
             let nseq = name.evaluate_with_host(ctx, host)?;
@@ -420,10 +417,7 @@ fn eval_xq<'d, 'g>(
                 dst.set_root(el)?;
             }
             eval_xq(body, ctx, host, dst, Some(el))?;
-            Ok(Sequence::one(Item::Node(Node::dom(
-                crate::xdm::DocId(0),
-                el,
-            ))))
+            Ok(Sequence::one(Item::Node(Node::dom(crate::xdm::DocId(0), el))))
         }
         XQExpr::ComputedAttribute { name, body } => {
             let nseq = name.evaluate_with_host(ctx, host)?;
@@ -680,7 +674,10 @@ fn resolve_dynamic_name(
     }
 }
 
-fn join_seq_str(seq: &Sequence, ctx: &DynamicContext<'_, '_>) -> Result<String> {
+fn join_seq_str(
+    seq: &Sequence,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<String> {
     let mut out = String::new();
     for (idx, item) in seq.iter().enumerate() {
         if idx > 0 {
