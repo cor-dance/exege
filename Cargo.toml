@@ -18,10 +18,10 @@ include = [
 crate-type = ["rlib"]
 
 [dependencies]
-exi = { path = "../exi", default-features = false, features = ["dom"] }
+exi = { version = "0.1.0", path = "../exi", default-features = false, features = ["dom"] }
 
 [dev-dependencies]
-exi = { path = "../exi", default-features = false, features = ["dom", "xml"] }
+exi = { version = "0.1.0", path = "../exi", default-features = false, features = ["dom", "xml"] }
 
 [features]
 default = ["std", "xslt"]
