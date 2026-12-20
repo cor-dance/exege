@@ -20,9 +20,13 @@ XSLT 4.0 drafts, built on [`exi`](https://github.com/arcriley/exi).
   `filter`, `fold-left`, `fold-right`, `for-each-pair`, `sort`, `apply`,
   plus `map:*`/`array:*` HOFs), type expressions (`instance of`,
   `treat as`, `cast as`, `castable as`), `HostFunctions`, runtime call
-  depth and sequence length limits, `GlobalName` integer matching, and
-  core F&O 4.0 functions (including `distinct-values`, `deep-equal`,
-  `index-of`, `format-number`, and cardinality helpers).
+  depth and sequence length limits, `GlobalName` integer matching,
+  dates/times/durations (constructors, comparisons, arithmetic,
+  component extractors), zero-dependency `no_std` regex (`matches`,
+  `replace`, `tokenize`, `regex-group`), RFC 8259 JSON (`parse-json`),
+  `map:entries`, `array:members`, and core F&O 4.0 functions (including
+  `distinct-values`, `deep-equal`, `index-of`, `format-number`, and
+  cardinality helpers).
 - **XSLT 4.0 (`xslt`, default feature)**: Attribute and text value
   templates, match patterns with §6.5 default priorities, stylesheet
   compiler, and transformer preserving typed `exi::Value` on `xsl:copy`
@@ -31,13 +35,20 @@ XSLT 4.0 drafts, built on [`exi`](https://github.com/arcriley/exi).
   temporary trees), `sort`, `if`, `choose`, `for-each`,
   `for-each-group`, `number`, `xsl:key`/`key()`, `xsl:function`,
   `current()`, `xsl:include`/`xsl:import` (deny-by-default via
-  `ModuleResolver`, no filesystem or network access),
-  `xsl:apply-imports`, `xsl:next-match`, `xsl:strip-space` /
-  `xsl:preserve-space`, `xsl:try`/`xsl:catch`, `xsl:message`, dynamic
-  node constructors, and runtime recursion / output node / sequence
-  length limits.
-- **Pure Rust, `no_std + alloc`**: Matches `exi`. XQuery 4.0 is planned
-  to share the same core.
+  `ModuleResolver`, `MemoryResolver`, or sandboxed `std` `DirResolver`),
+  `fn:doc()`/`fn:doc-available()` (deny-by-default via
+  `DocumentResolver`), `xsl:analyze-string`, `xsl:attribute-set`,
+  `xsl:output`, `xsl:result-document`, `xsl:apply-imports`,
+  `xsl:next-match`, `xsl:strip-space` / `xsl:preserve-space`,
+  `xsl:try`/`xsl:catch`, `xsl:message`, dynamic node constructors, and
+  runtime recursion / output node / sequence length limits.
+- **XQuery 4.0 (`xquery` feature)**: Prolog declarations (`namespace`,
+  `default element namespace`, `variable` / `external`, `function`),
+  full FLWOR (`for`/`at`, `let`, `where`, `order by`, `count`,
+  `return`), direct XML and computed node constructors, and embedded
+  XPath 4.0 expressions.
+- **Pure Rust, `no_std + alloc`**: Matches `exi`. Standalone
+  `cargo-fuzz` targets live under `fuzz/`.
 
 ## Example
 
@@ -76,8 +87,9 @@ Default features: `std`, `xslt`.
 
 | Feature | Adds |
 |---|---|
-| `std` | Enables `exi/std` and standard library conveniences |
+| `std` | Enables `exi/std`, `DirResolver`, and standard library conveniences |
 | `xslt` | Enables the XSLT 4.0 compiler and transformer (`src/xslt/`) |
+| `xquery` | Enables the XQuery 4.0 compiler and evaluator (`src/xquery/`) |
 
 ## Building and testing
 

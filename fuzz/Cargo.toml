@@ -1,0 +1,48 @@
+# Fuzz targets for exege (cargo-fuzz, nightly).
+[package]
+name = "exege-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+exege = { path = "..", features = ["xslt", "xquery"] }
+
+# Its own workspace, so the crate's builds never see it.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "xpath"
+path = "fuzz_targets/xpath.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "avt"
+path = "fuzz_targets/avt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pattern"
+path = "fuzz_targets/pattern.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "xquery"
+path = "fuzz_targets/xquery.rs"
+test = false
+doc = false
+bench = false
