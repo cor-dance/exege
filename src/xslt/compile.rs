@@ -147,12 +147,82 @@ pub struct Template {
     pub static_ctx: StaticContext,
 }
 
+/// A compiled `<xsl:output>` declaration.
+///
+/// ```
+/// use exege::xslt::OutputProperties;
+/// let props = OutputProperties::default();
+/// assert_eq!(props.method(), "xml");
+/// assert!(!props.indent());
+/// assert!(!props.omit_xml_declaration());
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputProperties {
+    pub method: Box<str>,
+    pub indent: bool,
+    pub omit_xml_declaration: bool,
+}
+
+impl Default for OutputProperties {
+    fn default() -> Self {
+        OutputProperties {
+            method: "xml".into(),
+            indent: false,
+            omit_xml_declaration: false,
+        }
+    }
+}
+
+impl OutputProperties {
+    /// Returns the output method (default `"xml"`).
+    ///
+    /// ```
+    /// use exege::xslt::OutputProperties;
+    /// assert_eq!(OutputProperties::default().method(), "xml");
+    /// ```
+    pub fn method(&self) -> &str {
+        &self.method
+    }
+
+    /// Returns whether indentation was requested (`indent="yes"`).
+    ///
+    /// ```
+    /// use exege::xslt::OutputProperties;
+    /// assert!(!OutputProperties::default().indent());
+    /// ```
+    pub fn indent(&self) -> bool {
+        self.indent
+    }
+
+    /// Returns whether `omit-xml-declaration="yes"` was requested.
+    ///
+    /// ```
+    /// use exege::xslt::OutputProperties;
+    /// assert!(!OutputProperties::default().omit_xml_declaration());
+    /// ```
+    pub fn omit_xml_declaration(&self) -> bool {
+        self.omit_xml_declaration
+    }
+}
+
+/// A compiled `<xsl:attribute-set>` declaration.
+#[derive(Clone, Debug)]
+pub(crate) struct AttributeSetDecl {
+    pub name: OwnedName,
+    pub use_attribute_sets: Vec<OwnedName>,
+    pub attrs: Vec<Instruction>,
+    pub precedence: usize,
+    pub order: usize,
+    pub static_ctx: StaticContext,
+}
+
 /// A single compiled XSLT instruction.
 #[derive(Clone, Debug)]
 pub enum Instruction {
     LiteralElement {
         name: OwnedName,
         attrs: Vec<(OwnedName, ValueTemplate)>,
+        use_attribute_sets: Vec<OwnedName>,
         namespaces: Vec<(Option<Box<str>>, Box<str>)>,
         body: Vec<Instruction>,
         static_ctx: StaticContext,
@@ -201,6 +271,7 @@ pub enum Instruction {
         static_ctx: StaticContext,
     },
     Copy {
+        use_attribute_sets: Vec<OwnedName>,
         body: Vec<Instruction>,
     },
     CopyOf {
@@ -210,6 +281,7 @@ pub enum Instruction {
     Element {
         name: ValueTemplate,
         namespace: Option<ValueTemplate>,
+        use_attribute_sets: Vec<OwnedName>,
         body: Vec<Instruction>,
         static_ctx: StaticContext,
     },
@@ -267,6 +339,19 @@ pub enum Instruction {
         select: Option<Expr>,
         body: Vec<Instruction>,
         terminate: ValueTemplate,
+        static_ctx: StaticContext,
+    },
+    AnalyzeString {
+        select: Expr,
+        regex: ValueTemplate,
+        flags: ValueTemplate,
+        matching: Vec<Instruction>,
+        non_matching: Vec<Instruction>,
+        static_ctx: StaticContext,
+    },
+    ResultDocument {
+        href: ValueTemplate,
+        body: Vec<Instruction>,
         static_ctx: StaticContext,
     },
 }
@@ -411,6 +496,309 @@ impl<'g> ModuleResolver<'g> for MemoryResolver<'_, 'g> {
         base_uri: Option<&str>,
     ) -> Result<ResolvedModule<'b, 'g>> {
         let key = normalize_relative_path(href, base_uri)?;
+        self.modules
+            .iter()
+            .find(|(k, _)| k.as_ref() == key.as_str())
+            .map(|(k, doc)| ResolvedModule { uri: k.as_ref(), document: doc })
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Xtse0165,
+                    "module not found or not permitted",
+                )
+            })
+    }
+}
+
+/// Capability-based resolver for `fn:doc()` and `fn:doc-available()`.
+///
+/// `exege` never accesses the filesystem or network directly. Callers
+/// pass an explicit [`DocumentResolver`] to
+/// `Stylesheet::transform_with_docs` to allow specific document URIs.
+///
+/// ```
+/// # use exi::dom::Document;
+/// # use exi::strings::{GlobalConfig, GlobalStrings};
+/// use exege::xslt::{DocumentResolver, MemoryDocResolver};
+/// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+/// let doc = Document::parse_xml(&strings, br#"<data>ok</data>"#)?;
+/// let mut r = MemoryDocResolver::new();
+/// r.add("data.xml", &doc);
+/// assert!(r.resolve("data.xml").is_ok());
+/// assert!(r.resolve("secret.xml").is_err());
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
+pub trait DocumentResolver<'g> {
+    /// Resolves `uri` to a borrowed [`Document`], or returns
+    /// [`ErrorCode::Fodc0002`].
+    fn resolve<'a>(&'a self, uri: &str) -> Result<&'a Document<'g>>;
+
+    /// Returns any preloaded `(uri, doc)` pairs so `fn:doc()` can
+    /// register them into the XPath [`DocSet`](crate::xdm::DocSet) up
+    /// front for path navigation.
+    fn preloaded(&self) -> Vec<(&str, &Document<'g>)> {
+        Vec::new()
+    }
+}
+
+/// In-memory [`DocumentResolver`] for `fn:doc()` and
+/// `fn:doc-available()`.
+///
+/// ```
+/// # use exi::dom::Document;
+/// # use exi::strings::{GlobalConfig, GlobalStrings};
+/// use exege::xslt::{DocumentResolver, MemoryDocResolver};
+/// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+/// let doc = Document::new(&strings);
+/// let mut r = MemoryDocResolver::new();
+/// assert!(r.is_empty());
+/// r.add("a.xml", &doc);
+/// assert!(!r.is_empty());
+/// assert!(r.resolve("a.xml").is_ok());
+/// # Ok::<(), exi::Error>(())
+/// ```
+#[derive(Default)]
+pub struct MemoryDocResolver<'a, 'g> {
+    docs: Vec<(Box<str>, &'a Document<'g>)>,
+}
+
+impl<'a, 'g> MemoryDocResolver<'a, 'g> {
+    /// Creates an empty in-memory document resolver.
+    ///
+    /// ```
+    /// use exege::xslt::MemoryDocResolver;
+    /// let r: MemoryDocResolver<'_, '_> = MemoryDocResolver::new();
+    /// assert!(r.is_empty());
+    /// ```
+    pub fn new() -> Self {
+        MemoryDocResolver { docs: Vec::new() }
+    }
+
+    /// Returns true if no documents are registered.
+    ///
+    /// ```
+    /// use exege::xslt::MemoryDocResolver;
+    /// let r: MemoryDocResolver<'_, '_> = MemoryDocResolver::new();
+    /// assert!(r.is_empty());
+    /// ```
+    pub fn is_empty(&self) -> bool {
+        self.docs.is_empty()
+    }
+
+    /// Registers a document under `uri`.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xslt::MemoryDocResolver;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let doc = Document::new(&strings);
+    /// let mut r = MemoryDocResolver::new();
+    /// r.add("items.xml", &doc);
+    /// assert!(!r.is_empty());
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn add(&mut self, uri: &str, doc: &'a Document<'g>) {
+        if let Some((_, slot)) =
+            self.docs.iter_mut().find(|(k, _)| k.as_ref() == uri)
+        {
+            *slot = doc;
+        } else {
+            self.docs.push((uri.into(), doc));
+        }
+    }
+}
+
+impl<'g> DocumentResolver<'g> for MemoryDocResolver<'_, 'g> {
+    fn resolve<'b>(&'b self, uri: &str) -> Result<&'b Document<'g>> {
+        self.docs
+            .iter()
+            .find(|(k, _)| k.as_ref() == uri)
+            .map(|(_, d)| *d)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Fodc0002,
+                    format!("document not available: {uri}"),
+                )
+            })
+    }
+
+    fn preloaded(&self) -> Vec<(&str, &Document<'g>)> {
+        self.docs.iter().map(|(k, d)| (k.as_ref(), *d)).collect()
+    }
+}
+
+/// Sandboxed directory-backed [`ModuleResolver`] (feature `std`).
+///
+/// Preloads files beneath a canonicalized root directory using a
+/// caller-supplied parser closure, ensuring zero filesystem I/O occurs
+/// during compilation. Symlinks pointing outside `root`, URI schemes,
+/// null bytes, and `..` escapes are rejected uniformly with
+/// [`ErrorCode::Xtse0165`].
+///
+/// ```no_run
+/// # use exi::dom::Document;
+/// # use exi::strings::{GlobalConfig, GlobalStrings};
+/// use exege::xslt::{DirResolver, ModuleResolver};
+/// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+/// let resolver = DirResolver::load_with("stylesheets", |bytes| {
+///     Ok(Document::parse_xml(&strings, bytes)?)
+/// })?;
+/// let _module = resolver.resolve("common.xsl", Some("main.xsl"))?;
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
+#[cfg(feature = "std")]
+pub struct DirResolver<'g> {
+    root: std::path::PathBuf,
+    modules: Vec<(Box<str>, Document<'g>)>,
+}
+
+#[cfg(feature = "std")]
+impl<'g> DirResolver<'g> {
+    /// Recursively preloads stylesheet files under `root` using
+    /// `parse` (supporting XML, EXI, or schema-informed EXI).
+    ///
+    /// ```no_run
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xslt::DirResolver;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let resolver = DirResolver::load_with("styles", |bytes| {
+    ///     Ok(Document::parse_xml(&strings, bytes)?)
+    /// })?;
+    /// assert!(resolver.root().is_absolute());
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    pub fn load_with(
+        root: impl AsRef<std::path::Path>,
+        mut parse: impl FnMut(&[u8]) -> Result<Document<'g>>,
+    ) -> Result<Self> {
+        let canon_root = std::fs::canonicalize(root.as_ref()).map_err(|_| {
+            Error::new(
+                ErrorCode::Xtse0165,
+                "module root directory is not accessible",
+            )
+        })?;
+        let mut modules = Vec::new();
+        load_dir_recursive(&canon_root, &canon_root, &mut parse, &mut modules)?;
+        Ok(DirResolver { root: canon_root, modules })
+    }
+
+    /// Returns the canonicalized root directory path.
+    ///
+    /// ```no_run
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xslt::DirResolver;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let resolver = DirResolver::load_with("styles", |bytes| {
+    ///     Ok(Document::parse_xml(&strings, bytes)?)
+    /// })?;
+    /// assert!(resolver.root().exists());
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    pub fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+
+    /// Returns the number of preloaded modules.
+    ///
+    /// ```no_run
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xslt::DirResolver;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let resolver = DirResolver::load_with("styles", |bytes| {
+    ///     Ok(Document::parse_xml(&strings, bytes)?)
+    /// })?;
+    /// let _count = resolver.len();
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    pub fn len(&self) -> usize {
+        self.modules.len()
+    }
+
+    /// Returns true if no modules were loaded.
+    ///
+    /// ```no_run
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xslt::DirResolver;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let resolver = DirResolver::load_with("styles", |bytes| {
+    ///     Ok(Document::parse_xml(&strings, bytes)?)
+    /// })?;
+    /// let _empty = resolver.is_empty();
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    pub fn is_empty(&self) -> bool {
+        self.modules.is_empty()
+    }
+}
+
+#[cfg(feature = "std")]
+fn load_dir_recursive<'g>(
+    root: &std::path::Path,
+    dir: &std::path::Path,
+    parse: &mut impl FnMut(&[u8]) -> Result<Document<'g>>,
+    out: &mut Vec<(Box<str>, Document<'g>)>,
+) -> Result<()> {
+    let entries = std::fs::read_dir(dir).map_err(|_| {
+        Error::new(ErrorCode::Xtse0165, "failed to read module directory")
+    })?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(canon) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canon.starts_with(root) {
+            continue;
+        }
+        if canon.is_dir() {
+            load_dir_recursive(root, &canon, parse, out)?;
+        } else if canon.is_file() {
+            let Ok(rel) = canon.strip_prefix(root) else {
+                continue;
+            };
+            let rel_str = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            if rel_str.is_empty() {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&canon) else {
+                continue;
+            };
+            if let Ok(doc) = parse(&bytes) {
+                out.push((rel_str.into_boxed_str(), doc));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "std")]
+impl<'g> ModuleResolver<'g> for DirResolver<'g> {
+    fn resolve<'b>(
+        &'b self,
+        href: &str,
+        base_uri: Option<&str>,
+    ) -> Result<ResolvedModule<'b, 'g>> {
+        let key = normalize_relative_path(href, base_uri)?;
+        let candidate = self.root.join(&key);
+        let canon = std::fs::canonicalize(&candidate).map_err(|_| {
+            Error::new(
+                ErrorCode::Xtse0165,
+                "module not found or not permitted",
+            )
+        })?;
+        if !canon.starts_with(&self.root) {
+            return Err(Error::new(
+                ErrorCode::Xtse0165,
+                "module not found or not permitted",
+            ));
+        }
         self.modules
             .iter()
             .find(|(k, _)| k.as_ref() == key.as_str())
@@ -646,6 +1034,8 @@ pub struct Stylesheet {
     pub(crate) functions: Vec<FunctionDecl>,
     pub(crate) globals: Vec<GlobalDecl>,
     pub(crate) space_rules: Vec<SpaceRule>,
+    pub(crate) attribute_sets: Vec<AttributeSetDecl>,
+    pub(crate) output: OutputProperties,
 }
 
 struct ModuleCompiler<'r, 'g> {
@@ -659,6 +1049,8 @@ struct ModuleCompiler<'r, 'g> {
     functions: Vec<FunctionDecl>,
     globals: Vec<GlobalDecl>,
     space_rules: Vec<SpaceRule>,
+    attribute_sets: Vec<AttributeSetDecl>,
+    output: OutputProperties,
 }
 
 impl<'r, 'g> ModuleCompiler<'r, 'g> {
@@ -862,7 +1254,47 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                         static_ctx: p.static_ctx,
                     });
                 }
-                "output" => {}
+                "output" => {
+                    let doc = view.document();
+                    if let Some(m) = doc.attribute(child, "method") {
+                        self.output.method = m.into_boxed_str();
+                    }
+                    if let Some(ind) = doc.attribute(child, "indent") {
+                        self.output.indent = parse_xsl_bool(&ind, "indent")?;
+                    }
+                    if let Some(omit) =
+                        doc.attribute(child, "omit-xml-declaration")
+                    {
+                        self.output.omit_xml_declaration =
+                            parse_xsl_bool(&omit, "omit-xml-declaration")?;
+                    }
+                }
+                "attribute-set" => {
+                    let doc = view.document();
+                    let raw_name =
+                        doc.attribute(child, "name").ok_or_else(|| {
+                            Error::new(
+                                ErrorCode::Xtse0010,
+                                "xsl:attribute-set missing 'name'",
+                            )
+                        })?;
+                    let name = resolve_attr_qname(&raw_name, child, &view)?;
+                    let use_attribute_sets = parse_qname_list(
+                        doc.attribute(child, "use-attribute-sets"),
+                        child,
+                        &view,
+                    )?;
+                    let attrs = compile_body(child, &view, &st)?;
+                    let order = self.attribute_sets.len();
+                    self.attribute_sets.push(AttributeSetDecl {
+                        name,
+                        use_attribute_sets,
+                        attrs,
+                        precedence: prec,
+                        order,
+                        static_ctx: sc.clone(),
+                    });
+                }
                 "strip-space" | "preserve-space" => {
                     let strip = local == "strip-space";
                     let raw = view
@@ -971,6 +1403,8 @@ impl Stylesheet {
             functions: Vec::new(),
             globals: Vec::new(),
             space_rules: Vec::new(),
+            attribute_sets: Vec::new(),
+            output: OutputProperties::default(),
         };
         let version =
             compiler.compile_module(doc, opts.base_uri.as_deref(), None)?;
@@ -981,6 +1415,8 @@ impl Stylesheet {
             functions: compiler.functions,
             globals: compiler.globals,
             space_rules: compiler.space_rules,
+            attribute_sets: compiler.attribute_sets,
+            output: compiler.output,
         })
     }
 
@@ -1050,6 +1486,27 @@ impl Stylesheet {
     /// ```
     pub fn function_count(&self) -> usize {
         self.functions.len()
+    }
+
+    /// Returns the parsed `<xsl:output>` properties.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xslt::Stylesheet;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    ///   <xsl:output method="html" indent="yes" omit-xml-declaration="yes"/>
+    /// </xsl:stylesheet>"#;
+    /// let doc = Document::parse_xml(&strings, xsl)?;
+    /// let out = Stylesheet::compile(&doc)?.output_properties().clone();
+    /// assert_eq!(out.method(), "html");
+    /// assert!(out.indent());
+    /// assert!(out.omit_xml_declaration());
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    pub fn output_properties(&self) -> &OutputProperties {
+        &self.output
     }
 }
 
@@ -1388,13 +1845,36 @@ fn compile_literal_element(
         .map(|ns| (ns.prefix().map(Into::into), ns.uri().into()))
         .collect();
     let body = compile_body(el, view, &state)?;
+    let use_attribute_sets = parse_qname_list(
+        doc.attribute(el, (XSL_NS, "use-attribute-sets")),
+        el,
+        view,
+    )?;
     Ok(Instruction::LiteralElement {
         name,
         attrs,
+        use_attribute_sets,
         namespaces,
         body,
         static_ctx: sc,
     })
+}
+
+fn parse_qname_list(
+    raw: Option<String>,
+    el: NodeId,
+    view: &TreeView<'_, '_>,
+) -> Result<Vec<OwnedName>> {
+    let Some(s) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for tok in s.split([' ', '\t', '\r', '\n']) {
+        if !tok.is_empty() {
+            out.push(resolve_attr_qname(tok, el, view)?);
+        }
+    }
+    Ok(out)
 }
 
 fn compile_xsl_instr(
@@ -1544,7 +2024,17 @@ fn compile_xsl_instr(
             let (name, value) = compile_var(el, view, &state, &sc)?;
             Instruction::Variable { name, value, static_ctx: sc }
         }
-        "copy" => Instruction::Copy { body: compile_body(el, view, &state)? },
+        "copy" => {
+            let use_attribute_sets = parse_qname_list(
+                doc.attribute(el, "use-attribute-sets"),
+                el,
+                view,
+            )?;
+            Instruction::Copy {
+                use_attribute_sets,
+                body: compile_body(el, view, &state)?,
+            }
+        }
         "copy-of" => {
             let raw_sel = doc.attribute(el, "select").ok_or_else(|| {
                 Error::new(ErrorCode::Xtse0010, "xsl:copy-of missing 'select'")
@@ -1559,9 +2049,15 @@ fn compile_xsl_instr(
                 .attribute(el, "namespace")
                 .map(|s| ValueTemplate::parse(&s))
                 .transpose()?;
+            let use_attribute_sets = parse_qname_list(
+                doc.attribute(el, "use-attribute-sets"),
+                el,
+                view,
+            )?;
             Instruction::Element {
                 name: ValueTemplate::parse(&raw_name)?,
                 namespace,
+                use_attribute_sets,
                 body: compile_body(el, view, &state)?,
                 static_ctx: sc,
             }
@@ -1766,6 +2262,69 @@ fn compile_xsl_instr(
                 select,
                 body,
                 terminate: ValueTemplate::parse(&term_raw)?,
+                static_ctx: sc,
+            }
+        }
+        "analyze-string" => {
+            let raw_sel = doc.attribute(el, "select").ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Xtse0010,
+                    "xsl:analyze-string missing 'select'",
+                )
+            })?;
+            let raw_regex = doc.attribute(el, "regex").ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Xtse0010,
+                    "xsl:analyze-string missing 'regex'",
+                )
+            })?;
+            let flags_raw =
+                doc.attribute(el, "flags").unwrap_or_default();
+            let mut matching = Vec::new();
+            let mut non_matching = Vec::new();
+            for child in view.children(el) {
+                if view.kind(child) != Some(XdmNodeKind::Element) {
+                    continue;
+                }
+                let Some(cn) = view.node_name(child) else {
+                    continue;
+                };
+                if cn.uri() != XSL_NS {
+                    continue;
+                }
+                let cst = update_state(child, view, &state, true)?;
+                match cn.local_name() {
+                    "matching-substring" => {
+                        matching = compile_body(child, view, &cst)?;
+                    }
+                    "non-matching-substring" => {
+                        non_matching = compile_body(child, view, &cst)?;
+                    }
+                    other => {
+                        return Err(Error::new(
+                            ErrorCode::Xtse0010,
+                            format!(
+                                "unexpected xsl:{other} in xsl:analyze-string"
+                            ),
+                        ));
+                    }
+                }
+            }
+            Instruction::AnalyzeString {
+                select: parse(&raw_sel)?,
+                regex: ValueTemplate::parse(&raw_regex)?,
+                flags: ValueTemplate::parse(&flags_raw)?,
+                matching,
+                non_matching,
+                static_ctx: sc,
+            }
+        }
+        "result-document" => {
+            let raw_href =
+                doc.attribute(el, "href").unwrap_or_default();
+            Instruction::ResultDocument {
+                href: ValueTemplate::parse(&raw_href)?,
+                body: compile_body(el, view, &state)?,
                 static_ctx: sc,
             }
         }

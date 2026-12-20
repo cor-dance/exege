@@ -33,8 +33,8 @@ use crate::xpath::{
     DynamicContext, Expr, HostFunctions, NameTest, QNameRef, StaticContext,
 };
 use crate::xslt::compile::{
-    GroupSpec, Instruction, ModeName, NumberLevel, ParamDecl, SortKey,
-    SpaceRule, Stylesheet, Template, VarValue,
+    DocumentResolver, GroupSpec, Instruction, ModeName, NumberLevel,
+    ParamDecl, SortKey, SpaceRule, Stylesheet, Template, VarValue,
 };
 use crate::xslt::pattern::Pattern;
 use crate::{Error, ErrorCode, Result};
@@ -230,6 +230,34 @@ impl TransformOptions {
     }
 }
 
+/// Primary and secondary (`xsl:result-document`) outputs from
+/// [`Stylesheet::transform_full`].
+///
+/// ```
+/// # use exi::dom::Document;
+/// # use exi::strings::{GlobalConfig, GlobalStrings};
+/// use exege::xslt::{Stylesheet, TransformOptions};
+/// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+/// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+///   <xsl:template match="/">
+///     <main/>
+///     <xsl:result-document href="extra.xml"><extra/></xsl:result-document>
+///   </xsl:template>
+/// </xsl:stylesheet>"#;
+/// let src = Document::parse_xml(&strings, br#"<r/>"#)?;
+/// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+/// let out = sheet.transform_full(&src, &TransformOptions::new())?;
+/// assert_eq!(out.primary.to_xml()?, "<main/>");
+/// assert_eq!(out.secondary.len(), 1);
+/// assert_eq!(out.secondary[0].0.as_ref(), "extra.xml");
+/// assert_eq!(out.secondary[0].1.to_xml()?, "<extra/>");
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
+pub struct TransformOutput<'g> {
+    pub primary: Document<'g>,
+    pub secondary: Vec<(Box<str>, Document<'g>)>,
+}
+
 impl Stylesheet {
     /// Transforms `source` using default [`TransformOptions`].
     ///
@@ -279,6 +307,56 @@ impl Stylesheet {
         source: &Document<'g>,
         opts: &TransformOptions,
     ) -> Result<Document<'g>> {
+        Ok(self.transform_full(source, opts)?.primary)
+    }
+
+    /// Transforms `source` with explicit [`TransformOptions`], returning
+    /// both the primary result document and any secondary
+    /// `xsl:result-document` outputs.
+    pub fn transform_full<'g>(
+        &self,
+        source: &Document<'g>,
+        opts: &TransformOptions,
+    ) -> Result<TransformOutput<'g>> {
+        self.run_transform(source, opts, None)
+    }
+
+    /// Transforms `source` with explicit [`TransformOptions`] and a
+    /// capability-based [`DocumentResolver`] for `fn:doc()` and
+    /// `fn:doc-available()`.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xslt::{MemoryDocResolver, Stylesheet, TransformOptions};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let lookup = Document::parse_xml(&strings, br#"<info>hello</info>"#)?;
+    /// let mut docs = MemoryDocResolver::new();
+    /// docs.add("info.xml", &lookup);
+    /// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    ///   <xsl:template match="/"><out><xsl:value-of select="doc('info.xml')/info"/></out></xsl:template>
+    /// </xsl:stylesheet>"#;
+    /// let src = Document::parse_xml(&strings, br#"<r/>"#)?;
+    /// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+    /// let out = sheet.transform_with_docs(&src, &TransformOptions::new(), &docs)?;
+    /// assert_eq!(out.primary.to_xml()?, "<out>hello</out>");
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    pub fn transform_with_docs<'g>(
+        &self,
+        source: &Document<'g>,
+        opts: &TransformOptions,
+        resolver: &dyn DocumentResolver<'g>,
+    ) -> Result<TransformOutput<'g>> {
+        self.run_transform(source, opts, Some(resolver))
+    }
+
+    fn run_transform<'g>(
+        &self,
+        source: &Document<'g>,
+        opts: &TransformOptions,
+        doc_resolver: Option<&dyn DocumentResolver<'g>>,
+    ) -> Result<TransformOutput<'g>> {
         let stripped;
         let effective_source = if self.space_rules.iter().any(|r| r.strip) {
             stripped = strip_document(source, &self.space_rules)?;
@@ -304,6 +382,13 @@ impl Stylesheet {
             .with_atomization(opts.atomization)
             .with_max_call_depth(opts.max_depth)
             .with_max_sequence_len(opts.max_sequence_len);
+        let mut ext_docs: Vec<(Box<str>, DocId)> = Vec::new();
+        if let Some(res) = doc_resolver {
+            for (uri, doc) in res.preloaded() {
+                let id = base_ctx.docs_mut().add(doc);
+                ext_docs.push((uri.into(), id));
+            }
+        }
         for (name, val) in &opts.params {
             base_ctx.bind_var(name.clone(), val.clone());
         }
@@ -348,6 +433,7 @@ impl Stylesheet {
                 source: effective_source,
                 globals: &globals,
                 key_index: &key_index,
+                ext_docs: &ext_docs,
                 atomization: opts.atomization,
                 max_depth: opts.max_depth,
                 max_output_nodes: opts.max_output_nodes,
@@ -384,6 +470,7 @@ impl Stylesheet {
             source: effective_source,
             globals: &globals,
             key_index: &key_index,
+            ext_docs: &ext_docs,
             atomization: opts.atomization,
             max_depth: opts.max_depth,
             max_output_nodes: opts.max_output_nodes,
@@ -400,6 +487,7 @@ impl Stylesheet {
             host: &host,
             active_templates: Vec::new(),
             depth: 0,
+            secondary: Vec::new(),
         };
         engine.apply_templates(
             &[root_item],
@@ -409,7 +497,7 @@ impl Stylesheet {
             &base_ctx,
             &mut builder,
         )?;
-        Ok(dst)
+        Ok(TransformOutput { primary: dst, secondary: engine.secondary })
     }
 }
 
@@ -421,6 +509,7 @@ struct XsltHost<'s, 'd, 'g> {
     source: &'d Document<'g>,
     globals: &'s [(OwnedName, Sequence)],
     key_index: &'s KeyIndex,
+    ext_docs: &'s [(Box<str>, DocId)],
     atomization: AtomizationMode,
     max_depth: usize,
     max_output_nodes: usize,
@@ -437,6 +526,40 @@ impl HostFunctions for XsltHost<'_, '_, '_> {
         // `fn:key($name, $values)`
         if name.as_name().is(FN_NS, "key") && args.len() == 2 {
             return Some(self.eval_key(&args[0], &args[1], ctx));
+        }
+        // `fn:doc($uri)`
+        if name.as_name().is(FN_NS, "doc") && args.len() == 1 {
+            return Some((|| {
+                let Some(item) = args[0].first() else {
+                    return Ok(Sequence::empty());
+                };
+                let uri = ctx.item_string(item)?;
+                let Some((_, doc_id)) =
+                    self.ext_docs.iter().find(|(k, _)| k.as_ref() == uri)
+                else {
+                    return Err(Error::new(
+                        ErrorCode::Fodc0002,
+                        format!("document not available: {uri}"),
+                    ));
+                };
+                let view = ctx.view(*doc_id)?;
+                Ok(Sequence::one(Item::Node(Node::dom(
+                    *doc_id,
+                    view.document_node(),
+                ))))
+            })());
+        }
+        // `fn:doc-available($uri)`
+        if name.as_name().is(FN_NS, "doc-available") && args.len() == 1 {
+            return Some((|| {
+                let Some(item) = args[0].first() else {
+                    return Ok(Sequence::from(Atomic::boolean(false)));
+                };
+                let uri = ctx.item_string(item)?;
+                let ok =
+                    self.ext_docs.iter().any(|(k, _)| k.as_ref() == uri);
+                Ok(Sequence::from(Atomic::boolean(ok)))
+            })());
         }
         // User-defined `xsl:function` matching `(name, arity)`,
         // picking the highest `(precedence, order)`.
@@ -780,6 +903,7 @@ struct Engine<'s, 'd, 'g, 'h> {
     host: &'h XsltHost<'s, 'd, 'g>,
     active_templates: Vec<ActiveTemplate>,
     depth: usize,
+    secondary: Vec<(Box<str>, Document<'g>)>,
 }
 
 fn merge_params(
@@ -1051,6 +1175,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                 Instruction::LiteralElement {
                     name,
                     attrs,
+                    use_attribute_sets,
                     namespaces,
                     body,
                     static_ctx,
@@ -1071,6 +1196,15 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                             );
                         }
                     }
+                    let mut seen_sets = Vec::new();
+                    self.apply_attribute_sets(
+                        use_attribute_sets,
+                        &local_ctx,
+                        mode,
+                        tunnel_params,
+                        builder,
+                        &mut seen_sets,
+                    )?;
                     let ictx =
                         local_ctx.clone().with_static(static_ctx.clone());
                     for (aname, avt) in attrs {
@@ -1443,10 +1577,11 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     local_ctx = vctx;
                     local_ctx.bind_var(name.clone(), val);
                 }
-                Instruction::Copy { body } => {
+                Instruction::Copy { use_attribute_sets, body } => {
                     if let Some(item) = local_ctx.context_item().cloned() {
                         self.exec_copy(
                             &item,
+                            use_attribute_sets,
                             body,
                             &local_ctx,
                             mode,
@@ -1483,7 +1618,13 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         }
                     }
                 }
-                Instruction::Element { name, namespace, body, static_ctx } => {
+                Instruction::Element {
+                    name,
+                    namespace,
+                    use_attribute_sets,
+                    body,
+                    static_ctx,
+                } => {
                     let ictx =
                         local_ctx.clone().with_static(static_ctx.clone());
                     let raw_name =
@@ -1500,6 +1641,15 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         static_ctx,
                     )?;
                     builder.open_element(qname)?;
+                    let mut seen_sets = Vec::new();
+                    self.apply_attribute_sets(
+                        use_attribute_sets,
+                        &local_ctx,
+                        mode,
+                        tunnel_params,
+                        builder,
+                        &mut seen_sets,
+                    )?;
                     self.exec_body(
                         body,
                         &local_ctx,
@@ -1716,14 +1866,163 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         return Err(Error::new(ErrorCode::Xtmm9000, msg));
                     }
                 }
+                Instruction::AnalyzeString {
+                    select,
+                    regex,
+                    flags,
+                    matching,
+                    non_matching,
+                    static_ctx,
+                } => {
+                    let ictx =
+                        local_ctx.clone().with_static(static_ctx.clone());
+                    let seq = select.evaluate_with_host(&ictx, self.host)?;
+                    let input = join_seq(&seq, "", &ictx)?;
+                    let pat = regex.evaluate_with_host(&ictx, self.host)?;
+                    let fl = flags.evaluate_with_host(&ictx, self.host)?;
+                    let re = crate::xpath::regex::Regex::compile(&pat, &fl)?;
+                    let chars: Vec<char> = input.chars().collect();
+                    let matches = re.find_all(&input)?;
+                    let mut cursor = 0usize;
+                    for m in matches {
+                        if m.start == m.end {
+                            return Err(Error::new(
+                                ErrorCode::Forx0003,
+                                "xsl:analyze-string regex matched empty string",
+                            ));
+                        }
+                        if m.start > cursor {
+                            let non: String =
+                                chars[cursor..m.start].iter().collect();
+                            let nctx = local_ctx
+                                .with_focus(
+                                    Item::from(Atomic::string(&non)),
+                                    1,
+                                    1,
+                                )
+                                .with_regex_groups(Vec::new());
+                            self.exec_body(
+                                non_matching,
+                                &nctx,
+                                mode,
+                                tunnel_params,
+                                builder,
+                            )?;
+                        }
+                        let matched_str: String =
+                            chars[m.start..m.end].iter().collect();
+                        let mctx = local_ctx
+                            .with_focus(
+                                Item::from(Atomic::string(&matched_str)),
+                                1,
+                                1,
+                            )
+                            .with_regex_groups(m.groups);
+                        self.exec_body(
+                            matching,
+                            &mctx,
+                            mode,
+                            tunnel_params,
+                            builder,
+                        )?;
+                        cursor = m.end;
+                    }
+                    if cursor < chars.len() {
+                        let tail: String = chars[cursor..].iter().collect();
+                        let nctx = local_ctx
+                            .with_focus(
+                                Item::from(Atomic::string(&tail)),
+                                1,
+                                1,
+                            )
+                            .with_regex_groups(Vec::new());
+                        self.exec_body(
+                            non_matching,
+                            &nctx,
+                            mode,
+                            tunnel_params,
+                            builder,
+                        )?;
+                    }
+                }
+                Instruction::ResultDocument { href, body, static_ctx } => {
+                    let ictx =
+                        local_ctx.clone().with_static(static_ctx.clone());
+                    let uri = href.evaluate_with_host(&ictx, self.host)?;
+                    let mut sec_doc = Document::new(self.source.strings());
+                    let doc_node = sec_doc.document_node();
+                    let rem =
+                        builder.max_nodes.saturating_sub(builder.node_count);
+                    let mut sec_builder = ResultBuilder {
+                        dst: &mut sec_doc,
+                        stack: vec![Frame {
+                            id: doc_node,
+                            is_doc: true,
+                            has_child: false,
+                        }],
+                        node_count: 0,
+                        max_nodes: rem,
+                    };
+                    self.exec_body(
+                        body,
+                        &local_ctx,
+                        mode,
+                        tunnel_params,
+                        &mut sec_builder,
+                    )?;
+                    builder.node_count =
+                        builder.node_count.saturating_add(sec_builder.node_count);
+                    self.secondary.push((uri.into_boxed_str(), sec_doc));
+                }
             }
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn apply_attribute_sets(
+        &mut self,
+        names: &[OwnedName],
+        ctx: &DynamicContext<'d, 'g>,
+        mode: &ModeName,
+        tunnel_params: &[(OwnedName, Sequence)],
+        builder: &mut ResultBuilder<'_, 'g>,
+        active: &mut Vec<OwnedName>,
+    ) -> Result<()> {
+        for name in names {
+            if active.iter().any(|a| a.as_name() == name.as_name()) {
+                continue;
+            }
+            active.push(name.clone());
+            let mut matching: Vec<_> = self
+                .sheet
+                .attribute_sets
+                .iter()
+                .filter(|s| s.name.as_name() == name.as_name())
+                .collect();
+            matching.sort_by_key(|s| (s.precedence, s.order));
+            for set in matching {
+                self.apply_attribute_sets(
+                    &set.use_attribute_sets,
+                    ctx,
+                    mode,
+                    tunnel_params,
+                    builder,
+                    active,
+                )?;
+                let sctx = ctx.clone().with_static(set.static_ctx.clone());
+                self.exec_body(&set.attrs, &sctx, mode, tunnel_params, builder)?;
+            }
+            active.pop();
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn exec_copy(
         &mut self,
         item: &Item,
+        use_attribute_sets: &[OwnedName],
         body: &[Instruction],
         ctx: &DynamicContext<'d, 'g>,
         mode: &ModeName,
@@ -1743,6 +2042,15 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                             .map(|n| n.to_owned())
                             .unwrap_or_else(|| OwnedName::new("", "element"));
                         builder.open_element(name)?;
+                        let mut seen_sets = Vec::new();
+                        self.apply_attribute_sets(
+                            use_attribute_sets,
+                            ctx,
+                            mode,
+                            tunnel_params,
+                            builder,
+                            &mut seen_sets,
+                        )?;
                         self.exec_body(
                             body,
                             ctx,
@@ -2186,6 +2494,7 @@ fn eval_seq_body<'d, 'g>(
                     host,
                     active_templates: Vec::new(),
                     depth: ctx.call_depth(),
+                    secondary: Vec::new(),
                 };
                 engine.exec_body(
                     core::slice::from_ref(other),
@@ -2239,6 +2548,7 @@ fn eval_var_value<'d, 'g>(
                     host,
                     active_templates: Vec::new(),
                     depth: ctx.call_depth(),
+                    secondary: Vec::new(),
                 };
                 engine.exec_body(
                     body,
@@ -2257,6 +2567,7 @@ fn eval_var_value<'d, 'g>(
                 host,
                 active_templates: Vec::new(),
                 depth: ctx.call_depth(),
+                secondary: Vec::new(),
             };
             let text = engine.eval_body_text(body, ctx)?;
             Ok(Sequence::from(Atomic::string(&text)))
