@@ -23,6 +23,7 @@
 //! | [`xdm`] | XDM 4.0 values, sequences, and [`exi::dom::Document`] view |
 //! | [`xpath`] | XPath 4.0 lexer, parser, and evaluator |
 //! | `xslt` | XSLT 4.0 compiler and transformer (feature `xslt`) |
+//! | `xquery` | XQuery 4.0 compiler and evaluator (feature `xquery`) |
 //!
 //! # Example
 //!
@@ -55,5 +56,7 @@ pub mod xdm;
 pub mod xpath;
 #[cfg(feature = "xslt")]
 pub mod xslt;
+#[cfg(feature = "xquery")]
+pub mod xquery;
 
 pub use error::{Error, ErrorCode, Result};

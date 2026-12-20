@@ -193,6 +193,20 @@ impl StaticContext {
         self.default_element_ns = uri.into();
     }
 
+    /// Returns the default element namespace URI (empty string if
+    /// none).
+    ///
+    /// ```
+    /// use exege::xpath::StaticContext;
+    /// let mut sc = StaticContext::new();
+    /// assert_eq!(sc.default_element_namespace(), "");
+    /// sc.set_default_element_namespace("urn:x");
+    /// assert_eq!(sc.default_element_namespace(), "urn:x");
+    /// ```
+    pub fn default_element_namespace(&self) -> &str {
+        &self.default_element_ns
+    }
+
     /// Resolves an element QName using the default element namespace.
     ///
     /// ```

@@ -27,3 +27,4 @@ exi = { version = "0.1.0", path = "../exi", default-features = false, features =
 default = ["std", "xslt"]
 std = ["exi/std"]
 xslt = []
+xquery = []
