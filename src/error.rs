@@ -51,10 +51,22 @@ pub enum ErrorCode {
     Foar0001,
     /// `err:FOAR0002`: numeric overflow or underflow.
     Foar0002,
+    /// `err:FODC0002`: error retrieving document via `fn:doc()`.
+    Fodc0002,
     /// `err:FODT0001`: overflow or underflow in date/time arithmetic.
     Fodt0001,
     /// `err:FODT0002`: overflow or underflow in duration arithmetic.
     Fodt0002,
+    /// `err:FOJS0001`: JSON syntax error in `fn:parse-json`.
+    Fojs0001,
+    /// `err:FORX0001`: invalid regular expression flags.
+    Forx0001,
+    /// `err:FORX0002`: invalid regular expression syntax.
+    Forx0002,
+    /// `err:FORX0003`: regular expression matches a zero-length string.
+    Forx0003,
+    /// `err:FORX0004`: invalid replacement string in `fn:replace`.
+    Forx0004,
     /// `err:FOAY0001`: array index out of bounds.
     Foay0001,
     /// `err:FOCA0002`: invalid lexical value.
@@ -124,8 +136,14 @@ impl ErrorCode {
             ErrorCode::Xpty0004 => "XPTY0004",
             ErrorCode::Foar0001 => "FOAR0001",
             ErrorCode::Foar0002 => "FOAR0002",
+            ErrorCode::Fodc0002 => "FODC0002",
             ErrorCode::Fodt0001 => "FODT0001",
             ErrorCode::Fodt0002 => "FODT0002",
+            ErrorCode::Fojs0001 => "FOJS0001",
+            ErrorCode::Forx0001 => "FORX0001",
+            ErrorCode::Forx0002 => "FORX0002",
+            ErrorCode::Forx0003 => "FORX0003",
+            ErrorCode::Forx0004 => "FORX0004",
             ErrorCode::Foay0001 => "FOAY0001",
             ErrorCode::Foca0002 => "FOCA0002",
             ErrorCode::Xpst0003 => "XPST0003",

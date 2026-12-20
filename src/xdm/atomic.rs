@@ -680,6 +680,237 @@ impl Duration {
         Ok(Duration { kind, negative, months, seconds, fraction })
     }
 
+    /// Parses an ISO 8601 duration string for `kind`.
+    ///
+    /// ```
+    /// use exege::xdm::{Duration, DurationKind};
+    /// let d = Duration::parse(DurationKind::Duration, "P1Y2M3DT4H5M6.5S")?;
+    /// assert_eq!(d.months, 14);
+    /// assert_eq!(d.seconds, 3 * 86_400 + 4 * 3_600 + 5 * 60 + 6);
+    /// assert_eq!(d.to_xpath_string(), "P1Y2M3DT4H5M6.5S");
+    /// assert!(Duration::parse(DurationKind::DayTime, "P1M").is_err());
+    /// assert!(Duration::parse(DurationKind::YearMonth, "PT1S").is_err());
+    /// # Ok::<(), exege::Error>(())
+    /// ```
+    pub fn parse(kind: DurationKind, s: &str) -> Result<Self> {
+        let raw = trim_xml_ws(s);
+        let (negative, rest) = if let Some(r) = raw.strip_prefix('-') {
+            (true, r)
+        } else {
+            (false, raw)
+        };
+        let Some(rest) = rest.strip_prefix('P') else {
+            return Err(Error::new(
+                ErrorCode::Forg0001,
+                format!("invalid duration: {s:?}"),
+            ));
+        };
+        let (date_part, time_part) = match rest.split_once('T') {
+            Some((d, t)) => {
+                if t.is_empty() {
+                    return Err(Error::new(
+                        ErrorCode::Forg0001,
+                        format!("trailing 'T' in duration: {s:?}"),
+                    ));
+                }
+                (d, Some(t))
+            }
+            None => (rest, None),
+        };
+        if date_part.is_empty() && time_part.is_none() {
+            return Err(Error::new(
+                ErrorCode::Forg0001,
+                format!("empty duration: {s:?}"),
+            ));
+        }
+
+        let mut years: u64 = 0;
+        let mut months: u64 = 0;
+        let mut days: u64 = 0;
+        let mut stage = 0u8;
+        let mut idx = 0usize;
+        while idx < date_part.len() {
+            let start = idx;
+            while idx < date_part.len()
+                && date_part.as_bytes()[idx].is_ascii_digit()
+            {
+                idx += 1;
+            }
+            if idx == start || idx >= date_part.len() {
+                return Err(Error::new(
+                    ErrorCode::Forg0001,
+                    format!("invalid duration date part: {s:?}"),
+                ));
+            }
+            let num: u64 = date_part[start..idx].parse().map_err(|_| {
+                Error::new(ErrorCode::Fodt0002, "duration overflow")
+            })?;
+            let unit = date_part.as_bytes()[idx] as char;
+            idx += 1;
+            match unit {
+                'Y' if stage < 1 => {
+                    years = num;
+                    stage = 1;
+                }
+                'M' if stage < 2 => {
+                    months = num;
+                    stage = 2;
+                }
+                'D' if stage < 3 => {
+                    days = num;
+                    stage = 3;
+                }
+                _ => {
+                    return Err(Error::new(
+                        ErrorCode::Forg0001,
+                        format!("invalid duration designator: {unit:?}"),
+                    ));
+                }
+            }
+        }
+
+        let mut hours: u64 = 0;
+        let mut mins: u64 = 0;
+        let mut secs: u64 = 0;
+        let mut fraction: Option<(u64, u8)> = None;
+        if let Some(tp) = time_part {
+            let mut tstage = 0u8;
+            let mut tidx = 0usize;
+            while tidx < tp.len() {
+                let start = tidx;
+                while tidx < tp.len() && tp.as_bytes()[tidx].is_ascii_digit() {
+                    tidx += 1;
+                }
+                if tidx == start || tidx >= tp.len() {
+                    return Err(Error::new(
+                        ErrorCode::Forg0001,
+                        format!("invalid duration time part: {s:?}"),
+                    ));
+                }
+                let num: u64 = tp[start..tidx].parse().map_err(|_| {
+                    Error::new(ErrorCode::Fodt0002, "duration overflow")
+                })?;
+                if tp.as_bytes()[tidx] == b'.' {
+                    if tstage >= 3 {
+                        return Err(Error::new(
+                            ErrorCode::Forg0001,
+                            format!("invalid fractional time: {s:?}"),
+                        ));
+                    }
+                    tidx += 1;
+                    let fstart = tidx;
+                    while tidx < tp.len()
+                        && tp.as_bytes()[tidx].is_ascii_digit()
+                    {
+                        tidx += 1;
+                    }
+                    if tidx == fstart || tidx >= tp.len() {
+                        return Err(Error::new(
+                            ErrorCode::Forg0001,
+                            format!("invalid duration fraction: {s:?}"),
+                        ));
+                    }
+                    let mut fstr = &tp[fstart..tidx];
+                    fstr = fstr.trim_end_matches('0');
+                    if fstr.len() > 9 {
+                        fstr = &fstr[..9];
+                    }
+                    if !fstr.is_empty() {
+                        let fv: u64 = fstr.parse().map_err(|_| {
+                            Error::new(
+                                ErrorCode::Fodt0002,
+                                "duration fraction overflow",
+                            )
+                        })?;
+                        fraction = Some((fv, fstr.len() as u8));
+                    }
+                    if tp.as_bytes()[tidx] != b'S' {
+                        return Err(Error::new(
+                            ErrorCode::Forg0001,
+                            format!("expected 'S' after fraction: {s:?}"),
+                        ));
+                    }
+                    tidx += 1;
+                    secs = num;
+                    tstage = 3;
+                } else {
+                    let unit = tp.as_bytes()[tidx] as char;
+                    tidx += 1;
+                    match unit {
+                        'H' if tstage < 1 => {
+                            hours = num;
+                            tstage = 1;
+                        }
+                        'M' if tstage < 2 => {
+                            mins = num;
+                            tstage = 2;
+                        }
+                        'S' if tstage < 3 => {
+                            secs = num;
+                            tstage = 3;
+                        }
+                        _ => {
+                            return Err(Error::new(
+                                ErrorCode::Forg0001,
+                                format!(
+                                    "invalid duration time unit: {unit:?}"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        let total_months = years
+            .checked_mul(12)
+            .and_then(|y| y.checked_add(months))
+            .ok_or_else(|| {
+                Error::new(ErrorCode::Fodt0002, "duration months overflow")
+            })?;
+        let total_seconds = days
+            .checked_mul(86_400)
+            .and_then(|d| hours.checked_mul(3_600).and_then(|h| d.checked_add(h)))
+            .and_then(|s| mins.checked_mul(60).and_then(|m| s.checked_add(m)))
+            .and_then(|s| s.checked_add(secs))
+            .ok_or_else(|| {
+                Error::new(ErrorCode::Fodt0002, "duration seconds overflow")
+            })?;
+        Duration::new(kind, negative, total_months, total_seconds, fraction)
+    }
+
+    /// Returns the signed total seconds including fractional nanos for
+    /// `DayTime` durations.
+    pub(crate) fn to_signed_nanos(self) -> Option<i128> {
+        if self.months != 0 {
+            return None;
+        }
+        let mut nanos = (self.seconds as i128) * 1_000_000_000;
+        if let Some((val, digits)) = self.fraction {
+            let scale = 9i32 - (digits as i32);
+            let frac_ns = if scale >= 0 {
+                (val as i128) * (POW10_U64[scale as usize] as i128)
+            } else {
+                (val as i128) / (POW10_U64[(-scale) as usize] as i128)
+            };
+            nanos += frac_ns;
+        }
+        Some(if self.negative { -nanos } else { nanos })
+    }
+
+    /// Builds a `Duration` from signed total nanoseconds.
+    pub(crate) fn from_signed_nanos(
+        kind: DurationKind,
+        total_nanos: i128,
+    ) -> Result<Self> {
+        let negative = total_nanos < 0;
+        let abs = total_nanos.unsigned_abs();
+        let secs = (abs / 1_000_000_000) as u64;
+        let rem = (abs % 1_000_000_000) as u64;
+        let fraction = if rem == 0 { None } else { Some((rem, 9)) };
+        Duration::new(kind, negative, 0, secs, fraction)
+    }
+
     /// Formats the duration in canonical ISO 8601 form (F&O 4.0
     /// §19.1.2).
     ///
@@ -1201,6 +1432,341 @@ fn exi_decimal_to_f64(d: Decimal) -> f64 {
         return if d.negative { -v } else { v };
     }
     DecimalValue::Small(d).to_xpath_string().parse::<f64>().unwrap_or(f64::NAN)
+}
+
+/// Parses an XSD `xs:date`, `xs:time`, or `xs:dateTime` lexical value
+/// into an [`exi::DateTime`].
+///
+/// ```
+/// use exege::xdm::parse_date_time;
+/// use exi::DateTimeKind;
+/// let d = parse_date_time(DateTimeKind::Date, "2026-12-19Z")?;
+/// assert_eq!((d.year, d.month, d.day, d.tz_minutes), (2026, 12, 19, Some(0)));
+/// let dt = parse_date_time(DateTimeKind::DateTime, "2026-12-19T08:30:15.5+02:00")?;
+/// assert_eq!((dt.hour, dt.minute, dt.second, dt.tz_minutes), (8, 30, 15, Some(120)));
+/// let t = parse_date_time(DateTimeKind::Time, "14:05:00")?;
+/// assert_eq!((t.hour, t.minute, t.second, t.tz_minutes), (14, 5, 0, None));
+/// # Ok::<(), exege::Error>(())
+/// ```
+pub fn parse_date_time(kind: DateTimeKind, s: &str) -> Result<DateTime> {
+    let raw = trim_xml_ws(s);
+    match kind {
+        DateTimeKind::Date => {
+            let (date_str, tz) = split_tz(raw)?;
+            let (year, month, day) = parse_date_part(date_str)?;
+            Ok(DateTime {
+                kind,
+                year,
+                month,
+                day,
+                hour: 0,
+                minute: 0,
+                second: 0,
+                fraction: None,
+                tz_minutes: tz,
+            })
+        }
+        DateTimeKind::Time => {
+            let (time_str, tz) = split_tz(raw)?;
+            let (hour, minute, second, fraction) = parse_time_part(time_str)?;
+            Ok(DateTime {
+                kind,
+                year: 0,
+                month: 1,
+                day: 1,
+                hour,
+                minute,
+                second,
+                fraction,
+                tz_minutes: tz,
+            })
+        }
+        DateTimeKind::DateTime => {
+            let Some((date_str, rest)) = raw.split_once('T') else {
+                return Err(Error::new(
+                    ErrorCode::Forg0001,
+                    format!("invalid xs:dateTime: {s:?}"),
+                ));
+            };
+            let (time_str, tz) = split_tz(rest)?;
+            let (year, month, day) = parse_date_part(date_str)?;
+            let (hour, minute, second, fraction) = parse_time_part(time_str)?;
+            Ok(DateTime {
+                kind,
+                year,
+                month,
+                day,
+                hour,
+                minute,
+                second,
+                fraction,
+                tz_minutes: tz,
+            })
+        }
+        _ => Err(Error::new(
+            ErrorCode::Forg0001,
+            format!("unsupported DateTimeKind: {kind:?}"),
+        )),
+    }
+}
+
+fn split_tz(s: &str) -> Result<(&str, Option<i16>)> {
+    if let Some(base) = s.strip_suffix('Z') {
+        return Ok((base, Some(0)));
+    }
+    if s.len() >= 6 {
+        let sign_idx = s.len() - 6;
+        let sign = s.as_bytes()[sign_idx];
+        if (sign == b'+' || sign == b'-') && s.as_bytes()[sign_idx + 3] == b':'
+        {
+            let h: i16 = s[sign_idx + 1..sign_idx + 3].parse().map_err(|_| {
+                Error::new(ErrorCode::Forg0001, "invalid timezone hour")
+            })?;
+            let m: i16 = s[sign_idx + 4..].parse().map_err(|_| {
+                Error::new(ErrorCode::Forg0001, "invalid timezone minute")
+            })?;
+            if h > 14 || m > 59 || (h == 14 && m != 0) {
+                return Err(Error::new(
+                    ErrorCode::Forg0001,
+                    "timezone out of range",
+                ));
+            }
+            let total = h * 60 + m;
+            return Ok((
+                &s[..sign_idx],
+                Some(if sign == b'-' { -total } else { total }),
+            ));
+        }
+    }
+    Ok((s, None))
+}
+
+fn parse_date_part(s: &str) -> Result<(i64, u8, u8)> {
+    let (neg, rest) = match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s),
+    };
+    let mut parts = rest.split('-');
+    let (Some(ys), Some(ms), Some(ds), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(Error::new(
+            ErrorCode::Forg0001,
+            format!("invalid date: {s:?}"),
+        ));
+    };
+    if ys.len() < 4 || ms.len() != 2 || ds.len() != 2 {
+        return Err(Error::new(
+            ErrorCode::Forg0001,
+            format!("invalid date digits: {s:?}"),
+        ));
+    }
+    let y: i64 = ys.parse().map_err(|_| {
+        Error::new(ErrorCode::Forg0001, format!("invalid year: {ys:?}"))
+    })?;
+    let m: u8 = ms.parse().map_err(|_| {
+        Error::new(ErrorCode::Forg0001, format!("invalid month: {ms:?}"))
+    })?;
+    let d: u8 = ds.parse().map_err(|_| {
+        Error::new(ErrorCode::Forg0001, format!("invalid day: {ds:?}"))
+    })?;
+    let year = if neg { -y } else { y };
+    if !(1..=12).contains(&m) || d < 1 || d > days_in_month(year, m) {
+        return Err(Error::new(
+            ErrorCode::Forg0001,
+            format!("date out of range: {s:?}"),
+        ));
+    }
+    Ok((year, m, d))
+}
+
+type TimePart = (u8, u8, u8, Option<(u64, u8)>);
+
+fn parse_time_part(s: &str) -> Result<TimePart> {
+    let (hms, frac_str) = match s.split_once('.') {
+        Some((a, b)) => (a, Some(b)),
+        None => (s, None),
+    };
+    let mut parts = hms.split(':');
+    let (Some(hs), Some(ms), Some(ss), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(Error::new(
+            ErrorCode::Forg0001,
+            format!("invalid time: {s:?}"),
+        ));
+    };
+    if hs.len() != 2 || ms.len() != 2 || ss.len() != 2 {
+        return Err(Error::new(
+            ErrorCode::Forg0001,
+            format!("invalid time digits: {s:?}"),
+        ));
+    }
+    let h: u8 = hs.parse().map_err(|_| {
+        Error::new(ErrorCode::Forg0001, format!("invalid hour: {hs:?}"))
+    })?;
+    let m: u8 = ms.parse().map_err(|_| {
+        Error::new(ErrorCode::Forg0001, format!("invalid minute: {ms:?}"))
+    })?;
+    let sec: u8 = ss.parse().map_err(|_| {
+        Error::new(ErrorCode::Forg0001, format!("invalid second: {ss:?}"))
+    })?;
+    if h > 23 || m > 59 || sec > 59 {
+        return Err(Error::new(
+            ErrorCode::Forg0001,
+            format!("time out of range: {s:?}"),
+        ));
+    }
+    let fraction = if let Some(fs) = frac_str {
+        if fs.is_empty() || !fs.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Error::new(
+                ErrorCode::Forg0001,
+                format!("invalid fractional seconds: {s:?}"),
+            ));
+        }
+        let mut trimmed = fs.trim_end_matches('0');
+        if trimmed.len() > 9 {
+            trimmed = &trimmed[..9];
+        }
+        if trimmed.is_empty() {
+            None
+        } else {
+            let v: u64 = trimmed.parse().map_err(|_| {
+                Error::new(ErrorCode::Forg0001, "fraction overflow")
+            })?;
+            Some((v, trimmed.len() as u8))
+        }
+    } else {
+        None
+    };
+    Ok((h, m, sec, fraction))
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Converts a Gregorian civil date `(y, m, d)` to days since
+/// 1970-01-01 (Howard Hinnant's algorithm).
+pub(crate) fn days_from_civil(y: i64, m: u8, d: u8) -> i64 {
+    let m = m as i64;
+    let d = d as i64;
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = m + if m > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Converts days since 1970-01-01 back to Gregorian `(y, m, d)`.
+pub(crate) fn civil_from_days(z: i64) -> (i64, u8, u8) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (if m <= 2 { y + 1 } else { y }, m as u8, d as u8)
+}
+
+/// Converts an [`exi::DateTime`] to UTC nanoseconds since Unix epoch.
+pub(crate) fn datetime_to_utc_nanos(dt: &DateTime) -> i128 {
+    let days = if dt.kind == DateTimeKind::Time {
+        0i64
+    } else {
+        days_from_civil(dt.year, dt.month.max(1), dt.day.max(1))
+    };
+    let tz_secs = (dt.tz_minutes.unwrap_or(0) as i128) * 60;
+    let secs = (days as i128) * 86_400
+        + (dt.hour as i128) * 3_600
+        + (dt.minute as i128) * 60
+        + (dt.second as i128)
+        - tz_secs;
+    let frac_ns = match dt.fraction {
+        Some((val, digits)) => {
+            let scale = 9i32 - (digits as i32);
+            if scale >= 0 {
+                (val as i128) * (POW10_U64[scale as usize] as i128)
+            } else {
+                (val as i128) / (POW10_U64[(-scale) as usize] as i128)
+            }
+        }
+        None => 0,
+    };
+    secs * 1_000_000_000 + frac_ns
+}
+
+/// Reconstructs an [`exi::DateTime`] from UTC nanoseconds since Unix
+/// epoch, preserving `kind` and `tz_minutes`.
+pub(crate) fn datetime_from_utc_nanos(
+    kind: DateTimeKind,
+    utc_nanos: i128,
+    tz_minutes: Option<i16>,
+) -> DateTime {
+    let local_nanos = utc_nanos + (tz_minutes.unwrap_or(0) as i128) * 60_000_000_000;
+    let total_secs = local_nanos.div_euclid(1_000_000_000);
+    let rem_nanos = local_nanos.rem_euclid(1_000_000_000) as u64;
+    let days = total_secs.div_euclid(86_400) as i64;
+    let day_secs = total_secs.rem_euclid(86_400) as u64;
+    let (year, month, day) = if kind == DateTimeKind::Time {
+        (0, 1, 1)
+    } else {
+        civil_from_days(days)
+    };
+    let hour = (day_secs / 3_600) as u8;
+    let minute = ((day_secs % 3_600) / 60) as u8;
+    let second = (day_secs % 60) as u8;
+    let fraction = if rem_nanos == 0 || kind == DateTimeKind::Date {
+        None
+    } else {
+        let mut val = rem_nanos;
+        let mut digits = 9u8;
+        while digits > 0 && val % 10 == 0 {
+            val /= 10;
+            digits -= 1;
+        }
+        Some((val, digits))
+    };
+    DateTime {
+        kind,
+        year,
+        month,
+        day,
+        hour: if kind == DateTimeKind::Date { 0 } else { hour },
+        minute: if kind == DateTimeKind::Date { 0 } else { minute },
+        second: if kind == DateTimeKind::Date { 0 } else { second },
+        fraction,
+        tz_minutes,
+    }
+}
+
+/// Adds signed months to a date/dateTime, clamping the day of month.
+pub(crate) fn add_months(dt: &DateTime, delta_months: i64) -> DateTime {
+    let total = dt.year * 12 + (dt.month as i64 - 1) + delta_months;
+    let year = total.div_euclid(12);
+    let month = (total.rem_euclid(12) + 1) as u8;
+    let day = dt.day.min(days_in_month(year, month));
+    DateTime { year, month, day, ..*dt }
 }
 
 /// Converts an EXI base-10 [`Float`] to an IEEE 754 `f64`.

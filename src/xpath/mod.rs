@@ -37,8 +37,10 @@
 
 pub mod ast;
 pub mod eval;
+pub mod json;
 pub mod lexer;
 pub mod parser;
+pub mod regex;
 
 pub use ast::{
     Axis, BinaryOp, Expr, ItemType, LookupKey, NameTest, NodeTest, Occurrence,

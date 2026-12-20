@@ -51,7 +51,7 @@ pub mod tree;
 
 pub use atomic::{
     Atomic, AtomicType, DecimalValue, Duration, DurationKind, Integer,
-    exi_float_to_f64, exi_value_to_f64, f64_to_exi_float,
+    exi_float_to_f64, exi_value_to_f64, f64_to_exi_float, parse_date_time,
 };
 pub use item::{
     DocId, Item, NamespaceNode, Node, Sequence, SequenceIter, XdmArray,
