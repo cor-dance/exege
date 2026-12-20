@@ -222,27 +222,28 @@ fn collect_path_steps<'a>(
             // step: dos }, step: y }`.
             if let Expr::Path { base: inner_base, step: inner_step } =
                 base.as_ref()
-                && matches!(
+            {
+                if matches!(
                     inner_step.as_ref(),
                     Expr::Step(Step {
                         axis: Axis::DescendantOrSelf,
                         test: NodeTest::AnyNode,
                         predicates,
                     }) if predicates.is_empty()
-                )
-            {
-                collect_path_steps(inner_base, rooted, out)?;
-                match step.as_ref() {
-                    Expr::Step(s) => {
-                        validate_pattern_axis(s.axis)?;
-                        out.push((s, true));
-                        return Ok(());
-                    }
-                    _ => {
-                        return Err(Error::new(
-                            ErrorCode::Xtse0340,
-                            "expected step after '//' in pattern",
-                        ));
+                ) {
+                    collect_path_steps(inner_base, rooted, out)?;
+                    match step.as_ref() {
+                        Expr::Step(s) => {
+                            validate_pattern_axis(s.axis)?;
+                            out.push((s, true));
+                            return Ok(());
+                        }
+                        _ => {
+                            return Err(Error::new(
+                                ErrorCode::Xtse0340,
+                                "expected step after '//' in pattern",
+                            ));
+                        }
                     }
                 }
             }
@@ -438,13 +439,13 @@ fn predicates_match(
             Some(h) => pred.evaluate_with_host(&base_ctx, h)?,
             None => pred.evaluate(&base_ctx)?,
         };
-        let keep = if res.len() == 1
-            && let Some(crate::xdm::Item::Atomic(a)) = res.first()
-            && a.atomic_type().is_numeric()
-        {
-            a.to_f64()? == (pos as f64)
-        } else {
-            res.effective_boolean_value()?
+        let keep = match res.first() {
+            Some(crate::xdm::Item::Atomic(a))
+                if res.len() == 1 && a.atomic_type().is_numeric() =>
+            {
+                a.to_f64()? == (pos as f64)
+            }
+            _ => res.effective_boolean_value()?,
         };
         if !keep {
             return Ok(false);

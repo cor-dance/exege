@@ -1074,27 +1074,27 @@ fn eval_call_item(
                     inner.static_ctx = static_ctx.clone();
                     inner.vars = closure_vars.clone();
                     for ((pname, pty), arg) in params.iter().zip(args.iter()) {
-                        if let Some(ty) = pty
-                            && !matches_sequence_type(arg, ty, &inner)?
-                        {
-                            return Err(Error::new(
-                                ErrorCode::Xpty0004,
-                                format!(
-                                    "argument for ${} does not match type",
-                                    pname.as_name().local_name()
-                                ),
-                            ));
+                        if let Some(ty) = pty {
+                            if !matches_sequence_type(arg, ty, &inner)? {
+                                return Err(Error::new(
+                                    ErrorCode::Xpty0004,
+                                    format!(
+                                        "argument for ${} does not match type",
+                                        pname.as_name().local_name()
+                                    ),
+                                ));
+                            }
                         }
                         inner.bind_var(pname.clone(), arg.clone());
                     }
                     let res = eval_expr(body, &inner, host)?;
-                    if let Some(rty) = ret
-                        && !matches_sequence_type(&res, rty, &inner)?
-                    {
-                        return Err(Error::new(
-                            ErrorCode::Xpty0004,
-                            "function return value does not match type",
-                        ));
+                    if let Some(rty) = ret {
+                        if !matches_sequence_type(&res, rty, &inner)? {
+                            return Err(Error::new(
+                                ErrorCode::Xpty0004,
+                                "function return value does not match type",
+                            ));
+                        }
                     }
                     Ok(res)
                 }
@@ -1546,13 +1546,13 @@ fn apply_predicates(
             let pos = idx + 1;
             let pctx = ctx.with_focus(item.clone(), pos, size);
             let res = eval_expr(pred, &pctx, host)?;
-            let keep = if res.len() == 1
-                && let Some(Item::Atomic(a)) = res.first()
-                && a.atomic_type().is_numeric()
-            {
-                a.to_f64()? == (pos as f64)
-            } else {
-                res.effective_boolean_value()?
+            let keep = match res.first() {
+                Some(Item::Atomic(a))
+                    if res.len() == 1 && a.atomic_type().is_numeric() =>
+                {
+                    a.to_f64()? == (pos as f64)
+                }
+                _ => res.effective_boolean_value()?,
             };
             if keep {
                 out.push(item.clone());
@@ -2241,9 +2241,7 @@ fn eval_resolved_call(
         return eval_array_fn(local, vals, ctx, host);
     }
     if uri != FN_NS {
-        if let Some(h) = host
-            && let Some(res) = h.call(qn, vals, ctx)
-        {
+        if let Some(res) = host.and_then(|h| h.call(qn, vals, ctx)) {
             return res;
         }
         return Err(Error::new(
@@ -2796,9 +2794,7 @@ fn eval_resolved_call(
             Ok(items.into_iter().collect())
         }
         _ => {
-            if let Some(h) = host
-                && let Some(res) = h.call(qn, vals, ctx)
-            {
+            if let Some(res) = host.and_then(|h| h.call(qn, vals, ctx)) {
                 return res;
             }
             Err(Error::new(
@@ -3097,10 +3093,10 @@ fn sort_seqs_with_keys(
 
 fn compare_key_vecs(a: &[Atomic], b: &[Atomic]) -> Ordering {
     for (x, y) in a.iter().zip(b.iter()) {
-        if let Ok(Some(ord)) = compare_atomic(x, y, false)
-            && ord != Ordering::Equal
-        {
-            return ord;
+        if let Ok(Some(ord)) = compare_atomic(x, y, false) {
+            if ord != Ordering::Equal {
+                return ord;
+            }
         }
     }
     a.len().cmp(&b.len())

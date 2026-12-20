@@ -416,9 +416,7 @@ impl<'a> Lexer<'a> {
 
     fn read_ncname(&mut self) -> &'a str {
         let start = self.pos;
-        if let Some(c) = self.peek()
-            && is_ncname_start(c)
-        {
+        if self.peek().is_some_and(is_ncname_start) {
             self.bump();
             while let Some(c) = self.peek() {
                 if is_ncname_char(c) {

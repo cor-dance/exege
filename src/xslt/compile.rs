@@ -435,10 +435,8 @@ fn normalize_relative_path(
         ));
     }
     let mut parts: Vec<&str> = Vec::new();
-    if !href.starts_with('/')
-        && let Some(base) = base_uri
-        && let Some((dir, _)) = base.rsplit_once('/')
-    {
+    let base = base_uri.filter(|_| !href.starts_with('/'));
+    if let Some((dir, _)) = base.and_then(|b| b.rsplit_once('/')) {
         for seg in dir.split('/') {
             if seg.is_empty() || seg == "." {
                 continue;
@@ -1062,6 +1060,14 @@ struct CompileState {
     default_xpath_ns: Box<str>,
 }
 
+/// Whether `n` is the XSLT element `local`.
+fn is_xsl_element(n: NodeId, view: &TreeView<'_, '_>, local: &str) -> bool {
+    view.kind(n) == Some(XdmNodeKind::Element)
+        && view
+            .node_name(n)
+            .is_some_and(|q| q.uri() == XSL_NS && q.local_name() == local)
+}
+
 fn update_state(
     el: NodeId,
     view: &TreeView<'_, '_>,
@@ -1231,11 +1237,7 @@ fn compile_template(
     let mut params = Vec::new();
     let mut body = Vec::new();
     for child in view.children(el) {
-        if view.kind(child) == Some(XdmNodeKind::Element)
-            && let Some(cn) = view.node_name(child)
-            && cn.uri() == XSL_NS
-            && cn.local_name() == "param"
-        {
+        if is_xsl_element(child, view, "param") {
             let pst = update_state(child, view, state, true)?;
             let psc = build_static_context(child, view, &pst);
             params.push(compile_param(child, view, &pst, &psc)?);
@@ -1473,11 +1475,7 @@ fn compile_xsl_instr(
             let mut sorts = Vec::new();
             let mut body = Vec::new();
             for child in view.children(el) {
-                if view.kind(child) == Some(XdmNodeKind::Element)
-                    && let Some(cn) = view.node_name(child)
-                    && cn.uri() == XSL_NS
-                    && cn.local_name() == "sort"
-                {
+                if is_xsl_element(child, view, "sort") {
                     let sst = update_state(child, view, &state, true)?;
                     let ssc = build_static_context(child, view, &sst);
                     sorts.push(compile_sort(child, view, &ssc)?);
@@ -1666,11 +1664,7 @@ fn compile_xsl_instr(
             let mut sorts = Vec::new();
             let mut body = Vec::new();
             for child in view.children(el) {
-                if view.kind(child) == Some(XdmNodeKind::Element)
-                    && let Some(cn) = view.node_name(child)
-                    && cn.uri() == XSL_NS
-                    && cn.local_name() == "sort"
-                {
+                if is_xsl_element(child, view, "sort") {
                     let sst = update_state(child, view, &state, true)?;
                     let ssc = build_static_context(child, view, &sst);
                     sorts.push(compile_sort(child, view, &ssc)?);
@@ -1733,11 +1727,7 @@ fn compile_xsl_instr(
             let mut body = Vec::new();
             let mut catches = Vec::new();
             for child in view.children(el) {
-                if view.kind(child) == Some(XdmNodeKind::Element)
-                    && let Some(cn) = view.node_name(child)
-                    && cn.uri() == XSL_NS
-                    && cn.local_name() == "catch"
-                {
+                if is_xsl_element(child, view, "catch") {
                     let cst = update_state(child, view, &state, true)?;
                     let csc = build_static_context(child, view, &cst);
                     let raw_errs = doc
@@ -1896,11 +1886,7 @@ fn compile_function(
     let mut params = Vec::new();
     let mut body = Vec::new();
     for child in view.children(el) {
-        if view.kind(child) == Some(XdmNodeKind::Element)
-            && let Some(cn) = view.node_name(child)
-            && cn.uri() == XSL_NS
-            && cn.local_name() == "param"
-        {
+        if is_xsl_element(child, view, "param") {
             let pst = update_state(child, view, state, true)?;
             let psc = build_static_context(child, view, &pst);
             params.push(compile_param(child, view, &pst, &psc)?);
@@ -1930,9 +1916,8 @@ fn parse_space_name_test(tok: &str) -> Result<NameTest> {
     if let Some(local) = tok.strip_prefix("*:") {
         return Ok(NameTest::LocalWildcard(local.into()));
     }
-    if let Some(rest) = tok.strip_prefix("Q{")
-        && let Some((uri, local)) = rest.split_once('}')
-    {
+    let braced = tok.strip_prefix("Q{").and_then(|r| r.split_once('}'));
+    if let Some((uri, local)) = braced {
         if local == "*" {
             return Ok(NameTest::UriWildcard(uri.into()));
         }

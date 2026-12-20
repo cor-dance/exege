@@ -333,14 +333,15 @@ impl Stylesheet {
         let mut globals: Vec<(OwnedName, Sequence)> = Vec::new();
         let mut key_index: Vec<(OwnedName, Vec<(Atomic, Node)>)> = Vec::new();
         for g in winning_globals {
-            if g.is_param
-                && let Some((_, supplied)) = opts
+            if g.is_param {
+                let supplied = opts
                     .params
                     .iter()
-                    .find(|(k, _)| k.as_name() == g.name.as_name())
-            {
-                globals.push((g.name.clone(), supplied.clone()));
-                continue;
+                    .find(|(k, _)| k.as_name() == g.name.as_name());
+                if let Some((_, supplied)) = supplied {
+                    globals.push((g.name.clone(), supplied.clone()));
+                    continue;
+                }
             }
             let tmp_host = XsltHost {
                 sheet: self,
@@ -834,9 +835,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
             if !tmpl.modes.iter().any(|m| m.matches(mode)) {
                 continue;
             }
-            if let Some(p_lim) = strictly_lower_prec
-                && tmpl.precedence >= p_lim
-            {
+            if strictly_lower_prec.is_some_and(|p| tmpl.precedence >= p) {
                 continue;
             }
             if let Some(default_prio) = pat.matched_priority_with_host(
@@ -1885,9 +1884,8 @@ fn catch_matches(errors: &[Box<str>], code: ErrorCode) -> bool {
         if let Some(local) = p.strip_prefix("err:") {
             return local == "*" || local == code_str;
         }
-        if let Some(rest) = p.strip_prefix("Q{")
-            && let Some((uri, local)) = rest.split_once('}')
-        {
+        let braced = p.strip_prefix("Q{").and_then(|r| r.split_once('}'));
+        if let Some((uri, local)) = braced {
             return (uri == ERR_NS || uri == "*")
                 && (local == "*" || local == code_str);
         }

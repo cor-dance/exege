@@ -394,7 +394,7 @@ impl DecimalValue {
                 "decimal fraction exceeds fraction_digits",
             ));
         }
-        while d.fraction_digits > 0 && d.fraction % 10 == 0 {
+        while d.fraction_digits > 0 && d.fraction.is_multiple_of(10) {
             d.fraction /= 10;
             d.fraction_digits -= 1;
         }
