@@ -1096,3 +1096,156 @@ fn xslt_four_branches_notes_and_extension_calls() {
         "<out><b/>5<a>42</a>ok</out>"
     );
 }
+
+#[test]
+fn stylesheet_space_and_text_constructors() {
+    let strings = pool();
+    let src = Document::parse_xml(&strings, b"<doc/>").unwrap();
+    let style = br#"<xsl:stylesheet version="4.0"
+        xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+        <xsl:template match="/">
+            <out><xsl:if test="true()" xml:space="preserve"><a>  </a><xsl:if test="true()" xml:space="default">   </xsl:if> </xsl:if>
+                <xsl:text select="1,2" separator="|"/>
+                <xsl:text>  <xsl:value-of select="42"/>  </xsl:text>
+            </out>
+        </xsl:template>
+    </xsl:stylesheet>"#;
+    let doc = Document::parse_xml(&strings, style).unwrap();
+    let sheet = Stylesheet::compile(&doc).unwrap();
+    assert_eq!(
+        sheet.transform(&src).unwrap().to_xml().unwrap(),
+        "<out><a>  </a> 1|2  42  </out>"
+    );
+}
+
+#[test]
+fn switch_short_circuits_and_preserves_focus() {
+    let strings = pool();
+    let src = Document::parse_xml(&strings, b"<doc state='ready'/>").unwrap();
+    let style = br#"<xsl:stylesheet version="4.0"
+        xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+        <xsl:template match="/">
+            <out><xsl:switch select="string(doc/@state)">
+                <xsl:when test="('ready','queued')" select="name(doc)"/>
+                <xsl:when test="error()" select="error()"/>
+                <xsl:otherwise select="error()"/>
+            </xsl:switch>
+            <xsl:switch select="3">
+                <xsl:when test="1 to 2" select="error()"/>
+                <xsl:otherwise>!</xsl:otherwise>
+                <xsl:fallback select="error()"/>
+            </xsl:switch></out>
+        </xsl:template>
+    </xsl:stylesheet>"#;
+    let doc = Document::parse_xml(&strings, style).unwrap();
+    let sheet = Stylesheet::compile(&doc).unwrap();
+    assert_eq!(
+        sheet.transform(&src).unwrap().to_xml().unwrap(),
+        "<out>doc!</out>"
+    );
+}
+
+#[test]
+fn attribute_set_ignores_indentation() {
+    let strings = pool();
+    let src = Document::parse_xml(&strings, b"<doc/>").unwrap();
+    let style = br#"<xsl:stylesheet version="4.0"
+        xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+        <xsl:attribute-set name="a" xml:space="preserve">
+            <xsl:attribute name="id">1</xsl:attribute>
+        </xsl:attribute-set>
+        <xsl:template match="/"><out xsl:use-attribute-sets="a"/></xsl:template>
+    </xsl:stylesheet>"#;
+    let doc = Document::parse_xml(&strings, style).unwrap();
+    let sheet = Stylesheet::compile(&doc).unwrap();
+    assert_eq!(
+        sheet.transform(&src).unwrap().to_xml().unwrap(),
+        r#"<out id="1"/>"#
+    );
+}
+
+#[test]
+fn typed_sequence_constructors() {
+    let strings = pool();
+    let src = Document::parse_xml(&strings, b"<doc/>").unwrap();
+    let style = br#"<xsl:stylesheet version="4.0"
+        xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+        <xsl:variable name="numbers" as="item()*">
+            <xsl:for-each select="1 to 3"><xsl:sequence select=". * 2"/></xsl:for-each>
+        </xsl:variable>
+        <xsl:template match="/">
+            <xsl:variable name="empty" as="item()*">
+                <xsl:switch select="1">
+                    <xsl:when test="1" select="()"/>
+                    <xsl:otherwise select="error()"/>
+                </xsl:switch>
+            </xsl:variable>
+            <out count="{count($empty)}" n="{sum($numbers)}">
+                <xsl:call-template name="show">
+                    <xsl:with-param name="nodes" as="element()*"><a/><b/><c/></xsl:with-param>
+                </xsl:call-template>
+            </out>
+        </xsl:template>
+        <xsl:template name="show">
+            <xsl:param name="nodes" as="element()*"/>
+            <xsl:for-each select="$nodes"><xsl:value-of select="name()"/></xsl:for-each>
+        </xsl:template>
+    </xsl:stylesheet>"#;
+    let doc = Document::parse_xml(&strings, style).unwrap();
+    let sheet = Stylesheet::compile(&doc).unwrap();
+    assert_eq!(
+        sheet.transform(&src).unwrap().to_xml().unwrap(),
+        r#"<out count="0" n="12">abc</out>"#
+    );
+}
+
+#[test]
+fn function_returns_detached_nodes() {
+    let strings = pool();
+    let src = Document::parse_xml(&strings, b"<doc/>").unwrap();
+    let style = br#"<xsl:stylesheet version="4.0" xmlns:f="urn:f"
+        exclude-result-prefixes="f" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+        <xsl:function name="f:make">
+            <a><child/></a><xsl:text/><xsl:value-of select="1, 2"/>
+        </xsl:function>
+        <xsl:template match="/">
+            <xsl:variable name="v" select="f:make()"/>
+            <out nodes="{count($v)}" parents="{count($v/..)}"
+                 texts="{count($v[self::text()])}"><xsl:copy-of select="$v"/></out>
+        </xsl:template>
+    </xsl:stylesheet>"#;
+    let doc = Document::parse_xml(&strings, style).unwrap();
+    let sheet = Stylesheet::compile(&doc).unwrap();
+    assert_eq!(
+        sheet.transform(&src).unwrap().to_xml().unwrap(),
+        r#"<out nodes="3" parents="0" texts="2"><a><child/></a>1 2</out>"#
+    );
+}
+
+#[test]
+fn temporary_nodes_are_atomized_for_atomic_variables() {
+    let strings = pool();
+    let src = Document::parse_xml(&strings, b"<doc/>").unwrap();
+    let style = br#"<xsl:stylesheet version="4.0" exclude-result-prefixes="xs"
+        xmlns:xs="http://www.w3.org/2001/XMLSchema"
+        xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+        <xsl:template match="/">
+            <xsl:variable name="v" as="xs:integer*">
+                <a>20</a><xsl:text>22</xsl:text>
+            </xsl:variable>
+            <xsl:variable name="s" as="xs:string">
+                <xsl:apply-templates select="doc"/>
+            </xsl:variable>
+            <out n="{sum($v)}" empty-string="{$s instance of xs:string}">
+                <xsl:copy select="doc"><xsl:value-of select="$v"/></xsl:copy>
+            </out>
+        </xsl:template>
+        <xsl:template match="doc"><xsl:value-of select="''"/></xsl:template>
+    </xsl:stylesheet>"#;
+    let doc = Document::parse_xml(&strings, style).unwrap();
+    let sheet = Stylesheet::compile(&doc).unwrap();
+    assert_eq!(
+        sheet.transform(&src).unwrap().to_xml().unwrap(),
+        r#"<out n="42" empty-string="true"><doc>20 22</doc></out>"#
+    );
+}

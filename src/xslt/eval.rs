@@ -470,6 +470,7 @@ impl Stylesheet {
                 has_child: false,
             }],
             simple_content: false,
+            sequence_root: false,
             node_count: 0,
             max_nodes: opts.max_output_nodes,
         };
@@ -889,6 +890,7 @@ struct ResultBuilder<'r, 'g> {
     dst: &'r mut Document<'g>,
     stack: Vec<Frame>,
     simple_content: bool,
+    sequence_root: bool,
     node_count: usize,
     max_nodes: usize,
 }
@@ -944,7 +946,9 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
     }
 
     fn emit_text(&mut self, text: &str) -> Result<()> {
-        if text.is_empty() {
+        // Empty text nodes survive in sequences until tree
+        // construction.
+        if text.is_empty() && !(self.sequence_root && self.stack.len() == 1) {
             return Ok(());
         }
         let (parent_id, is_doc) = {
@@ -2062,6 +2066,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                             has_child: false,
                         }],
                         simple_content: false,
+                        sequence_root: false,
                         node_count: 0,
                         max_nodes: rem_nodes,
                     };
@@ -2255,6 +2260,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                             has_child: false,
                         }],
                         simple_content: false,
+                        sequence_root: false,
                         node_count: 0,
                         max_nodes: rem,
                     };
@@ -2449,6 +2455,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                 has_child: false,
             }],
             simple_content: true,
+            sequence_root: false,
             node_count: 0,
             max_nodes: self.host.max_output_nodes,
         };
@@ -2682,6 +2689,11 @@ fn eval_seq_body<'d, 'g>(
     host: &XsltHost<'_, 'd, 'g>,
 ) -> Result<Sequence> {
     let mut out = Sequence::empty();
+    let text_node = |text: &str, ctx: &DynamicContext<'d, 'g>| {
+        let mut doc = Document::new(host.source.strings());
+        let id = doc.new_text(text);
+        Item::Node(Node::dom(ctx.docs().add_created(doc), id))
+    };
     let mut empty = None;
     for instr in body {
         match instr {
@@ -2727,18 +2739,23 @@ fn eval_seq_body<'d, 'g>(
                     )?
                 } else {
                     let s = eval_seq_body(body, &mut ictx.clone(), host)?;
-                    join_seq(&s, "", &ictx)?
+                    let sep = match separator {
+                        Some(avt) => avt.evaluate_with_host(&ictx, host)?,
+                        None => String::new(),
+                    };
+                    join_seq(&s, &sep, &ictx)?
                 };
-                out.push(Item::from(Atomic::string(&text)));
+                out.push(text_node(&text, ctx));
             }
             Instruction::LiteralText(t) => {
-                out.push(Item::from(Atomic::string(t)));
+                out.push(text_node(t, ctx));
             }
             Instruction::TextTemplate { template, static_ctx } => {
                 let ictx = ctx.clone().with_static(static_ctx.clone());
-                out.push(Item::from(Atomic::string(
+                out.push(text_node(
                     &template.evaluate_with_host(&ictx, host)?,
-                )));
+                    ctx,
+                ));
             }
             Instruction::If { test, body, static_ctx } => {
                 let ictx = ctx.clone().with_static(static_ctx.clone());
@@ -2806,6 +2823,7 @@ fn eval_seq_body<'d, 'g>(
                         has_child: false,
                     }],
                     simple_content: false,
+                    sequence_root: true,
                     node_count: 0,
                     max_nodes: host.max_output_nodes,
                 };
@@ -2824,9 +2842,20 @@ fn eval_seq_body<'d, 'g>(
                     &[],
                     &mut tmp_builder,
                 )?;
-                let text = tmp_doc.content(wrapper);
-                if !text.is_empty() {
-                    out.push(Item::from(Atomic::string(&text)));
+                // The construction wrapper is never part of the XDM
+                // result.
+                let nodes: Vec<_> = tmp_doc
+                    .attributes(wrapper)
+                    .chain(tmp_doc.children(wrapper))
+                    .collect();
+                if !nodes.is_empty() {
+                    for &node in &nodes {
+                        tmp_doc.unlink(node);
+                    }
+                    let doc = ctx.docs().add_created(tmp_doc);
+                    for node in nodes {
+                        out.push(Item::Node(Node::dom(doc, node)));
+                    }
                 }
             }
         }
@@ -2843,6 +2872,29 @@ fn eval_var_value<'d, 'g>(
 ) -> Result<Sequence> {
     match value {
         VarValue::Select(expr) => expr.evaluate_with_host(ctx, host),
+        VarValue::Sequence(body, atomic) => {
+            let seq = eval_seq_body(body, &mut ctx.clone(), host)?;
+            let Some(name) = atomic else { return Ok(seq) };
+            let cast = Expr::CastAs {
+                expr: Box::new(Expr::ContextItem),
+                ty: crate::xpath::SingleType {
+                    name: name.clone(),
+                    optional: false,
+                },
+            };
+            let mut out = Sequence::empty();
+            for a in ctx.docs().atomize_sequence(&seq, ctx.atomization())? {
+                if name.local() != "anyAtomicType"
+                    && a.atomic_type() == crate::xdm::AtomicType::UntypedAtomic
+                {
+                    let focus = ctx.with_focus(Item::from(a), 1, 1);
+                    out = out.concat(cast.evaluate_with_host(&focus, host)?);
+                } else {
+                    out.push(Item::from(a));
+                }
+            }
+            Ok(out)
+        }
         VarValue::Body(body) => {
             if body_is_sequence(body) {
                 let mut sctx = ctx.clone();
@@ -2862,6 +2914,7 @@ fn eval_var_value<'d, 'g>(
                         has_child: false,
                     }],
                     simple_content: false,
+                    sequence_root: false,
                     node_count: 0,
                     max_nodes: host.max_output_nodes,
                 };

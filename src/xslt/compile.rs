@@ -21,7 +21,7 @@ use exi::OwnedName;
 use exi::dom::{Document, NodeId};
 
 use crate::xdm::{TreeView, XdmNodeKind};
-use crate::xpath::{Expr, NameTest, QNameRef, StaticContext, parse};
+use crate::xpath::{BinaryOp, Expr, NameTest, QNameRef, StaticContext, parse};
 use crate::xslt::avt::ValueTemplate;
 use crate::xslt::pattern::Pattern;
 use crate::{Error, ErrorCode, Result};
@@ -77,6 +77,7 @@ pub struct SortKey {
 pub enum VarValue {
     Select(Expr),
     Body(Vec<Instruction>),
+    Sequence(Vec<Instruction>, Option<QNameRef>),
 }
 
 /// A compiled `<xsl:param>` or `<xsl:with-param>`.
@@ -1884,6 +1885,24 @@ fn compile_template(
     })
 }
 
+fn sequence_value(
+    body: Vec<Instruction>,
+    ty: &str,
+    sc: &StaticContext,
+) -> VarValue {
+    let ty = ty.trim().trim_end_matches(['?', '*', '+']).trim_end();
+    let expanded =
+        ty.strip_prefix("Q{").and_then(|t| t.split_once('}')).or_else(|| {
+            let (prefix, local) = ty.split_once(':')?;
+            Some((sc.namespace_uri(prefix)?, local))
+        });
+    let atomic = expanded.and_then(|(uri, local)| {
+        (uri == "http://www.w3.org/2001/XMLSchema")
+            .then(|| QNameRef::Braced { uri: uri.into(), local: local.into() })
+    });
+    VarValue::Sequence(body, atomic)
+}
+
 fn compile_var(
     el: NodeId,
     view: &TreeView<'_, '_>,
@@ -1897,9 +1916,14 @@ fn compile_var(
     let name = resolve_attr_qname(&raw_name, el, view)?;
     let value = match doc.attribute(el, "select") {
         Some(sel) => VarValue::Select(parse(&sel)?),
-        None => VarValue::Body(compile_body(el, view, state)?),
+        None => {
+            let body = compile_body(el, view, state)?;
+            match doc.attribute(el, "as") {
+                Some(ty) => sequence_value(body, &ty, sc),
+                None => VarValue::Body(body),
+            }
+        }
     };
-    let _ = sc;
     Ok((name, value))
 }
 
@@ -1918,7 +1942,13 @@ fn compile_param(
         Some(sel) => Some(VarValue::Select(parse(&sel)?)),
         None => {
             let body = compile_body(el, view, state)?;
-            if body.is_empty() { None } else { Some(VarValue::Body(body)) }
+            if body.is_empty() {
+                None
+            } else if let Some(ty) = doc.attribute(el, "as") {
+                Some(sequence_value(body, &ty, sc))
+            } else {
+                Some(VarValue::Body(body))
+            }
         }
     };
     let tunnel = match doc.attribute(el, "tunnel") {
@@ -1957,13 +1987,34 @@ fn compile_body(
     Ok(out)
 }
 
+fn preserve_space(mut el: NodeId, view: &TreeView<'_, '_>) -> bool {
+    const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+    if is_xsl_element(el, view, "attribute-set") {
+        return false;
+    }
+    if is_xsl_element(el, view, "text") {
+        return true;
+    }
+    loop {
+        match view.document().attribute(el, (XML_NS, "space")).as_deref() {
+            Some("preserve") => return true,
+            Some("default") => return false,
+            _ => {}
+        }
+        let Some(parent) = view.parent(el) else { return false };
+        el = parent;
+    }
+}
+
 fn compile_text(
     text: String,
     parent: NodeId,
     view: &TreeView<'_, '_>,
     state: &CompileState,
 ) -> Result<Option<Instruction>> {
-    if text.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')) {
+    if text.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        && !preserve_space(parent, view)
+    {
         return Ok(None);
     }
     if state.expand_text {
@@ -2174,23 +2225,7 @@ fn compile_xsl_instr(
     let sc = build_static_context(el, view, &state);
 
     let instr = match local {
-        "text" => {
-            let mut text = String::new();
-            for child in view.children(el) {
-                if view.kind(child) == Some(XdmNodeKind::Text) {
-                    text.push_str(&view.string_value(child));
-                }
-            }
-            if state.expand_text {
-                Instruction::TextTemplate {
-                    template: ValueTemplate::parse(&text)?,
-                    static_ctx: sc,
-                }
-            } else {
-                Instruction::LiteralText(text.into_boxed_str())
-            }
-        }
-        "value-of" => {
+        "text" | "value-of" => {
             let select =
                 doc.attribute(el, "select").map(|s| parse(&s)).transpose()?;
             let separator = doc
@@ -2202,6 +2237,17 @@ fn compile_xsl_instr(
             } else {
                 Vec::new()
             };
+            if local == "text"
+                && select.is_none()
+                && body.len() == 1
+                && matches!(
+                    body[0],
+                    Instruction::LiteralText(_)
+                        | Instruction::TextTemplate { .. }
+                )
+            {
+                return Ok(body.into_iter().next());
+            }
             Instruction::ValueOf { select, body, separator, static_ctx: sc }
         }
         "apply-templates" => {
@@ -2279,9 +2325,24 @@ fn compile_xsl_instr(
                 Instruction::If { test, body, static_ctx: sc }
             }
         }
-        "choose" => {
+        "choose" | "switch" => {
+            // Bind once in a nested scope. The internal name cannot
+            // occur as a variable name in a stylesheet.
+            const KEY: &str = "#switch";
+            let selector = if local == "switch" {
+                let raw = doc.attribute(el, "select").ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Xtse0010,
+                        "xsl:switch missing 'select'",
+                    )
+                })?;
+                Some(parse(&raw)?)
+            } else {
+                None
+            };
+            let mut fallback = false;
             let mut when = Vec::new();
-            let mut otherwise = Vec::new();
+            let mut otherwise = None;
             for child in view.children(el) {
                 if view.kind(child) != Some(XdmNodeKind::Element) {
                     continue;
@@ -2289,8 +2350,20 @@ fn compile_xsl_instr(
                 let Some(cn) = view.node_name(child) else {
                     continue;
                 };
-                if cn.uri() != XSL_NS {
+                if is_xsl_element(child, view, "note") {
                     continue;
+                }
+                if selector.is_some()
+                    && is_xsl_element(child, view, "fallback")
+                {
+                    fallback = true;
+                    continue;
+                }
+                if fallback || otherwise.is_some() || cn.uri() != XSL_NS {
+                    return Err(Error::new(
+                        ErrorCode::Xtse0010,
+                        format!("misplaced child of xsl:{local}"),
+                    ));
                 }
                 let cst = update_state(child, view, &state, true)?;
                 let csc = build_static_context(child, view, &cst);
@@ -2303,27 +2376,61 @@ fn compile_xsl_instr(
                                     "xsl:when missing 'test'",
                                 )
                             })?;
+                        let test = parse(&raw)?;
+                        let test = if selector.is_some() {
+                            Expr::Binary {
+                                op: BinaryOp::GenEq,
+                                left: Box::new(Expr::VarRef(
+                                    QNameRef::unprefixed(KEY),
+                                )),
+                                right: Box::new(test),
+                            }
+                        } else {
+                            test
+                        };
                         when.push((
-                            parse(&raw)?,
+                            test,
                             compile_branch(child, "select", view, &cst, &csc)?,
                             csc,
                         ));
                     }
                     "otherwise" => {
-                        otherwise =
-                            compile_branch(child, "select", view, &cst, &csc)?;
+                        otherwise = Some(compile_branch(
+                            child, "select", view, &cst, &csc,
+                        )?);
                     }
                     other => {
                         return Err(Error::new(
                             ErrorCode::Xtse0010,
                             format!(
-                                "unexpected xsl:{other} inside xsl:choose"
+                                "unexpected xsl:{other} inside xsl:{local}"
                             ),
                         ));
                     }
                 }
             }
-            Instruction::Choose { when, otherwise }
+            if when.is_empty() {
+                return Err(Error::new(
+                    ErrorCode::Xtse0010,
+                    format!("xsl:{local} requires xsl:when"),
+                ));
+            }
+            let choose = Instruction::Choose {
+                when,
+                otherwise: otherwise.unwrap_or_default(),
+            };
+            if let Some(select) = selector {
+                Instruction::SequenceBody(vec![
+                    Instruction::Variable {
+                        name: OwnedName::new("", KEY),
+                        value: VarValue::Select(select),
+                        static_ctx: sc,
+                    },
+                    choose,
+                ])
+            } else {
+                choose
+            }
         }
         "variable" => {
             let (name, value) = compile_var(el, view, &state, &sc)?;
@@ -2335,9 +2442,18 @@ fn compile_xsl_instr(
                 el,
                 view,
             )?;
-            Instruction::Copy {
+            let copy = Instruction::Copy {
                 use_attribute_sets,
                 body: compile_body(el, view, &state)?,
+            };
+            match doc.attribute(el, "select") {
+                Some(raw) => Instruction::ForEach {
+                    select: parse(&raw)?,
+                    sorts: Vec::new(),
+                    body: vec![copy],
+                    static_ctx: sc,
+                },
+                None => copy,
             }
         }
         "copy-of" => {
