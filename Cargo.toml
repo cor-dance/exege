@@ -1,6 +1,6 @@
 [package]
 name = "exege"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.87"
 license = "MIT OR Apache-2.0"
@@ -19,10 +19,10 @@ crate-type = ["rlib"]
 
 [dependencies]
 unicode-normalization = { version = "0.1.26", default-features = false }
-exi = { version = "0.1.0", path = "../exi", default-features = false, features = ["dom"] }
+exi = { version = "0.2.0", path = "../exi", default-features = false, features = ["dom"] }
 
 [dev-dependencies]
-exi = { version = "0.1.0", path = "../exi", default-features = false, features = ["dom", "xml"] }
+exi = { version = "0.2.0", path = "../exi", default-features = false, features = ["dom", "xml"] }
 
 [features]
 default = ["std", "xml", "xslt"]
