@@ -200,7 +200,10 @@ impl Params {
     fn from_map(map: &XdmMap) -> Result<Self> {
         let mut p = Params::default();
         for (key, value) in map.entries() {
-            let Atomic::String(name) = key else { continue };
+            let (Atomic::String(name) | Atomic::DerivedString(name, _)) = key
+            else {
+                continue;
+            };
             let Some(k) = kind(name) else { continue };
             let val = map_value(name, k, value)?;
             p.apply(name, val);
@@ -323,9 +326,10 @@ fn map_value(name: &str, k: Kind, value: &Sequence) -> Result<Val> {
         }
     };
     let text = |a: Atomic| match a {
-        Atomic::String(s) | Atomic::UntypedAtomic(s) | Atomic::AnyUri(s) => {
-            Ok(s.to_string())
-        }
+        Atomic::String(s)
+        | Atomic::DerivedString(s, _)
+        | Atomic::UntypedAtomic(s)
+        | Atomic::AnyUri(s) => Ok(s.to_string()),
         _ => Err(wrong()),
     };
     Ok(match k {
@@ -382,6 +386,7 @@ fn map_value(name: &str, k: Kind, value: &Sequence) -> Result<Val> {
             for (key, v) in map.entries() {
                 let key = match key {
                     Atomic::String(s)
+                    | Atomic::DerivedString(s, _)
                     | Atomic::UntypedAtomic(s)
                     | Atomic::AnyUri(s) => s.to_string(),
                     _ => return Err(wrong()),
@@ -1078,7 +1083,7 @@ impl Writer<'_, '_, '_, '_> {
                 self.out.push_str(&text);
             }
             Item::Atomic(a) => match a {
-                Atomic::String(s) => {
+                Atomic::String(s) | Atomic::DerivedString(s, _) => {
                     self.out.push('"');
                     self.out.push_str(&s.replace('"', "\"\""));
                     self.out.push('"');

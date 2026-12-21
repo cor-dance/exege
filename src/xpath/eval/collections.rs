@@ -52,11 +52,11 @@ fn merge(maps: &Sequence, options: Option<&Sequence>) -> Result<Sequence> {
     if let Some(opts) = options {
         if let Some(v) = single_map(opts)?.get(&Atomic::string("duplicates")) {
             rule = match v.first().and_then(Item::as_atomic) {
-                Some(Atomic::String(s) | Atomic::UntypedAtomic(s))
-                    if v.len() == 1 =>
-                {
-                    s.to_string()
-                }
+                Some(
+                    Atomic::String(s)
+                    | Atomic::DerivedString(s, _)
+                    | Atomic::UntypedAtomic(s),
+                ) if v.len() == 1 => s.to_string(),
                 _ => {
                     return Err(Error::new(
                         ErrorCode::Xpty0004,

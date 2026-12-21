@@ -395,6 +395,7 @@ pub(in crate::xpath::eval) fn format_number(
     };
     let picture = match single_atomic(&args[1], ctx)? {
         a @ (Atomic::String(_)
+        | Atomic::DerivedString(_, _)
         | Atomic::UntypedAtomic(_)
         | Atomic::AnyUri(_)) => a.to_xpath_string(),
         _ => {

@@ -325,9 +325,10 @@ fn key_hash(key: &Atomic) -> u64 {
         h
     };
     match key {
-        Atomic::String(s) | Atomic::UntypedAtomic(s) | Atomic::AnyUri(s) => {
-            fnv(1, s.as_bytes())
-        }
+        Atomic::String(s)
+        | Atomic::DerivedString(s, _)
+        | Atomic::UntypedAtomic(s)
+        | Atomic::AnyUri(s) => fnv(1, s.as_bytes()),
         Atomic::Boolean(b) => fnv(2, &[u8::from(*b)]),
         Atomic::QName(q) => {
             let q = q.as_name();
@@ -347,7 +348,7 @@ fn key_hash(key: &Atomic) -> u64 {
         // Every duration subtype compares by value, so they share one
         // hash, and so do the date and time types and the binaries.
         Atomic::Duration(_) => fnv(6, &[]),
-        k => fnv(7, &[k.atomic_type() as u8]),
+        k => fnv(7, k.atomic_type().local_name().as_bytes()),
     }
 }
 

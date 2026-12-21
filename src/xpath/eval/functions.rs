@@ -9,7 +9,41 @@ pub(super) fn named(
     let f = XdmFunction::new(
         Some(name.clone()),
         arity,
-        Callable::Named { name, arity, static_ctx: ctx.static_ctx.clone() },
+        Callable::Named {
+            focus: if name.as_name().uri() == FN_NS
+                && matches!(
+                    (name.as_name().local_name(), arity),
+                    ("lang", 1)
+                        | (
+                            "position"
+                                | "last"
+                                | "name"
+                                | "local-name"
+                                | "namespace-uri"
+                                | "root"
+                                | "string"
+                                | "string-length"
+                                | "normalize-space"
+                                | "number"
+                                | "data"
+                                | "base-uri"
+                                | "node-name"
+                                | "path"
+                                | "has-children"
+                                | "generate-id",
+                            0
+                        )
+                ) {
+                ctx.context_item
+                    .clone()
+                    .map(|item| (item, ctx.position, ctx.size))
+            } else {
+                None
+            },
+            name,
+            arity,
+            static_ctx: ctx.static_ctx.clone(),
+        },
     );
     Sequence::one(Item::Function(f))
 }

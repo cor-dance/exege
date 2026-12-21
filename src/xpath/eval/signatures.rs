@@ -11,7 +11,7 @@ fn allows_empty(t: &SequenceType) -> bool {
     )
 }
 
-fn atomic_subtype(a: &str, b: &str) -> bool {
+pub(super) fn atomic_subtype(a: &str, b: &str) -> bool {
     if a == b || b == "anyAtomicType" {
         return true;
     }

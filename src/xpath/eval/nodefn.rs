@@ -412,6 +412,12 @@ fn parse_xml(
         })?;
         format!("<fragment>{body}</fragment>")
     } else {
+        // fn:parse-xml receives Unicode. The bytes passed to exi are
+        // UTF-8 regardless of the original declaration.
+        let mut text = text;
+        if let Some(range) = encoding_range(&text) {
+            text.replace_range(range, "UTF-8");
+        }
         text
     };
     let strings = ctx.docs.strings().ok_or_else(|| {
@@ -421,11 +427,7 @@ fn parse_xml(
         Error::new(ErrorCode::Fodc0006, format!("not well-formed XML: {e}"))
     })?;
     let node = doc.document_node();
-    let id = if fragment {
-        ctx.docs.add_fragment(doc)
-    } else {
-        ctx.docs.add_created(doc)
-    };
+    let id = ctx.docs.store_created(doc, fragment, ctx.static_ctx.base_uri());
     Ok(Sequence::from(Node::dom(id, node)))
 }
 
@@ -457,14 +459,32 @@ fn fragment_body(text: &str) -> Option<&str> {
         rest = tail.trim_start_matches(space);
     }
     let (encoding, tail) = field(rest, "encoding")?;
-    if !encoding.starts_with(|c: char| c.is_ascii_alphabetic())
-        || !encoding.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
-        })
-    {
+    if !valid_encoding(encoding) {
         return None;
     }
     tail.trim_start_matches(space).strip_prefix("?>")
+}
+
+#[cfg(feature = "xml")]
+pub(super) fn encoding_range(text: &str) -> Option<core::ops::Range<usize>> {
+    let ws = [' ', '\t', '\r', '\n'];
+    let (decl, _) = text.split_once("?>")?;
+    let body = decl.strip_prefix("<?xml")?.strip_prefix(ws)?;
+    let (_, tail) = body.split_once("encoding")?;
+    let value =
+        tail.trim_start_matches(ws).strip_prefix('=')?.trim_start_matches(ws);
+    let quote = value.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+    let (enc, _) = value[1..].split_once(quote)?;
+    let start = decl.len() - value.len() + 1;
+    valid_encoding(enc).then_some(start..start + enc.len())
+}
+
+#[cfg(feature = "xml")]
+fn valid_encoding(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_alphabetic())
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+        })
 }
 
 fn resolve_qname(
@@ -515,6 +535,7 @@ fn ids(
     for atom in ctx.docs.atomize_sequence(&vals[0], ctx.atomization)? {
         let raw = match atom {
             Atomic::String(s)
+            | Atomic::DerivedString(s, _)
             | Atomic::UntypedAtomic(s)
             | Atomic::AnyUri(s) => s,
             _ => {

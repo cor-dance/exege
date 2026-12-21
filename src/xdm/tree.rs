@@ -107,6 +107,7 @@ pub enum AtomizationMode {
 /// ```
 #[derive(Copy, Clone)]
 pub struct TreeView<'d, 'g> {
+    pub(crate) base_uri: Option<&'d str>,
     doc: &'d Document<'g>,
     doc_id: DocId,
     fragment: bool,
@@ -140,7 +141,7 @@ impl<'d, 'g> TreeView<'d, 'g> {
     /// # Ok::<(), exi::Error>(())
     /// ```
     pub fn with_doc_id(doc: &'d Document<'g>, doc_id: DocId) -> Self {
-        TreeView { doc, doc_id, fragment: false }
+        TreeView { doc, doc_id, fragment: false, base_uri: doc.url() }
     }
 
     /// Returns the underlying [`exi::dom::Document`].
@@ -562,7 +563,18 @@ impl<'d, 'g> TreeView<'d, 'g> {
     /// ```
     pub fn string_value(&self, id: NodeId) -> String {
         if self.doc.kind(id) != NodeKind::Text {
-            return self.doc.content(id);
+            let value = self.doc.content(id);
+            // xml:id §4 applies ID whitespace normalization even on
+            // untyped documents.
+            if self.doc.kind(id) == NodeKind::Attribute
+                && self.doc.name(id).is_some_and(|q| q.is(XML_NS, "id"))
+            {
+                return value
+                    .split_ascii_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+            }
+            return value;
         }
         let (first, last) = self.text_run_bounds(id);
         let mut out = String::new();
@@ -1102,6 +1114,7 @@ struct Created<'g> {
 }
 
 struct CreatedDoc<'g> {
+    base_uri: Option<Box<str>>,
     doc: Document<'g>,
     fragment: bool,
 }
@@ -1319,19 +1332,30 @@ impl<'d, 'g> DocSet<'d, 'g> {
     /// # Ok::<(), exi::Error>(())
     /// ```
     pub fn add_created(&self, doc: Document<'g>) -> DocId {
-        self.store_created(doc, false)
+        self.store_created(doc, false, None)
     }
 
-    #[cfg(any(feature = "xml", feature = "xslt"))]
+    #[cfg(feature = "xslt")]
     pub(crate) fn add_fragment(&self, doc: Document<'g>) -> DocId {
-        self.store_created(doc, true)
+        self.store_created(doc, true, None)
     }
 
-    fn store_created(&self, doc: Document<'g>, fragment: bool) -> DocId {
+    // Parsed documents inherit the static base without acquiring a
+    // document URI or becoming a cache entry for fn:doc.
+    pub(crate) fn store_created(
+        &self,
+        doc: Document<'g>,
+        fragment: bool,
+        base: Option<&str>,
+    ) -> DocId {
         let index = self.created.len.get();
         self.created.len.set(index + 1);
         let cell = self.created.cell(index, true).unwrap();
-        let _ = cell.set(CreatedDoc { doc, fragment });
+        let _ = cell.set(CreatedDoc {
+            doc,
+            fragment,
+            base_uri: base.map(Box::from),
+        });
         DocId(CREATED_BASE + index as u32)
     }
 
@@ -1355,6 +1379,10 @@ impl<'d, 'g> DocSet<'d, 'g> {
                 doc: &entry.doc,
                 doc_id: id,
                 fragment: entry.fragment,
+                base_uri: entry
+                    .base_uri
+                    .as_deref()
+                    .or_else(|| entry.doc.url()),
             });
         }
         self.get_doc(id).map(|doc| TreeView::with_doc_id(doc, id))

@@ -51,7 +51,12 @@ fn internal(local: &str, arity: usize, state: u64) -> Item {
     let target = Item::Function(XdmFunction::new(
         Some(name.clone()),
         arity,
-        Callable::Named { name, arity, static_ctx: StaticContext::new() },
+        Callable::Named {
+            name,
+            arity,
+            static_ctx: StaticContext::new(),
+            focus: None,
+        },
     ));
     let mut bound = vec![Some(Sequence::from(Atomic::integer(state as i64)))];
     bound.resize(arity, None);

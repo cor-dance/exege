@@ -71,7 +71,10 @@ fn environment(
             // Untyped results match it without importing it.
             "schema" if attr(child, "uri").as_deref() == Some(FN_NS) => (),
             "resource" => env.resources.push((
-                attr(child, "uri").unwrap_or_default(),
+                match attr(child, "uri").unwrap_or_default() {
+                    u if !u.contains(':') => file_url(&base.join(u)),
+                    u => u,
+                },
                 base.join(attr(child, "file").unwrap_or_default()),
                 attr(child, "encoding"),
             )),
@@ -146,10 +149,9 @@ fn named_envs(doc: &Document<'_>, base: &Path) -> Envs {
         .collect()
 }
 
-/// Text resources: the environment's, then files next to the test set.
+/// Catalog resources and resolved file URLs.
 struct Files {
     resources: Vec<(String, PathBuf, Option<String>)>,
-    base: PathBuf,
 }
 
 impl TextResolver for Files {
@@ -162,7 +164,6 @@ impl TextResolver for Files {
         let (path, declared) =
             match self.resources.iter().find(|(u, _, _)| u == uri) {
                 Some((_, path, enc)) => (path.clone(), enc.clone()),
-                None if !uri.contains(':') => (self.base.join(uri), None),
                 None if uri.starts_with("file://") => {
                     (PathBuf::from(&uri["file://".len()..]), None)
                 }
@@ -476,20 +477,26 @@ fn run_case(
     }
     let mut docs = DocSet::new().with_strings(strings);
     let ids: Vec<_> = sources.iter().map(|(_, d)| docs.add(d)).collect();
-    let mut ctx =
-        DynamicContext::new(docs).with_text_resolver(Rc::new(Files {
+    // The catalog constructs a one-MiB environment variable name
+    // from a range. Keep the library default unchanged.
+    let mut ctx = DynamicContext::new(docs)
+        .with_max_sequence_len(1 << 20)
+        .with_text_resolver(Rc::new(Files {
             resources: env.resources.clone(),
-            base: base.into(),
         }));
     let mut sc = ctx.static_context().clone();
     match &env.static_base {
         Some(uri) => sc.set_base_uri(uri.as_deref()),
         None => sc.set_base_uri(Some(&file_url(&base.join("_")))),
     }
-    ctx = ctx.with_static(sc);
     for (prefix, uri) in &env.namespaces {
-        ctx.bind_namespace(prefix, uri);
+        if prefix.is_empty() {
+            sc.set_default_element_namespace(uri);
+        } else {
+            sc.bind_namespace(prefix, uri);
+        }
     }
+    ctx = ctx.with_static(sc);
     for ((role, d), id) in sources.iter().zip(ids) {
         let node = Item::from(Node::dom(id, d.document_node()));
         match role.strip_prefix('$') {

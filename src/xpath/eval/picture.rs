@@ -133,6 +133,96 @@ fn letters(mut n: u64, roman: bool) -> String {
     s
 }
 
+fn english(n: u64, ordinal: bool) -> String {
+    const SMALL: [&str; 20] = [
+        "zero",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+        "fourteen",
+        "fifteen",
+        "sixteen",
+        "seventeen",
+        "eighteen",
+        "nineteen",
+    ];
+    const ORDINAL: [&str; 20] = [
+        "zeroth",
+        "first",
+        "second",
+        "third",
+        "fourth",
+        "fifth",
+        "sixth",
+        "seventh",
+        "eighth",
+        "ninth",
+        "tenth",
+        "eleventh",
+        "twelfth",
+        "thirteenth",
+        "fourteenth",
+        "fifteenth",
+        "sixteenth",
+        "seventeenth",
+        "eighteenth",
+        "nineteenth",
+    ];
+    const TENS: [&str; 10] = [
+        "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy",
+        "eighty", "ninety",
+    ];
+    if n < 20 {
+        return (if ordinal { ORDINAL } else { SMALL })[n as usize].into();
+    }
+    if n < 100 {
+        let tens = TENS[(n / 10) as usize];
+        if !n.is_multiple_of(10) {
+            return format!("{tens}-{}", english(n % 10, ordinal));
+        }
+        return if ordinal {
+            format!("{}ieth", tens.trim_end_matches('y'))
+        } else {
+            tens.into()
+        };
+    }
+    let mut scale = 100;
+    let mut unit = "hundred";
+    for word in [
+        "thousand",
+        "million",
+        "billion",
+        "trillion",
+        "quadrillion",
+        "quintillion",
+    ] {
+        let next = if scale == 100 { 1000 } else { scale * 1000 };
+        if n < next {
+            break;
+        }
+        scale = next;
+        unit = word;
+    }
+    let mut text = format!("{} {unit}", english(n / scale, false));
+    if !n.is_multiple_of(scale) {
+        text.push(' ');
+        text.push_str(&english(n % scale, ordinal));
+    } else if ordinal {
+        text.push_str("th");
+    }
+    text
+}
+
 pub(super) fn integer(
     args: &[Sequence],
     ctx: &DynamicContext<'_, '_>,
@@ -155,25 +245,45 @@ pub(super) fn integer(
     }
     let text = n.to_string();
     let raw = text.trim_start_matches('-');
-    let mut out =
-        if token.chars().any(|c| crate::xpath::regex::zero_digit(c).is_some())
-        {
-            let d = Digits::parse(token, false)?;
-            d.render(&format!("{raw:0>width$}", width = d.mandatory), false)
-        } else if matches!(token, "a" | "A" | "i" | "I") && raw != "0" {
-            let roman = matches!(token, "i" | "I");
-            let mut s = match raw.parse::<u64>() {
-                Ok(v) if !roman || v <= 3999 => letters(v, roman),
-                _ => raw.into(),
-            };
-            if matches!(token, "a" | "i") {
-                s.make_ascii_lowercase();
-            }
-            s
-        } else {
-            raw.into()
+    let words =
+        matches!(token, "w" | "W" | "Ww") && raw.parse::<u64>().is_ok();
+    let mut out = if words {
+        let mut s = english(raw.parse().unwrap(), modifier.starts_with('o'));
+        if token == "W" {
+            s.make_ascii_uppercase();
+        }
+        if token == "Ww" {
+            let mut capital = true;
+            s = s
+                .chars()
+                .map(|c| {
+                    let ch = if capital { c.to_ascii_uppercase() } else { c };
+                    capital = c == ' ' || c == '-';
+                    ch
+                })
+                .collect();
+        }
+        s
+    } else if token
+        .chars()
+        .any(|c| crate::xpath::regex::zero_digit(c).is_some())
+    {
+        let d = Digits::parse(token, false)?;
+        d.render(&format!("{raw:0>width$}", width = d.mandatory), false)
+    } else if matches!(token, "a" | "A" | "i" | "I") && raw != "0" {
+        let roman = matches!(token, "i" | "I");
+        let mut s = match raw.parse::<u64>() {
+            Ok(v) if !roman || v <= 3999 => letters(v, roman),
+            _ => raw.into(),
         };
-    if modifier.starts_with('o') {
+        if matches!(token, "a" | "i") {
+            s.make_ascii_lowercase();
+        }
+        s
+    } else {
+        raw.into()
+    };
+    if !words && modifier.starts_with('o') {
         out.push_str(ordinal_suffix(raw));
     }
     if text.starts_with('-') {
@@ -453,6 +563,7 @@ pub(super) fn date(
             && !matches!(
                 single_atomic(arg, ctx)?,
                 Atomic::String(_)
+                    | Atomic::DerivedString(_, _)
                     | Atomic::UntypedAtomic(_)
                     | Atomic::AnyUri(_)
             )

@@ -115,7 +115,11 @@ fn load(
     let resolver = ctx
         .text_resolver()
         .ok_or_else(|| unread(format!("no resolver for {uri}")))?;
-    let text = resolver.text(uri, None).map_err(|e| unread(e.to_string()))?;
+    let mut text =
+        resolver.text(uri, None).map_err(|e| unread(e.to_string()))?;
+    if let Some(range) = nodefn::encoding_range(&text) {
+        text.replace_range(range, "UTF-8");
+    }
     let strings = ctx
         .docs
         .strings()
@@ -167,7 +171,7 @@ fn document_uri(view: &TreeView<'_, '_>, id: NodeId) -> Option<String> {
 pub(crate) fn base_uri(view: &TreeView<'_, '_>, id: NodeId) -> Option<String> {
     let start = match view.kind(id)? {
         XdmNodeKind::Document => {
-            return view.document().url().map(str::to_string);
+            return view.base_uri.map(str::to_string);
         }
         XdmNodeKind::Element => id,
         XdmNodeKind::Namespace => return None,
@@ -185,7 +189,7 @@ pub(crate) fn base_uri(view: &TreeView<'_, '_>, id: NodeId) -> Option<String> {
         }
         cur = view.parent(n);
     }
-    let mut base = view.document().url().map(str::to_string);
+    let mut base = view.base_uri.map(str::to_string);
     for b in bases.iter().rev() {
         base = Some(match &base {
             Some(outer) => resolve_ref(b, Some(outer)).unwrap_or(b.clone()),

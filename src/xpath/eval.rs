@@ -128,8 +128,8 @@ pub trait HostFunctions<'g> {
 
 /// Supplies text resources for `fn:unparsed-text` and `fn:json-doc`.
 ///
-/// The core has no file system or network access, so hosts resolve
-/// URIs themselves, including relative ones.
+/// The core resolves references against the static base URI when
+/// present. Without one, the host receives the original reference.
 ///
 /// ```
 /// use exege::xdm::{DocSet, Sequence};
@@ -990,6 +990,7 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
         }
     }
 
+    #[cfg(any(feature = "xslt", feature = "xquery"))]
     pub(crate) fn item_f64(&self, item: &Item) -> Result<f64> {
         match item {
             Item::Atomic(a) => a.to_f64(),
@@ -1038,6 +1039,7 @@ impl Expr {
     /// # Ok::<(), exege::Error>(())
     /// ```
     pub fn evaluate(&self, ctx: &DynamicContext<'_, '_>) -> Result<Sequence> {
+        validate_names(self, &ctx.static_ctx)?;
         eval_expr(self, ctx, None)
     }
 
@@ -1075,6 +1077,7 @@ impl Expr {
         ctx: &DynamicContext<'_, 'g>,
         host: &dyn HostFunctions<'g>,
     ) -> Result<Sequence> {
+        validate_names(self, &ctx.static_ctx)?;
         eval_expr(self, ctx, Some(host))
     }
 }
@@ -1206,13 +1209,11 @@ fn eval_expr<'g>(
             eval_call(name, &all_args, ctx, host)
         }
         Expr::InstanceOf { expr, ty } => {
-            validate_type(ty, &ctx.static_ctx)?;
             let seq = eval_expr(expr, ctx, host)?;
             let ok = matches_sequence_type(&seq, ty, ctx)?;
             Ok(Sequence::from(Atomic::boolean(ok)))
         }
         Expr::TreatAs { expr, ty } => {
-            validate_type(ty, &ctx.static_ctx)?;
             let seq = eval_expr(expr, ctx, host)?;
             if matches_sequence_type(&seq, ty, ctx)? {
                 Ok(seq)
@@ -1268,13 +1269,7 @@ fn eval_expr<'g>(
                         "duplicate function parameter",
                     ));
                 }
-                if let Some(t) = ty {
-                    validate_type(t, &ctx.static_ctx)?;
-                }
                 resolved.push((name, ty.clone()));
-            }
-            if let Some(t) = ret {
-                validate_type(t, &ctx.static_ctx)?;
             }
             let arity = resolved.len();
             let f = XdmFunction::new(
@@ -1345,6 +1340,7 @@ enum Callable {
         static_ctx: StaticContext,
     },
     Named {
+        focus: Option<(Item, usize, usize)>,
         name: OwnedName,
         arity: usize,
         static_ctx: StaticContext,
@@ -1433,7 +1429,7 @@ fn eval_call_item<'g>(
                     let res = eval_expr(body, &inner, host)?;
                     function_conversion(&res, ret.as_ref(), &inner)
                 }
-                Callable::Named { name, arity, static_ctx } => {
+                Callable::Named { name, arity, static_ctx, focus } => {
                     if args.len() != *arity {
                         return Err(Error::new(
                             ErrorCode::Xpty0004,
@@ -1443,7 +1439,12 @@ fn eval_call_item<'g>(
                             ),
                         ));
                     }
-                    let mut inner = call_ctx.clone();
+                    let mut inner = match focus {
+                        Some((item, pos, size)) => {
+                            call_ctx.with_focus(item.clone(), *pos, *size)
+                        }
+                        None => call_ctx.clone(),
+                    };
                     inner.static_ctx = static_ctx.clone();
                     eval_resolved_call(name, args, &inner, host)
                 }
@@ -1529,6 +1530,104 @@ fn eval_cast_single(
         ));
     }
     eval_xs_cast(qn.as_name().local_name(), core::slice::from_ref(seq), ctx)
+}
+
+// Prefix resolution is static, including in branches never evaluated.
+fn validate_names(expr: &Expr, ctx: &StaticContext) -> Result<()> {
+    let name = |q: &QNameRef| -> Result<()> {
+        if let QNameRef::Prefixed { prefix: Some(p), .. } = q {
+            if ctx.namespace_uri(p).is_none() {
+                return Err(Error::new(
+                    ErrorCode::Xpst0081,
+                    format!("unbound prefix '{p}'"),
+                ));
+            }
+        }
+        Ok(())
+    };
+    let visit = |e: &Expr| validate_names(e, ctx);
+    match expr {
+        Expr::Literal(_) | Expr::ContextItem | Expr::Root => Ok(()),
+        Expr::VarRef(q) | Expr::NamedFunctionRef { name: q, .. } => name(q),
+        Expr::FunctionCall { name: q, args }
+        | Expr::Arrow { name: q, args, .. } => {
+            if let Expr::Arrow { base, .. } = expr {
+                visit(base)?;
+            }
+            name(q)?;
+            args.iter().try_for_each(visit)
+        }
+        Expr::Step(step) => {
+            validate_node_test(&step.test, ctx)?;
+            step.predicates.iter().try_for_each(visit)
+        }
+        Expr::Binary { left, right, .. }
+        | Expr::Path { base: left, step: right } => {
+            visit(left)?;
+            visit(right)
+        }
+        Expr::Filter { base, predicates } => {
+            visit(base)?;
+            predicates.iter().try_for_each(visit)
+        }
+        Expr::MapConstructor(entries) => {
+            entries.iter().try_for_each(|(k, v)| {
+                visit(k)?;
+                visit(v)
+            })
+        }
+        Expr::Sequence(items) | Expr::ArrayConstructor { items, .. } => {
+            items.iter().try_for_each(visit)
+        }
+        Expr::Lookup { key, .. } | Expr::UnaryLookup(key) => {
+            if let Expr::Lookup { base, .. } = expr {
+                visit(base)?;
+            }
+            if let LookupKey::Expr(e) = key {
+                visit(e)?;
+            }
+            Ok(())
+        }
+        Expr::Unary { expr, .. } => visit(expr),
+        Expr::If { cond, then_branch, else_branch } => {
+            visit(cond)?;
+            visit(then_branch)?;
+            visit(else_branch)
+        }
+        Expr::Let { bindings, body }
+        | Expr::For { bindings, body }
+        | Expr::Quantified { bindings, satisfies: body, .. } => {
+            for (q, value) in bindings {
+                name(q)?;
+                visit(value)?;
+            }
+            visit(body)
+        }
+        Expr::InstanceOf { expr, ty } | Expr::TreatAs { expr, ty } => {
+            validate_type(ty, ctx)?;
+            visit(expr)
+        }
+        Expr::CastableAs { expr, ty } | Expr::CastAs { expr, ty } => {
+            name(&ty.name)?;
+            visit(expr)
+        }
+        Expr::InlineFunction { params, ret, body } => {
+            for (q, ty) in params {
+                name(q)?;
+                if let Some(t) = ty {
+                    validate_type(t, ctx)?;
+                }
+            }
+            if let Some(t) = ret {
+                validate_type(t, ctx)?;
+            }
+            visit(body)
+        }
+        Expr::DynamicCall { callee, args } => {
+            visit(callee)?;
+            args.iter().flatten().try_for_each(visit)
+        }
+    }
 }
 
 fn validate_node_test(test: &NodeTest, ctx: &StaticContext) -> Result<()> {
@@ -1787,55 +1886,7 @@ fn matches_atomic_type(atom: &Atomic, uri: &str, local: &str) -> bool {
     if uri != XS_NS {
         return false;
     }
-    let ty = atom.atomic_type();
-    match local {
-        "anyAtomicType" => true,
-        "numeric" => ty.is_numeric(),
-        "decimal" => matches!(ty, AtomicType::Integer | AtomicType::Decimal),
-        "integer" => ty == AtomicType::Integer,
-        "nonNegativeInteger" => {
-            matches!(atom, Atomic::Integer(Integer::Small(i)) if *i >= 0)
-        }
-        "positiveInteger" => {
-            matches!(atom, Atomic::Integer(Integer::Small(i)) if *i >= 1)
-        }
-        "nonPositiveInteger" => {
-            matches!(atom, Atomic::Integer(Integer::Small(i)) if *i <= 0)
-        }
-        "negativeInteger" => {
-            matches!(atom, Atomic::Integer(Integer::Small(i)) if *i <= -1)
-        }
-        "long" => matches!(atom, Atomic::Integer(Integer::Small(_))),
-        "int" => {
-            matches!(atom, Atomic::Integer(Integer::Small(i)) if i32::try_from(*i).is_ok())
-        }
-        "short" => {
-            matches!(atom, Atomic::Integer(Integer::Small(i)) if i16::try_from(*i).is_ok())
-        }
-        "byte" => {
-            matches!(atom, Atomic::Integer(Integer::Small(i)) if i8::try_from(*i).is_ok())
-        }
-        "unsignedLong" => {
-            matches!(atom, Atomic::Integer(Integer::Small(i)) if *i >= 0)
-        }
-        "unsignedInt" => {
-            matches!(atom, Atomic::Integer(Integer::Small(i)) if u32::try_from(*i).is_ok())
-        }
-        "unsignedShort" => {
-            matches!(atom, Atomic::Integer(Integer::Small(i)) if u16::try_from(*i).is_ok())
-        }
-        "unsignedByte" => {
-            matches!(atom, Atomic::Integer(Integer::Small(i)) if u8::try_from(*i).is_ok())
-        }
-        "duration" => matches!(
-            ty,
-            AtomicType::Duration
-                | AtomicType::YearMonthDuration
-                | AtomicType::DayTimeDuration
-        ),
-        "string" | "normalizedString" | "token" => ty == AtomicType::String,
-        _ => ty.local_name() == local,
-    }
+    signatures::atomic_subtype(atom.atomic_type().local_name(), local)
 }
 
 fn eval_lookup<'g>(
@@ -1993,12 +2044,8 @@ fn eval_path<'g>(
     host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
     // Resolve a step even if the path has no input nodes.
-    match step {
-        Expr::FunctionCall { name, args } => {
-            resolve_call(name, args.len(), ctx, host)?;
-        }
-        Expr::Step(s) => validate_node_test(&s.test, &ctx.static_ctx)?,
-        _ => {}
+    if let Expr::FunctionCall { name, args } = step {
+        resolve_call(name, args.len(), ctx, host)?;
     }
     let base_seq = eval_expr(base, ctx, host)?;
     let len = base_seq.len();
@@ -2047,7 +2094,6 @@ fn eval_step<'g>(
     ctx: &DynamicContext<'_, 'g>,
     host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
-    validate_node_test(&step.test, &ctx.static_ctx)?;
     let Item::Node(node) = ctx.require_context_item()? else {
         return Err(Error::new(ErrorCode::Xpty0020, "axis requires a node"));
     };
@@ -2693,19 +2739,23 @@ fn eval_value_cmp<'g>(
     ctx: &DynamicContext<'_, 'g>,
     host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
-    let l = eval_expr(left, ctx, host)?;
-    let r = eval_expr(right, ctx, host)?;
-    if l.is_empty() || r.is_empty() {
-        return Ok(Sequence::empty());
-    }
-    let value = |seq: &Sequence| -> Result<Atomic> {
-        match single_atomic(seq, ctx)? {
-            Atomic::UntypedAtomic(s) => Ok(Atomic::String(s)),
-            a => Ok(a),
+    let value = |expr: &Expr| -> Result<Option<Atomic>> {
+        let seq = eval_expr(expr, ctx, host)?;
+        let mut atoms = ctx.docs.atomize_sequence(&seq, ctx.atomization)?;
+        if atoms.len() > 1 {
+            return Err(Error::new(
+                ErrorCode::Xpty0004,
+                "expected singleton comparison operand",
+            ));
         }
+        Ok(atoms.pop().map(|a| match a {
+            Atomic::UntypedAtomic(s) => Atomic::String(s),
+            a => a,
+        }))
     };
-    let a: Atomic = value(&l)?;
-    let b: Atomic = value(&r)?;
+    let (Some(a), Some(b)) = (value(left)?, value(right)?) else {
+        return Ok(Sequence::empty());
+    };
     let ok = atomic_comparison(op, &a, &b, false)?;
     Ok(Sequence::from(Atomic::boolean(ok)))
 }
@@ -2745,6 +2795,49 @@ fn atomic_comparison(
     b: &Atomic,
     general: bool,
 ) -> Result<bool> {
+    if general {
+        match (a, b) {
+            (
+                Atomic::UntypedAtomic(_),
+                Atomic::HexBinary(_) | Atomic::Base64Binary(_),
+            ) => {
+                return atomic_comparison(
+                    op,
+                    &cast::binary(a, matches!(b, Atomic::HexBinary(_)))?,
+                    b,
+                    false,
+                );
+            }
+            (
+                Atomic::HexBinary(_) | Atomic::Base64Binary(_),
+                Atomic::UntypedAtomic(_),
+            ) => {
+                return atomic_comparison(
+                    op,
+                    a,
+                    &cast::binary(b, matches!(a, Atomic::HexBinary(_)))?,
+                    false,
+                );
+            }
+            (Atomic::Duration(d), Atomic::UntypedAtomic(s)) => {
+                return atomic_comparison(
+                    op,
+                    a,
+                    &Atomic::Duration(Duration::parse(d.kind, s)?),
+                    false,
+                );
+            }
+            (Atomic::UntypedAtomic(s), Atomic::Duration(d)) => {
+                return atomic_comparison(
+                    op,
+                    &Atomic::Duration(Duration::parse(d.kind, s)?),
+                    b,
+                    false,
+                );
+            }
+            _ => {}
+        }
+    }
     let ne = matches!(op, BinaryOp::GenNe | BinaryOp::ValNe);
     let equality = ne || matches!(op, BinaryOp::GenEq | BinaryOp::ValEq);
     if let (Atomic::Duration(x), Atomic::Duration(y)) = (a, b) {
@@ -2783,7 +2876,6 @@ fn compare_atomic(
 ) -> Result<Option<Ordering>> {
     use Atomic::*;
     match (a, b) {
-        (UntypedAtomic(sa), UntypedAtomic(sb)) => Ok(Some(sa.cmp(sb))),
         (UntypedAtomic(s), other) | (other, UntypedAtomic(s))
             if other.atomic_type().is_numeric() =>
         {
@@ -2806,14 +2898,10 @@ fn compare_atomic(
             let parsed = parse_bool(&ab)?;
             Ok(Some(bv.cmp(&parsed)))
         }
-        (UntypedAtomic(sa), String(sb))
-        | (String(sa), UntypedAtomic(sb))
-        | (String(sa), String(sb))
-        | (AnyUri(sa), AnyUri(sb))
-        | (UntypedAtomic(sa), AnyUri(sb))
-        | (AnyUri(sa), UntypedAtomic(sb))
-        | (String(sa), AnyUri(sb))
-        | (AnyUri(sa), String(sb)) => Ok(Some(sa.cmp(sb))),
+        (
+            UntypedAtomic(sa) | String(sa) | DerivedString(sa, _) | AnyUri(sa),
+            UntypedAtomic(sb) | String(sb) | DerivedString(sb, _) | AnyUri(sb),
+        ) => Ok(Some(sa.cmp(sb))),
         (Boolean(ab), Boolean(bb)) => Ok(Some(ab.cmp(bb))),
         (Integer(ai), Integer(bi)) => {
             if let (
@@ -2974,17 +3062,16 @@ fn resolve_call<'g>(
     if host.is_none()
         && matches!(q.uri(), FN_NS | XS_NS | MAP_NS | ARRAY_NS)
         && !functions::available(q.uri(), q.local_name(), arity)
-        && !matches!(
-            (q.uri(), q.local_name(), arity),
-            (
-                FN_NS,
-                "current"
-                    | "current-group"
-                    | "current-grouping-key"
-                    | "current-output-uri",
-                0
-            ) | (FN_NS, "regex-group", 1)
-        )
+        && !match (q.uri(), q.local_name(), arity) {
+            (FN_NS, "current", 0) => ctx.current_item.is_some(),
+            (FN_NS, "current-group" | "current-grouping-key", 0) => {
+                ctx.current_group.is_some()
+            }
+            (FN_NS, "current-output-uri", 0) | (FN_NS, "regex-group", 1) => {
+                true
+            }
+            _ => false,
+        }
     {
         return Err(Error::new(
             ErrorCode::Xpst0017,
@@ -3003,6 +3090,15 @@ fn eval_call<'g>(
     let qn = resolve_call(name, args.len(), ctx, host)?;
     if qn.as_name().uri() == FN_NS {
         match (qn.as_name().local_name(), args) {
+            ("codepoints-to-string", [arg]) => {
+                if let Some(r) = compact_range(arg, ctx, host)? {
+                    let mut text = String::new();
+                    for n in r {
+                        text.push(xml_codepoint(n)?);
+                    }
+                    return Ok(Sequence::from(Atomic::string(&text)));
+                }
+            }
             ("count", [arg]) => {
                 if let Some(r) = compact_range(arg, ctx, host)? {
                     let count = if r.is_empty() {
@@ -3149,6 +3245,7 @@ fn eval_resolved_call<'g>(
                 if !matches!(
                     single_atomic(label, ctx)?,
                     Atomic::String(_)
+                        | Atomic::DerivedString(_, _)
                         | Atomic::UntypedAtomic(_)
                         | Atomic::AnyUri(_)
                 ) {
@@ -3269,7 +3366,10 @@ fn eval_resolved_call<'g>(
             let s = opt_string(arg, ctx)?;
             Ok(Sequence::from(Atomic::string(&normalize_space(&s))))
         }
-        ("default-language", []) => Ok(Sequence::from(Atomic::string("en"))),
+        ("default-language", []) => Ok(Sequence::from(Atomic::DerivedString(
+            "en".into(),
+            crate::xdm::DerivedStringType::Language,
+        ))),
         ("available-environment-variables", []) => Ok(ctx
             .environment
             .iter()
@@ -3308,8 +3408,20 @@ fn eval_resolved_call<'g>(
             if arg.is_empty() {
                 return Ok(Sequence::empty());
             }
-            let Atomic::QName(q) = single_atomic(arg, ctx)? else {
-                return Err(Error::new(ErrorCode::Xpty0004, "expected QName"));
+            let q = match single_atomic(arg, ctx)? {
+                Atomic::QName(q) => q,
+                Atomic::UntypedAtomic(_) => {
+                    return Err(Error::new(
+                        ErrorCode::Xpty0117,
+                        "cannot promote untypedAtomic to QName",
+                    ));
+                }
+                _ => {
+                    return Err(Error::new(
+                        ErrorCode::Xpty0004,
+                        "expected QName",
+                    ));
+                }
             };
             let name = q.as_name();
             Ok(match local {
@@ -3336,26 +3448,24 @@ fn eval_resolved_call<'g>(
         | (
             "min" | "max" | "distinct-values" | "collation-key",
             [_, collation],
-        ) => {
-            match collation::Collation::resolve(&string_arg(collation, ctx)?)?
-            {
-                collation::Collation::Codepoint => {
-                    eval_resolved_call(qn, &vals[..vals.len() - 1], ctx, host)
-                }
-                other if local == "deep-equal" => {
-                    Ok(Sequence::from(Atomic::boolean(deep_equal_seq(
-                        &vals[0], &vals[1], ctx, &other,
-                    )?)))
-                }
-                other => collation::call(local, vals, &other, ctx)
-                    .unwrap_or_else(|| {
-                        Err(Error::new(
-                            ErrorCode::Foch0002,
-                            "unsupported collation",
-                        ))
-                    }),
+        ) => match collation::resolve_arg(collation, ctx)? {
+            collation::Collation::Codepoint => {
+                eval_resolved_call(qn, &vals[..vals.len() - 1], ctx, host)
             }
-        }
+            other if local == "deep-equal" => {
+                Ok(Sequence::from(Atomic::boolean(deep_equal_seq(
+                    &vals[0], &vals[1], ctx, &other,
+                )?)))
+            }
+            other => collation::call(local, vals, &other, ctx).unwrap_or_else(
+                || {
+                    Err(Error::new(
+                        ErrorCode::Foch0002,
+                        "unsupported collation",
+                    ))
+                },
+            ),
+        },
         ("collation-key", [_]) => {
             collation::call(local, vals, &collation::Collation::Codepoint, ctx)
                 .unwrap_or_else(|| Ok(Sequence::empty()))
@@ -3457,15 +3567,26 @@ fn eval_resolved_call<'g>(
             }
             Ok(Sequence::from(Atomic::string(&out)))
         }
-        ("number", []) => {
-            let f =
-                ctx.item_f64(ctx.require_context_item()?).unwrap_or(f64::NAN);
-            Ok(Sequence::from(Atomic::double(f)))
-        }
-        ("number", [arg]) => {
-            let f = match arg.first() {
-                None => f64::NAN,
-                Some(i) => ctx.item_f64(i).unwrap_or(f64::NAN),
+        ("number", [] | [_]) => {
+            let atoms = match vals.first() {
+                Some(arg) => {
+                    ctx.docs.atomize_sequence(arg, ctx.atomization)?
+                }
+                None => ctx.docs.atomize_item(
+                    ctx.require_context_item()?,
+                    ctx.atomization,
+                )?,
+            };
+            let f = match atoms.as_slice() {
+                [] => f64::NAN,
+                [Atomic::Boolean(b)] => u8::from(*b) as f64,
+                [a] => a.to_f64().unwrap_or(f64::NAN),
+                _ => {
+                    return Err(Error::new(
+                        ErrorCode::Xpty0004,
+                        "number expects at most one atomic value",
+                    ));
+                }
             };
             Ok(Sequence::from(Atomic::double(f)))
         }
@@ -3480,7 +3601,9 @@ fn eval_resolved_call<'g>(
             let precision = match vals.get(1) {
                 None => 0,
                 Some(p) => match single_atomic(p, ctx)? {
-                    Atomic::Integer(Integer::Small(n)) => n,
+                    Atomic::Integer(i) => i.as_i64().ok_or_else(|| {
+                        Error::new(ErrorCode::Foar0002, "precision overflow")
+                    })?,
                     _ => {
                         return Err(Error::new(
                             ErrorCode::Xpty0004,
@@ -3638,16 +3761,7 @@ fn eval_resolved_call<'g>(
                         )
                     },
                 )?;
-                let ch = u32::try_from(cp)
-                    .ok()
-                    .filter(|n|matches!(n,9|10|13|32..=0xd7ff|0xe000..=0xfffd|0x10000..=0x10ffff))
-                    .and_then(char::from_u32)
-                    .ok_or_else(|| {
-                        Error::new(
-                            ErrorCode::Foch0001,
-                            format!("invalid Unicode codepoint: {cp}"),
-                        )
-                    })?;
+                let ch = xml_codepoint(i128::from(cp))?;
                 s.push(ch);
             }
             Ok(Sequence::from(Atomic::string(&s)))
@@ -3661,7 +3775,7 @@ fn eval_resolved_call<'g>(
         ("compare", [a, b] | [a, b, _]) => {
             let collation = match vals.get(2) {
                 Some(uri) if !uri.is_empty() => {
-                    collation::Collation::resolve(&opt_string(uri, ctx)?)?
+                    collation::resolve_arg(uri, ctx)?
                 }
                 _ => collation::Collation::Codepoint,
             };
@@ -3760,23 +3874,8 @@ fn eval_resolved_call<'g>(
                     Sequence::from(Atomic::integer(index as i64 + 1)),
                 ];
                 let res = eval_call_item(fitem, &args[..arity], ctx, host)?;
-                if res.is_empty() {
-                    continue;
-                }
-                match single_atomic(&res, ctx)? {
-                    Atomic::Boolean(true) => out.push(item.clone()),
-                    Atomic::Boolean(false) => (),
-                    Atomic::UntypedAtomic(s) => {
-                        if parse_bool(&s)? {
-                            out.push(item.clone());
-                        }
-                    }
-                    _ => {
-                        return Err(Error::new(
-                            ErrorCode::Xpty0004,
-                            "filter predicate must return xs:boolean?",
-                        ));
-                    }
+                if predicate_value(&res, ctx)? {
+                    out.push(item.clone());
                 }
             }
             Ok(out)
@@ -4115,6 +4214,23 @@ fn eval_map_fn<'g>(
     }
 }
 
+fn predicate_value(
+    result: &Sequence,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<bool> {
+    if result.is_empty() {
+        return Ok(false);
+    }
+    match single_atomic(result, ctx)? {
+        Atomic::Boolean(b) => Ok(b),
+        Atomic::UntypedAtomic(s) => parse_bool(&s),
+        _ => Err(Error::new(
+            ErrorCode::Xpty0004,
+            "filter predicate must return xs:boolean?",
+        )),
+    }
+}
+
 fn eval_array_fn<'g>(
     local: &str,
     vals: &[Sequence],
@@ -4187,7 +4303,7 @@ fn eval_array_fn<'g>(
                     ctx,
                     host,
                 )?;
-                if res.effective_boolean_value()? {
+                if predicate_value(&res, ctx)? {
                     out.push(m.clone());
                 }
             }
@@ -4387,11 +4503,13 @@ fn deep_equal_item(
         (
             Item::Atomic(
                 Atomic::String(x)
+                | Atomic::DerivedString(x, _)
                 | Atomic::AnyUri(x)
                 | Atomic::UntypedAtomic(x),
             ),
             Item::Atomic(
                 Atomic::String(y)
+                | Atomic::DerivedString(y, _)
                 | Atomic::AnyUri(y)
                 | Atomic::UntypedAtomic(y),
             ),
@@ -4819,6 +4937,19 @@ fn eval_temporal_arith(
     }
 }
 
+fn xml_codepoint(n: i128) -> Result<char> {
+    u32::try_from(n)
+        .ok()
+        .and_then(char::from_u32)
+        .filter(|&ch| jsonfn::is_xml_char(ch))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Foch0001,
+                format!("invalid Unicode codepoint: {n}"),
+            )
+        })
+}
+
 fn append_concat(
     out: &mut String,
     seq: &Sequence,
@@ -4839,9 +4970,10 @@ fn append_concat(
 
 fn string_arg(seq: &Sequence, ctx: &DynamicContext<'_, '_>) -> Result<String> {
     match single_atomic(seq, ctx)? {
-        Atomic::String(s) | Atomic::UntypedAtomic(s) | Atomic::AnyUri(s) => {
-            Ok(s.into())
-        }
+        Atomic::String(s)
+        | Atomic::DerivedString(s, _)
+        | Atomic::UntypedAtomic(s)
+        | Atomic::AnyUri(s) => Ok(s.into()),
         _ => Err(Error::new(ErrorCode::Xpty0004, "expected a string")),
     }
 }
@@ -4850,9 +4982,12 @@ fn opt_string(seq: &Sequence, ctx: &DynamicContext<'_, '_>) -> Result<String> {
     let atoms = ctx.docs.atomize_sequence(seq, ctx.atomization)?;
     match atoms.as_slice() {
         [] => Ok(String::new()),
-        [Atomic::String(s) | Atomic::UntypedAtomic(s) | Atomic::AnyUri(s)] => {
-            Ok(s.to_string())
-        }
+        [
+            Atomic::String(s)
+            | Atomic::DerivedString(s, _)
+            | Atomic::UntypedAtomic(s)
+            | Atomic::AnyUri(s),
+        ] => Ok(s.to_string()),
         _ => {
             Err(Error::new(ErrorCode::Xpty0004, "expected an optional string"))
         }

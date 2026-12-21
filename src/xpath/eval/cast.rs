@@ -11,7 +11,9 @@ fn incompatible() -> Error {
 
 fn lexical(atom: &Atomic) -> Result<&str> {
     match atom {
-        Atomic::String(s) | Atomic::UntypedAtomic(s) => {
+        Atomic::String(s)
+        | Atomic::DerivedString(s, _)
+        | Atomic::UntypedAtomic(s) => {
             Ok(s.trim_matches([' ', '\t', '\r', '\n']))
         }
         _ => Err(incompatible()),
@@ -34,6 +36,7 @@ fn integer_range(local: &str) -> Option<(i128, i128)> {
 
 fn integer(atom: &Atomic, local: &str) -> Result<Atomic> {
     let i = match atom {
+        Atomic::Integer(Integer::Derived(s, _)) => Integer::parse(s)?,
         Atomic::Integer(i) => i.clone(),
         Atomic::Boolean(b) => Integer::Small(i64::from(*b)),
         Atomic::Decimal(d) => {
@@ -53,7 +56,7 @@ fn integer(atom: &Atomic, local: &str) -> Result<Atomic> {
     };
     let negative = match &i {
         Integer::Small(n) => *n < 0,
-        Integer::Big(s) => s.starts_with('-'),
+        Integer::Big(s) | Integer::Derived(s, _) => s.starts_with('-'),
     };
     let valid = match local {
         "integer" => true,
@@ -69,10 +72,26 @@ fn integer(atom: &Atomic, local: &str) -> Result<Atomic> {
     if !valid {
         return Err(invalid());
     }
-    Ok(Atomic::Integer(i))
+    use crate::xdm::DerivedIntegerType::*;
+    let kind = match local {
+        "long" => Long,
+        "int" => Int,
+        "short" => Short,
+        "byte" => Byte,
+        "unsignedLong" => UnsignedLong,
+        "unsignedInt" => UnsignedInt,
+        "unsignedShort" => UnsignedShort,
+        "unsignedByte" => UnsignedByte,
+        "positiveInteger" => PositiveInteger,
+        "negativeInteger" => NegativeInteger,
+        "nonPositiveInteger" => NonPositiveInteger,
+        "nonNegativeInteger" => NonNegativeInteger,
+        _ => return Ok(Atomic::Integer(i)),
+    };
+    Ok(Atomic::Integer(Integer::Derived(i.to_string().into(), kind)))
 }
 
-fn binary(atom: &Atomic, hex: bool) -> Result<Atomic> {
+pub(super) fn binary(atom: &Atomic, hex: bool) -> Result<Atomic> {
     let bytes = match atom {
         Atomic::HexBinary(b) | Atomic::Base64Binary(b) => b.clone(),
         _ if hex => {
@@ -203,7 +222,7 @@ pub(super) fn qname(
         (Some(ns), _) => ns,
         (None, Some(p)) => {
             ctx.static_ctx.namespace_uri(p).ok_or_else(|| {
-                Error::new(ErrorCode::Xpst0081, "unknown prefix")
+                Error::new(ErrorCode::Fons0004, "unknown prefix")
             })?
         }
         (None, None) => ctx.static_ctx.default_element_namespace(),
@@ -344,13 +363,27 @@ pub(super) fn constructor(local: &str) -> bool {
 }
 
 fn derived_string(local: &str, s: &str) -> Result<Atomic> {
+    use crate::xdm::DerivedStringType::*;
     use crate::xpath::lexer::{is_ncname_char, is_ncname_start};
-    if local == "normalizedString" {
-        return Ok(Atomic::string(&s.replace(['\t', '\r', '\n'], " ")));
-    }
-    let text = normalize_space(s);
+    let kind = match local {
+        "normalizedString" => NormalizedString,
+        "token" => Token,
+        "language" => Language,
+        "Name" => Name,
+        "NCName" => NcName,
+        "NMTOKEN" => NmToken,
+        "ID" => Id,
+        "IDREF" => IdRef,
+        "ENTITY" => Entity,
+        _ => return Err(invalid()),
+    };
+    let text = if kind == NormalizedString {
+        s.replace(['\t', '\r', '\n'], " ")
+    } else {
+        normalize_space(s)
+    };
     let valid = match local {
-        "token" => true,
+        "normalizedString" | "token" => true,
         "language" => text.split('-').enumerate().all(|(i, part)| {
             (1..=8).contains(&part.len())
                 && part.bytes().all(|b| {
@@ -371,5 +404,5 @@ fn derived_string(local: &str, s: &str) -> Result<Atomic> {
     if !valid {
         return Err(invalid());
     }
-    Ok(Atomic::string(&text))
+    Ok(Atomic::DerivedString(text.into(), kind))
 }

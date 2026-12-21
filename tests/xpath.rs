@@ -1323,3 +1323,190 @@ fn higher_order_argument_conversion_and_focus() {
         assert_eq!(eval_str(expr, &doc), "true", "{expr}");
     }
 }
+
+#[test]
+fn temporal_storage_boundaries() {
+    let strings = pool();
+    let doc = Document::new(&strings);
+    for expr in [
+        "xs:date('25252734927766555-07-29')",
+        "xs:date('-25252734927766555-06-06')",
+        "xs:dateTime('25252734927766555-07-28T24:00:00')",
+        "xs:date('25252734927766555-07-28') + xs:yearMonthDuration('P1M')",
+        "adjust-date-to-timezone(xs:date('-25252734927766555-06-07+02:00'),xs:dayTimeDuration('PT0S'))",
+    ] {
+        assert_eq!(
+            evaluate(expr, &doc).unwrap_err().code(),
+            ErrorCode::Fodt0001,
+            "{expr}"
+        );
+    }
+    assert_eq!(
+        eval_str(
+            "'P9223372036854775807M' castable as xs:yearMonthDuration",
+            &doc
+        ),
+        "true"
+    );
+    assert_eq!(
+        eval_str(
+            "'P9223372036854775808M' castable as xs:yearMonthDuration",
+            &doc
+        ),
+        "false"
+    );
+    assert_eq!(evaluate("avg((xs:yearMonthDuration('P9223372036854775807M'),xs:yearMonthDuration('P1M')))",&doc).unwrap_err().code(),ErrorCode::Fodt0002);
+}
+
+#[test]
+fn static_text_resource_base() {
+    struct Echo;
+    impl exege::xpath::TextResolver for Echo {
+        fn text(&self, uri: &str, _: Option<&str>) -> exege::Result<String> {
+            Ok(uri.into())
+        }
+    }
+    let mut sc = StaticContext::new();
+    sc.set_base_uri(Some("https://example.org/path/data.txt"));
+    let ctx = DynamicContext::new(DocSet::new())
+        .with_static(sc)
+        .with_text_resolver(std::rc::Rc::new(Echo));
+    for (expr, expected) in [
+        ("unparsed-text('../hello')", "https://example.org/hello"),
+        ("unparsed-text('')", "https://example.org/path/data.txt"),
+        ("unparsed-text-available('foo#fragment')", "false"),
+    ] {
+        let value = parse(expr).unwrap().evaluate(&ctx).unwrap();
+        assert_eq!(
+            value.first().unwrap().as_atomic().unwrap().to_xpath_string(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn phase_four_conversions() {
+    let strings = pool();
+    let doc = Document::new(&strings);
+    for (expr, expected) in [
+        ("number(true())", "1"),
+        ("number(false())", "0"),
+        ("xs:dayTimeDuration('P1D')=xs:untypedAtomic('PT24H')", "true"),
+        ("xs:untypedAtomic('FF') > xs:hexBinary('00')", "true"),
+        ("max((xs:hexBinary('01'),xs:hexBinary('02')))", "02"),
+        ("empty([] eq 3)", "true"),
+        ("let $f := (1,2,3)!position#0 return $f[2]()", "2"),
+    ] {
+        assert_eq!(eval_str(expr, &doc), expected, "{expr}");
+    }
+}
+
+#[cfg(feature = "xml")]
+#[test]
+fn parsed_document_base() {
+    let strings = pool();
+    let mut sc = StaticContext::new();
+    sc.set_base_uri(Some("https://example.org/a"));
+    let ctx = DynamicContext::new(DocSet::new().with_strings(&strings))
+        .with_static(sc);
+    for expr in [
+        r#"let $d := parse-xml("<?xml version='1.0' encoding='iso-8859-1'?><r>é</r>") return base-uri($d/r) eq static-base-uri() and empty(document-uri($d)) and string($d) eq 'é'"#,
+        "base-uri(json-to-xml('true')) eq static-base-uri()",
+    ] {
+        assert!(
+            parse(expr)
+                .unwrap()
+                .evaluate(&ctx)
+                .unwrap()
+                .effective_boolean_value()
+                .unwrap()
+        );
+    }
+}
+
+#[test]
+fn derived_string_types() {
+    let strings = pool();
+    let doc = Document::new(&strings);
+    for expr in [
+        "let $id:=xs:ID('abc') return $id instance of xs:NCName and $id instance of xs:string",
+        "not(xs:normalizedString('abc') instance of xs:token)",
+        "not('abc' instance of xs:language)",
+        "xs:token(' abc ') eq 'abc'",
+        "map{xs:ID('a'):1}?a eq 1",
+        "upper-case(xs:language('en')) eq 'EN'",
+        "min((xs:NCName('a'),xs:token('b'))) instance of xs:NCName",
+        "serialize(xs:NCName('abc'),map{'method':'json'}) eq '\"abc\"'",
+    ] {
+        assert_eq!(eval_str(expr, &doc), "true", "{expr}");
+    }
+}
+
+#[test]
+fn english_integer_words() {
+    let strings = pool();
+    let doc = Document::new(&strings);
+    for (expr, expected) in [
+        ("format-integer(11,'Ww','en')", "Eleven"),
+        ("format-integer(0,'w;o')", "zeroth"),
+        ("format-integer(100,'w;o')", "one hundredth"),
+        ("format-integer(-25,'W;o')", "-TWENTY-FIFTH"),
+        ("format-integer(2021,'w;o')", "two thousand twenty-first"),
+    ] {
+        assert_eq!(eval_str(expr, &doc), expected, "{expr}");
+    }
+}
+
+#[test]
+fn integer_subtypes_follow_declarations() {
+    let strings = pool();
+    let doc = Document::new(&strings);
+    for expr in [
+        "not(xs:long('1') instance of xs:positiveInteger)",
+        "not(1 instance of xs:long)",
+        "xs:byte(1) instance of xs:long",
+        "xs:positiveInteger(1) instance of xs:nonNegativeInteger",
+        "xs:unsignedLong('18446744073709551615') instance of xs:integer",
+        "map{xs:int(4):'ok'}?4 eq 'ok'",
+        "xs:int(2) + xs:byte(3) eq 5",
+        "not(xs:integer(xs:long(1)) instance of xs:long)",
+    ] {
+        assert_eq!(eval_str(expr, &doc), "true", "{expr}");
+    }
+}
+
+#[test]
+fn static_errors_in_unused_expressions() {
+    let strings = pool();
+    let doc = Document::new(&strings);
+    for expr in [
+        "if (true()) then 1 else let $unbound:x := 2 return $unbound:x",
+        "false() and exists($missing:x)",
+        "for $x in () return missing:foo()",
+    ] {
+        assert_eq!(
+            evaluate(expr, &doc).unwrap_err().code(),
+            ErrorCode::Xpst0081,
+            "{expr}"
+        );
+    }
+    assert_eq!(
+        evaluate("array:filter(['abc'],upper-case#1)", &doc)
+            .unwrap_err()
+            .code(),
+        ErrorCode::Xpty0004
+    );
+}
+
+#[cfg(feature = "xml")]
+#[test]
+fn xml_id_whitespace() {
+    let strings = pool();
+    let doc = Document::parse_xml(
+        &strings,
+        br#"<r xml:id="   abc   " id="   abc   "/>"#,
+    )
+    .unwrap();
+    assert_eq!(eval_str("string(id('abc')/@xml:id)", &doc), "abc");
+    assert_eq!(eval_str("string(/r/@id)", &doc), "   abc   ");
+}

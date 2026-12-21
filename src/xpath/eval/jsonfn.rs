@@ -127,6 +127,11 @@ fn text_arg(
             format!("no text resolver for {uri}"),
         ));
     };
+    let uri = match ctx.static_ctx.base_uri() {
+        Some(base) => uri::resolve_ref(&uri, Some(base))
+            .map_err(|e| Error::new(ErrorCode::Fout1170, e.to_string()))?,
+        None => uri,
+    };
     let text = resolver.text(&uri, encoding.as_deref())?;
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
     if let Some(c) = text.chars().find(|&c| !is_xml_char(c)) {
@@ -138,7 +143,7 @@ fn text_arg(
     Ok(Some(text.into()))
 }
 
-fn is_xml_char(c: char) -> bool {
+pub(super) fn is_xml_char(c: char) -> bool {
     matches!(c as u32, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..)
 }
 
@@ -202,11 +207,11 @@ fn json_options(
     }
     if let Some(seq) = get(map, "duplicates") {
         let name = match seq.first().and_then(Item::as_atomic) {
-            Some(Atomic::String(s) | Atomic::UntypedAtomic(s))
-                if seq.len() == 1 =>
-            {
-                s.clone()
-            }
+            Some(
+                Atomic::String(s)
+                | Atomic::DerivedString(s, _)
+                | Atomic::UntypedAtomic(s),
+            ) if seq.len() == 1 => s.clone(),
             _ => return Err(type_error("duplicates", "an xs:string")),
         };
         opts.duplicates = Duplicates::from_name(&name).ok_or_else(|| {
@@ -241,11 +246,11 @@ fn parse_with<'g>(
         let arg = Sequence::from(Atomic::string(escape));
         let out = eval_call_item(f, &[arg], ctx, host)?;
         match out.first().and_then(Item::as_atomic) {
-            Some(Atomic::String(s) | Atomic::UntypedAtomic(s))
-                if out.len() == 1 =>
-            {
-                Ok(s.to_string())
-            }
+            Some(
+                Atomic::String(s)
+                | Atomic::DerivedString(s, _)
+                | Atomic::UntypedAtomic(s),
+            ) if out.len() == 1 => Ok(s.to_string()),
             _ => Err(type_error("fallback", "a function returning xs:string")),
         }
     };
@@ -325,7 +330,7 @@ fn json_to_xml<'g>(
     })?;
     let doc = json::to_document(&json, strings, opts.escape)?;
     let node = doc.document_node();
-    let id = ctx.docs.add_created(doc);
+    let id = ctx.docs.store_created(doc, false, ctx.static_ctx.base_uri());
     Ok(Sequence::from(Node::dom(id, node)))
 }
 

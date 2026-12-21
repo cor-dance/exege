@@ -273,6 +273,9 @@ pub(super) fn aggregate(
     }
     let count = values.len();
     let extrema = matches!(name, "min" | "max");
+    let mixed_uri = values
+        .iter()
+        .any(|v| matches!(v, Atomic::String(_) | Atomic::DerivedString(_, _)));
     let double = values
         .iter()
         .any(|v| matches!(v, Atomic::Double(_) | Atomic::UntypedAtomic(_)));
@@ -284,7 +287,7 @@ pub(super) fn aggregate(
             *v = Atomic::double(v.to_f64()?);
         } else if float && v.atomic_type().is_numeric() {
             *v = Atomic::float(v.to_f64()? as f32);
-        } else if extrema && matches!(v, Atomic::AnyUri(_)) {
+        } else if extrema && mixed_uri && matches!(v, Atomic::AnyUri(_)) {
             *v = Atomic::string(&v.to_xpath_string());
         }
     }
@@ -295,7 +298,13 @@ pub(super) fn aggregate(
         && !(extrema
             && matches!(
                 acc,
-                Atomic::Boolean(_) | Atomic::String(_) | Atomic::DateTime(_)
+                Atomic::Boolean(_)
+                    | Atomic::String(_)
+                    | Atomic::DerivedString(_, _)
+                    | Atomic::AnyUri(_)
+                    | Atomic::DateTime(_)
+                    | Atomic::HexBinary(_)
+                    | Atomic::Base64Binary(_)
             ))
     {
         return Err(invalid());

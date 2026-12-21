@@ -109,6 +109,49 @@ fn write_value_lexical(value: &Value<'_>) -> String {
     }
 }
 
+/// The built-in XSD types derived from `xs:integer`.
+///
+/// ```
+/// use exege::xdm::{AtomicType, DerivedIntegerType};
+/// let ty = AtomicType::DerivedInteger(DerivedIntegerType::Long);
+/// assert_eq!(ty.local_name(), "long");
+/// ```
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DerivedIntegerType {
+    Long,
+    Int,
+    Short,
+    Byte,
+    UnsignedLong,
+    UnsignedInt,
+    UnsignedShort,
+    UnsignedByte,
+    PositiveInteger,
+    NegativeInteger,
+    NonPositiveInteger,
+    NonNegativeInteger,
+}
+
+/// The built-in XSD types derived from `xs:string`.
+///
+/// ```
+/// use exege::xdm::{AtomicType, DerivedStringType};
+/// let ty = AtomicType::DerivedString(DerivedStringType::NcName);
+/// assert_eq!(ty.local_name(), "NCName");
+/// ```
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DerivedStringType {
+    NormalizedString,
+    Token,
+    Language,
+    Name,
+    NcName,
+    NmToken,
+    Id,
+    IdRef,
+    Entity,
+}
+
 /// The XSD / XDM 4.0 type name of an [`Atomic`] value.
 ///
 /// ```
@@ -119,6 +162,8 @@ fn write_value_lexical(value: &Value<'_>) -> String {
 /// ```
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum AtomicType {
+    DerivedInteger(DerivedIntegerType),
+    DerivedString(DerivedStringType),
     UntypedAtomic,
     String,
     Boolean,
@@ -155,8 +200,33 @@ impl AtomicType {
         match self {
             AtomicType::UntypedAtomic => "untypedAtomic",
             AtomicType::String => "string",
+            AtomicType::DerivedString(t) => match t {
+                DerivedStringType::NormalizedString => "normalizedString",
+                DerivedStringType::Token => "token",
+                DerivedStringType::Language => "language",
+                DerivedStringType::Name => "Name",
+                DerivedStringType::NcName => "NCName",
+                DerivedStringType::NmToken => "NMTOKEN",
+                DerivedStringType::Id => "ID",
+                DerivedStringType::IdRef => "IDREF",
+                DerivedStringType::Entity => "ENTITY",
+            },
             AtomicType::Boolean => "boolean",
             AtomicType::Integer => "integer",
+            AtomicType::DerivedInteger(t) => match t {
+                DerivedIntegerType::Long => "long",
+                DerivedIntegerType::Int => "int",
+                DerivedIntegerType::Short => "short",
+                DerivedIntegerType::Byte => "byte",
+                DerivedIntegerType::UnsignedLong => "unsignedLong",
+                DerivedIntegerType::UnsignedInt => "unsignedInt",
+                DerivedIntegerType::UnsignedShort => "unsignedShort",
+                DerivedIntegerType::UnsignedByte => "unsignedByte",
+                DerivedIntegerType::PositiveInteger => "positiveInteger",
+                DerivedIntegerType::NegativeInteger => "negativeInteger",
+                DerivedIntegerType::NonPositiveInteger => "nonPositiveInteger",
+                DerivedIntegerType::NonNegativeInteger => "nonNegativeInteger",
+            },
             AtomicType::Decimal => "decimal",
             AtomicType::Float => "float",
             AtomicType::Double => "double",
@@ -191,6 +261,7 @@ impl AtomicType {
         matches!(
             self,
             AtomicType::Integer
+                | AtomicType::DerivedInteger(_)
                 | AtomicType::Decimal
                 | AtomicType::Float
                 | AtomicType::Double
@@ -200,8 +271,8 @@ impl AtomicType {
 
 /// An arbitrary-precision `xs:integer` value.
 ///
-/// Values that fit in `i64` are always stored as [`Integer::Small`],
-/// so `Small` and `Big` never overlap.
+/// Plain integers use `Small` when they fit in `i64`. Derived integers
+/// retain their declared type and canonical digits.
 ///
 /// ```
 /// use exege::xdm::Integer;
@@ -214,6 +285,7 @@ impl AtomicType {
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Integer {
+    Derived(Box<str>, DerivedIntegerType),
     Small(i64),
     Big(Box<str>),
 }
@@ -264,6 +336,7 @@ impl Integer {
         match self {
             Integer::Small(i) => Some(*i),
             Integer::Big(_) => None,
+            Integer::Derived(s, _) => s.parse().ok(),
         }
     }
 
@@ -275,7 +348,7 @@ impl Integer {
     /// assert!(!Integer::from(-1).is_zero());
     /// ```
     pub fn is_zero(&self) -> bool {
-        matches!(self, Integer::Small(0))
+        self.as_i64() == Some(0)
     }
 
     /// Converts the integer to `f64` (rounding if outside `f64`
@@ -288,7 +361,9 @@ impl Integer {
     pub fn to_f64(&self) -> f64 {
         match self {
             Integer::Small(i) => *i as f64,
-            Integer::Big(s) => s.parse::<f64>().unwrap_or(f64::NAN),
+            Integer::Big(s) | Integer::Derived(s, _) => {
+                s.parse::<f64>().unwrap_or(f64::NAN)
+            }
         }
     }
 
@@ -296,6 +371,9 @@ impl Integer {
     pub(crate) fn cmp_num(&self, other: &Self) -> Ordering {
         match (self, other) {
             (Integer::Small(a), Integer::Small(b)) => a.cmp(b),
+            (Integer::Derived(..), _) | (_, Integer::Derived(..)) => {
+                cmp_int_str(&self.to_string(), &other.to_string())
+            }
             (Integer::Small(a), Integer::Big(b)) => {
                 if b.starts_with('-') {
                     Ordering::Greater
@@ -326,7 +404,7 @@ impl fmt::Display for Integer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Integer::Small(i) => write!(f, "{i}"),
-            Integer::Big(s) => f.write_str(s),
+            Integer::Big(s) | Integer::Derived(s, _) => f.write_str(s),
         }
     }
 }
@@ -640,6 +718,12 @@ impl Duration {
         seconds: u64,
         mut fraction: Option<(u64, u8)>,
     ) -> Result<Self> {
+        if months > i64::MAX as u64 {
+            return Err(Error::new(
+                ErrorCode::Fodt0002,
+                "duration months overflow",
+            ));
+        }
         if let Some((mut val, mut digits)) = fraction {
             if digits == 0 || digits > 19 {
                 return Err(Error::new(
@@ -1006,6 +1090,7 @@ impl fmt::Display for Duration {
 /// ```
 #[derive(Clone, Debug, PartialEq)]
 pub enum Atomic {
+    DerivedString(Box<str>, DerivedStringType),
     UntypedAtomic(Box<str>),
     String(Box<str>),
     Boolean(bool),
@@ -1133,7 +1218,11 @@ impl Atomic {
         match self {
             Atomic::UntypedAtomic(_) => AtomicType::UntypedAtomic,
             Atomic::String(_) => AtomicType::String,
+            Atomic::DerivedString(_, t) => AtomicType::DerivedString(*t),
             Atomic::Boolean(_) => AtomicType::Boolean,
+            Atomic::Integer(Integer::Derived(_, t)) => {
+                AtomicType::DerivedInteger(*t)
+            }
             Atomic::Integer(_) => AtomicType::Integer,
             Atomic::Decimal(_) => AtomicType::Decimal,
             Atomic::Float(_) => AtomicType::Float,
@@ -1189,10 +1278,15 @@ impl Atomic {
         match self {
             Atomic::UntypedAtomic(s)
             | Atomic::String(s)
+            | Atomic::DerivedString(s, _)
             | Atomic::AnyUri(s) => OwnedValue::Str(s.clone()),
             Atomic::Boolean(b) => OwnedValue::Bool(*b),
             Atomic::Integer(Integer::Small(i)) => OwnedValue::Int(*i),
             Atomic::Integer(Integer::Big(s)) => OwnedValue::BigInt(s.clone()),
+            Atomic::Integer(Integer::Derived(s, _)) => s
+                .parse()
+                .map(OwnedValue::Int)
+                .unwrap_or_else(|_| OwnedValue::BigInt(s.clone())),
             Atomic::Decimal(DecimalValue::Small(d)) => OwnedValue::Decimal(*d),
             Atomic::Decimal(DecimalValue::Big(s)) => {
                 OwnedValue::BigDecimal(s.clone())
@@ -1230,6 +1324,7 @@ impl Atomic {
         match self {
             Atomic::UntypedAtomic(s)
             | Atomic::String(s)
+            | Atomic::DerivedString(s, _)
             | Atomic::AnyUri(s) => s.to_string(),
             Atomic::Boolean(b) => {
                 if *b { "true" } else { "false" }.to_string()
@@ -1271,7 +1366,9 @@ impl Atomic {
             Atomic::Decimal(d) => Ok(d.to_f64()),
             Atomic::Float(f) => Ok(*f as f64),
             Atomic::Double(d) => Ok(*d),
-            Atomic::UntypedAtomic(s) | Atomic::String(s) => parse_xpath_f64(s),
+            Atomic::UntypedAtomic(s)
+            | Atomic::String(s)
+            | Atomic::DerivedString(s, _) => parse_xpath_f64(s),
             _ => Err(Error::new(
                 ErrorCode::Xpty0004,
                 format!(
@@ -1306,6 +1403,7 @@ impl Atomic {
         match self {
             Atomic::Boolean(b) => Ok(*b),
             Atomic::String(s)
+            | Atomic::DerivedString(s, _)
             | Atomic::UntypedAtomic(s)
             | Atomic::AnyUri(s) => Ok(!s.is_empty()),
             Atomic::Integer(i) => Ok(!i.is_zero()),
@@ -1340,9 +1438,11 @@ impl Atomic {
         match (self, other) {
             (
                 Atomic::String(a)
+                | Atomic::DerivedString(a, _)
                 | Atomic::UntypedAtomic(a)
                 | Atomic::AnyUri(a),
                 Atomic::String(b)
+                | Atomic::DerivedString(b, _)
                 | Atomic::UntypedAtomic(b)
                 | Atomic::AnyUri(b),
             ) => a == b,
@@ -1671,6 +1771,7 @@ fn parse_date_part(s: &str) -> Result<(i64, u8, u8)> {
             format!("date out of range: {s:?}"),
         ));
     }
+    check_day(days_from_civil(year, m, d))?;
     Ok((year, m, d))
 }
 
@@ -1785,8 +1886,23 @@ pub(crate) fn days_from_civil(y: i64, m: u8, d: u8) -> i128 {
     era * 146_097 + doe - 719_468
 }
 
+// Bound each era to a signed 64-bit day count. Year zero is 1 BCE.
+// Keep intermediate arithmetic in i128 so overflow is reported.
+fn check_day(day: i128) -> Result<()> {
+    let epoch = days_from_civil(
+        if day < days_from_civil(0, 1, 1) { 0 } else { 1 },
+        1,
+        1,
+    );
+    if day.abs_diff(epoch) > i64::MAX as u128 {
+        return Err(Error::new(ErrorCode::Fodt0001, "date exceeds day range"));
+    }
+    Ok(())
+}
+
 /// Converts days since 1970-01-01 back to Gregorian `(y, m, d)`.
 pub(crate) fn civil_from_days(z: i128) -> Result<(i64, u8, u8)> {
+    check_day(z)?;
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -1897,6 +2013,7 @@ pub(crate) fn add_months(
     let year = checked_year(total.div_euclid(12))?;
     let month = (total.rem_euclid(12) + 1) as u8;
     let day = dt.day.min(days_in_month(year, month));
+    check_day(days_from_civil(year, month, day))?;
     Ok(DateTime { year, month, day, ..*dt })
 }
 

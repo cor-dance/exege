@@ -111,6 +111,16 @@ fn unsupported(uri: &str) -> Error {
     Error::new(ErrorCode::Foch0002, format!("unsupported collation {uri}"))
 }
 
+pub(super) fn resolve_arg(
+    arg: &Sequence,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Collation> {
+    let name = string_arg(arg, ctx)?;
+    let absolute = uri::resolve_ref(&name, ctx.static_ctx.base_uri())
+        .map_err(|_| unsupported(&name))?;
+    Collation::resolve(&absolute)
+}
+
 impl Collation {
     /// Resolves a collation URI.
     pub(super) fn resolve(uri: &str) -> Result<Self> {
@@ -436,6 +446,20 @@ pub(super) fn call(
 ) -> Option<Result<Sequence>> {
     let text = |i: usize| opt_string(&vals[i], ctx);
     Some((|| match local {
+        "contains-token" => {
+            let token = string_arg(&vals[1], ctx)?;
+            let token = token.trim_matches([' ', '\t', '\r', '\n']);
+            for item in vals[0].iter() {
+                if ctx
+                    .item_string(item)?
+                    .split_ascii_whitespace()
+                    .any(|s| collation.compare(s, token) == Ordering::Equal)
+                {
+                    return Ok(Sequence::from(Atomic::boolean(true)));
+                }
+            }
+            Ok(Sequence::from(Atomic::boolean(false)))
+        }
         "collation-key" => {
             let key = collation.key(&text(0)?);
             Ok(Sequence::from(Atomic::Base64Binary(key.into())))

@@ -67,6 +67,8 @@ pub enum ErrorCode {
     Foap0001,
     /// `err:XPTY0004`: general type error.
     Xpty0004,
+    /// `err:XPTY0117`: untyped value for a namespace-sensitive type.
+    Xpty0117,
     /// `err:XQST0070`: reserved namespace URI.
     Xqst0070,
     /// `err:XQST0039`: duplicate function parameter.
@@ -422,6 +424,7 @@ impl ErrorCode {
             "FOTY0015" => ErrorCode::Foty0015,
             "FOAP0001" => ErrorCode::Foap0001,
             "XPTY0004" => ErrorCode::Xpty0004,
+            "XPTY0117" => ErrorCode::Xpty0117,
             "XQST0070" => ErrorCode::Xqst0070,
             "XQST0039" => ErrorCode::Xqst0039,
             "XPST0051" => ErrorCode::Xpst0051,
@@ -607,6 +610,7 @@ impl ErrorCode {
             ErrorCode::Foty0015 => "FOTY0015",
             ErrorCode::Foap0001 => "FOAP0001",
             ErrorCode::Xpty0004 => "XPTY0004",
+            ErrorCode::Xpty0117 => "XPTY0117",
             ErrorCode::Xqst0070 => "XQST0070",
             ErrorCode::Xqst0039 => "XQST0039",
             ErrorCode::Xpst0051 => "XPST0051",

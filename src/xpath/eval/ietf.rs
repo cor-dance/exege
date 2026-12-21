@@ -133,7 +133,10 @@ pub(super) fn parse_date(
         return Ok(Sequence::empty());
     }
     let atom = single_atomic(arg, ctx)?;
-    let (Atomic::String(s) | Atomic::UntypedAtomic(s)) = atom else {
+    let (Atomic::String(s)
+    | Atomic::DerivedString(s, _)
+    | Atomic::UntypedAtomic(s)) = atom
+    else {
         return Err(Error::new(ErrorCode::Xpty0004, "expected string"));
     };
     let dt = parse_fields(&s)
