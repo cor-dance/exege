@@ -57,8 +57,22 @@ pub(super) fn call<'g>(
             })
         }
         ("unparsed-text-available", [href] | [href, _]) => {
-            let ok = matches!(text_arg(href, vals.get(1), ctx), Ok(Some(_)));
-            Ok(Sequence::from(Atomic::boolean(ok)))
+            match text_arg(href, vals.get(1), ctx) {
+                Err(e)
+                    if !matches!(
+                        e.code(),
+                        ErrorCode::Fout1170
+                            | ErrorCode::Fout1190
+                            | ErrorCode::Fout1200
+                    ) =>
+                {
+                    Err(e)
+                }
+                result => Ok(Sequence::from(Atomic::boolean(matches!(
+                    result,
+                    Ok(Some(_))
+                )))),
+            }
         }
         _ => return None,
     })
@@ -95,16 +109,11 @@ fn text_arg(
     encoding: Option<&Sequence>,
     ctx: &DynamicContext<'_, '_>,
 ) -> Result<Option<String>> {
+    let encoding = encoding.map(|e| string_arg(e, ctx)).transpose()?;
     if href.is_empty() {
         return Ok(None);
     }
-    let uri = single_atomic(href, ctx)?.to_xpath_string();
-    let encoding = match encoding {
-        Some(e) if !e.is_empty() => {
-            Some(single_atomic(e, ctx)?.to_xpath_string())
-        }
-        _ => None,
-    };
+    let uri = string_arg(href, ctx)?;
     // §14.8.1: a fragment identifier makes the URI invalid.
     if uri.contains('#') {
         return Err(Error::new(

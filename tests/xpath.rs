@@ -1156,3 +1156,84 @@ fn xml_fragment_document_axes() {
         );
     }
 }
+
+#[test]
+fn arrow_targets_and_static_names() {
+    let strings = pool();
+    let doc = Document::new(&strings);
+    for (expr, expected) in [
+        ("-1 => abs()", "1"),
+        ("3 => (abs#1)()", "3"),
+        ("let $f := 'a' => concat(?) return $f('b')", "ab"),
+        ("let $Q{ a b }v := 4 return $Q{a   b}v", "4"),
+        ("3 => (map{3:7})()", "7"),
+        ("empty([1]?())", "true"),
+        ("empty(map{1:2}[exists(?())])", "true"),
+    ] {
+        assert_eq!(eval_str(expr, &doc), expected, "{expr}");
+    }
+    for (expr, code) in [
+        ("map#1", "XPST0003"),
+        ("concat#2(1, ?, 3)", "XPTY0004"),
+        ("apply(abs#1, [])", "FOAP0001"),
+        ("(1,2)/count()", "XPST0017"),
+        ("switch()", "XPST0003"),
+        ("1/child::*", "XPTY0019"),
+        ("1[..]", "XPTY0020"),
+        ("missing:*", "XPST0081"),
+        ("document-node(text())", "XPST0003"),
+        ("schema-element(missing:name)", "XPST0081"),
+        ("document-node(schema-element(a))", "XPST0008"),
+        ("schema-attribute(id)", "XPST0008"),
+        ("function($Q{ }x,$x){1}", "XQST0039"),
+        ("() instance of map(xs:string, xs:missing)", "XPST0051"),
+        ("1 castable as xs:missing", "XPST0051"),
+        ("function($x as xs:NMTOKENS){$x}", "XPST0051"),
+    ] {
+        assert_eq!(
+            evaluate(expr, &doc).unwrap_err().code().as_str(),
+            code,
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn inline_function_conversion() {
+    let strings = pool();
+    let doc = Document::new(&strings);
+    for expr in [
+        "function($x as xs:double){$x instance of xs:double}(1)",
+        "function($x as xs:string){$x instance of xs:string}(xs:anyURI('a'))",
+        "function() as xs:decimal {xs:untypedAtomic('2')}() instance of xs:decimal",
+    ] {
+        assert_eq!(eval_str(expr, &doc), "true", "{expr}");
+    }
+}
+
+#[test]
+fn builtin_argument_types_and_cardinality() {
+    let strings = pool();
+    let doc = Document::new(&strings);
+    for expr in [
+        "array:get([1], 1.5)",
+        "remove((1,2), '1')",
+        "translate('a', (), '')",
+        "unparsed-text-available('a', 1)",
+        "string-length(('a','b'))",
+        "for-each((1,2), upper-case#1)",
+        "concat((1,2),3)",
+        "codepoints-to-string('65')",
+    ] {
+        assert_eq!(
+            evaluate(expr, &doc).unwrap_err().code(),
+            ErrorCode::Xpty0004,
+            "{expr}"
+        );
+    }
+    assert_eq!(eval_str("upper-case(xs:anyURI('abc'))", &doc), "ABC");
+    assert_eq!(
+        eval_str("codepoints-to-string(xs:untypedAtomic('65'))", &doc),
+        "A"
+    );
+}

@@ -446,7 +446,7 @@ impl Parser {
     }
 
     fn parse_cast_as(&mut self) -> Result<Expr> {
-        let expr = self.parse_unary()?;
+        let expr = self.parse_arrow()?;
         if self.eat_kw("cast") {
             self.expect_kw("as")?;
             let ty = self.parse_single_type()?;
@@ -554,26 +554,43 @@ impl Parser {
                 expr: Box::new(expr),
             });
         }
-        self.parse_arrow()
+        self.parse_simple_map()
     }
 
     fn parse_arrow(&mut self) -> Result<Expr> {
-        let mut expr = self.parse_simple_map()?;
+        let mut expr = self.parse_unary()?;
         while self.eat(&TokenKind::Arrow) {
-            if self.eat(&TokenKind::Dollar) {
-                let var = self.parse_qname()?;
-                let raw_args = self.parse_opt_arg_list()?;
-                let mut args = vec![Some(expr)];
-                args.extend(raw_args);
-                expr = Expr::DynamicCall {
-                    callee: Box::new(Expr::VarRef(var)),
-                    args,
-                };
+            let callee = if matches!(
+                self.peek_kind(),
+                Some(TokenKind::Dollar | TokenKind::LParen)
+            ) {
+                self.parse_primary()?
             } else {
                 let name = self.parse_qname()?;
-                let args = self.parse_arg_list()?;
-                expr = Expr::Arrow { base: Box::new(expr), name, args };
-            }
+                Self::check_function_name(&name)?;
+                let args = self.parse_opt_arg_list()?;
+                if args.iter().all(Option::is_some) {
+                    expr = Expr::Arrow {
+                        base: Box::new(expr),
+                        name,
+                        args: args.into_iter().flatten().collect(),
+                    };
+                } else {
+                    let arity = args.len() + 1;
+                    let callee =
+                        Box::new(Expr::NamedFunctionRef { name, arity });
+                    expr = Expr::DynamicCall {
+                        callee,
+                        args: core::iter::once(Some(expr))
+                            .chain(args)
+                            .collect(),
+                    };
+                }
+                continue;
+            };
+            let mut args = vec![Some(expr)];
+            args.extend(self.parse_opt_arg_list()?);
+            expr = Expr::DynamicCall { callee: Box::new(callee), args };
         }
         Ok(expr)
     }
@@ -801,10 +818,7 @@ impl Parser {
                 Ok(LookupKey::Integer(idx))
             }
             Some(TokenKind::LParen) => {
-                self.pos += 1;
-                let inner = self.parse_expr()?;
-                self.expect(&TokenKind::RParen, "')'")?;
-                Ok(LookupKey::Expr(Box::new(inner)))
+                Ok(LookupKey::Expr(Box::new(self.parse_primary()?)))
             }
             other => Err(self.err(&format!(
                 "expected lookup key after '?', found {other:?}"
@@ -953,6 +967,7 @@ impl Parser {
     }
 
     fn parse_named_call_or_ref(&mut self, name: QNameRef) -> Result<Expr> {
+        Self::check_function_name(&name)?;
         if self.eat(&TokenKind::Hash) {
             let Some(Token { kind: TokenKind::IntLit(s), .. }) = self.bump()
             else {
@@ -1004,20 +1019,36 @@ impl Parser {
         Ok(args)
     }
 
-    fn parse_arg_list(&mut self) -> Result<Vec<Expr>> {
-        self.expect(&TokenKind::LParen, "'('")?;
-        if self.eat(&TokenKind::RParen) {
-            return Ok(Vec::new());
+    fn check_function_name(name: &QNameRef) -> Result<()> {
+        if matches!(name, QNameRef::Prefixed { prefix: None, .. })
+            && matches!(
+                name.local(),
+                "array"
+                    | "attribute"
+                    | "comment"
+                    | "document-node"
+                    | "element"
+                    | "empty-sequence"
+                    | "function"
+                    | "if"
+                    | "item"
+                    | "map"
+                    | "namespace-node"
+                    | "node"
+                    | "processing-instruction"
+                    | "schema-attribute"
+                    | "schema-element"
+                    | "switch"
+                    | "text"
+                    | "typeswitch"
+            )
+        {
+            return Err(Error::new(
+                ErrorCode::Xpst0003,
+                "reserved function name",
+            ));
         }
-        let mut args = Vec::new();
-        loop {
-            args.push(self.parse_expr_single()?);
-            if !self.eat(&TokenKind::Comma) {
-                break;
-            }
-        }
-        self.expect(&TokenKind::RParen, "')'")?;
-        Ok(args)
+        Ok(())
     }
 
     fn parse_axis_step(&mut self) -> Result<Step> {
@@ -1066,6 +1097,8 @@ impl Parser {
                         | "element"
                         | "attribute"
                         | "namespace-node"
+                        | "schema-element"
+                        | "schema-attribute"
                 )
         )
     }
@@ -1088,6 +1121,10 @@ impl Parser {
             "text" => NodeTest::Text,
             "comment" => NodeTest::Comment,
             "namespace-node" => NodeTest::NamespaceNode,
+            "schema-element" => NodeTest::SchemaElement(self.parse_qname()?),
+            "schema-attribute" => {
+                NodeTest::SchemaAttribute(self.parse_qname()?)
+            }
             "processing-instruction" => {
                 if self.peek_kind() == Some(&TokenKind::RParen) {
                     NodeTest::ProcessingInstruction(None)
@@ -1109,6 +1146,11 @@ impl Parser {
                 if self.peek_kind() == Some(&TokenKind::RParen) {
                     NodeTest::Document(None)
                 } else {
+                    if !self.is_kw("element") && !self.is_kw("schema-element")
+                    {
+                        return Err(self
+                            .err("expected element test in document-node()"));
+                    }
                     let inner = self.parse_kind_test()?;
                     NodeTest::Document(Some(Box::new(inner)))
                 }

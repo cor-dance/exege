@@ -202,6 +202,8 @@ impl StaticContext {
                 ("fn".into(), FN_NS.into()),
                 ("map".into(), MAP_NS.into()),
                 ("array".into(), ARRAY_NS.into()),
+                #[cfg(feature = "std")]
+                ("math".into(), mathfn::MATH_NS.into()),
             ],
             default_element_ns: "".into(),
             decimal_formats: Rc::new(vec![(None, DecimalFormat::new())]),
@@ -1204,11 +1206,13 @@ fn eval_expr<'g>(
             eval_call(name, &all_args, ctx, host)
         }
         Expr::InstanceOf { expr, ty } => {
+            validate_type(ty, &ctx.static_ctx)?;
             let seq = eval_expr(expr, ctx, host)?;
             let ok = matches_sequence_type(&seq, ty, ctx)?;
             Ok(Sequence::from(Atomic::boolean(ok)))
         }
         Expr::TreatAs { expr, ty } => {
+            validate_type(ty, &ctx.static_ctx)?;
             let seq = eval_expr(expr, ctx, host)?;
             if matches_sequence_type(&seq, ty, ctx)? {
                 Ok(seq)
@@ -1226,6 +1230,7 @@ fn eval_expr<'g>(
                     if matches!(
                         e.code(),
                         ErrorCode::Xpst0080
+                            | ErrorCode::Xpst0051
                             | ErrorCode::Xpst0081
                             | ErrorCode::Xpst0003
                     ) =>
@@ -1256,8 +1261,20 @@ fn eval_expr<'g>(
         Expr::InlineFunction { params, ret, body } => {
             let mut resolved = Vec::with_capacity(params.len());
             for (q, ty) in params {
-                resolved
-                    .push((ctx.static_ctx.resolve_var_name(q)?, ty.clone()));
+                let name = ctx.static_ctx.resolve_var_name(q)?;
+                if resolved.iter().any(|(n, _)| n == &name) {
+                    return Err(Error::new(
+                        ErrorCode::Xqst0039,
+                        "duplicate function parameter",
+                    ));
+                }
+                if let Some(t) = ty {
+                    validate_type(t, &ctx.static_ctx)?;
+                }
+                resolved.push((name, ty.clone()));
+            }
+            if let Some(t) = ret {
+                validate_type(t, &ctx.static_ctx)?;
             }
             let arity = resolved.len();
             let f = XdmFunction::new(
@@ -1284,6 +1301,12 @@ fn eval_expr<'g>(
             let target = target_seq.first().unwrap().clone();
             let has_placeholder = args.iter().any(Option::is_none);
             if has_placeholder {
+                if item_function_arity(&target)? != args.len() {
+                    return Err(Error::new(
+                        ErrorCode::Xpty0004,
+                        "partial application arity mismatch",
+                    ));
+                }
                 let mut bound = Vec::with_capacity(args.len());
                 let mut open = 0usize;
                 for a in args {
@@ -1365,7 +1388,8 @@ fn eval_call_item<'g>(
                     "array invocation expects 1 argument",
                 ));
             }
-            let idx = single_atomic(&args[0], &call_ctx)?.to_f64()? as i64;
+            let idx =
+                array_index(single_atomic(&args[0], &call_ctx)?, &call_ctx)?;
             array_get_1based(a, idx)
         }
         Item::Function(f) => {
@@ -1397,29 +1421,12 @@ fn eval_call_item<'g>(
                     inner.static_ctx = static_ctx.clone();
                     inner.vars = closure_vars.clone();
                     for ((pname, pty), arg) in params.iter().zip(args.iter()) {
-                        if let Some(ty) = pty {
-                            if !matches_sequence_type(arg, ty, &inner)? {
-                                return Err(Error::new(
-                                    ErrorCode::Xpty0004,
-                                    format!(
-                                        "argument for ${} does not match type",
-                                        pname.as_name().local_name()
-                                    ),
-                                ));
-                            }
-                        }
-                        inner.bind_var(pname.clone(), arg.clone());
+                        let value =
+                            function_conversion(arg, pty.as_ref(), &inner)?;
+                        inner.bind_var(pname.clone(), value);
                     }
                     let res = eval_expr(body, &inner, host)?;
-                    if let Some(rty) = ret {
-                        if !matches_sequence_type(&res, rty, &inner)? {
-                            return Err(Error::new(
-                                ErrorCode::Xpty0004,
-                                "function return value does not match type",
-                            ));
-                        }
-                    }
-                    Ok(res)
+                    function_conversion(&res, ret.as_ref(), &inner)
                 }
                 Callable::Named { name, arity, static_ctx } => {
                     if args.len() != *arity {
@@ -1474,9 +1481,15 @@ fn eval_cast_single(
     ctx: &DynamicContext<'_, '_>,
 ) -> Result<Sequence> {
     let qn = ctx.static_ctx.resolve_element_name(&ty.name)?;
-    if qn.as_name().uri() != XS_NS {
+    if qn.as_name().uri() != XS_NS
+        || !(cast::constructor(qn.as_name().local_name())
+            || matches!(
+                qn.as_name().local_name(),
+                "NOTATION" | "anyAtomicType"
+            ))
+    {
         return Err(Error::new(
-            ErrorCode::Xpst0003,
+            ErrorCode::Xpst0051,
             format!("unknown cast target type {}", qn.as_name().local_name()),
         ));
     }
@@ -1493,6 +1506,143 @@ fn eval_cast_single(
         ));
     }
     eval_xs_cast(qn.as_name().local_name(), core::slice::from_ref(seq), ctx)
+}
+
+fn validate_node_test(test: &NodeTest, ctx: &StaticContext) -> Result<()> {
+    let name = match test {
+        NodeTest::Name(n)
+        | NodeTest::Element(Some(n))
+        | NodeTest::Attribute(Some(n)) => n,
+        NodeTest::SchemaElement(q) | NodeTest::SchemaAttribute(q) => {
+            ctx.resolve_element_name(q)?;
+            return Err(Error::new(
+                ErrorCode::Xpst0008,
+                format!("no schema declaration for {}", q.local()),
+            ));
+        }
+        NodeTest::Typed { test, type_name } => {
+            let name = ctx.resolve_element_name(type_name)?;
+            let q = name.as_name();
+            if q.uri() != XS_NS
+                || !(cast::constructor(q.local_name())
+                    || matches!(
+                        q.local_name(),
+                        "anyType"
+                            | "anySimpleType"
+                            | "untyped"
+                            | "anyAtomicType"
+                            | "NOTATION"
+                            | "dateTimeStamp"
+                    ))
+            {
+                return Err(Error::new(
+                    ErrorCode::Xpst0008,
+                    "unknown schema type",
+                ));
+            }
+            return validate_node_test(test, ctx);
+        }
+        NodeTest::Document(Some(t)) => {
+            return validate_node_test(t, ctx);
+        }
+        _ => return Ok(()),
+    };
+    match name {
+        NameTest::Name(q) => {
+            ctx.resolve_element_name(q)?;
+        }
+        NameTest::PrefixWildcard(p) if ctx.namespace_uri(p).is_none() => {
+            return Err(Error::new(
+                ErrorCode::Xpst0081,
+                format!("unbound prefix '{p}'"),
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_atomic_type(q: &QNameRef, ctx: &StaticContext) -> Result<()> {
+    let name = ctx.resolve_element_name(q)?;
+    let local = name.as_name().local_name();
+    if name.as_name().uri() == XS_NS
+        && !matches!(local, "NMTOKENS" | "IDREFS" | "ENTITIES")
+        && (cast::constructor(local)
+            || matches!(local, "anyAtomicType" | "NOTATION" | "dateTimeStamp"))
+    {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorCode::Xpst0051,
+        format!("unknown atomic type {local}"),
+    ))
+}
+
+fn validate_type(ty: &SequenceType, ctx: &StaticContext) -> Result<()> {
+    let SequenceType::Items { item, .. } = ty else { return Ok(()) };
+    match item {
+        ItemType::Atomic(q) => validate_atomic_type(q, ctx),
+        ItemType::Node(t) => validate_node_test(t, ctx),
+        ItemType::Map { key, value } => {
+            validate_atomic_type(key, ctx)?;
+            validate_type(value, ctx)
+        }
+        ItemType::Array(member) => validate_type(member, ctx),
+        ItemType::Function { params, ret } => {
+            for p in params {
+                validate_type(p, ctx)?;
+            }
+            validate_type(ret, ctx)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn function_conversion(
+    value: &Sequence,
+    ty: Option<&SequenceType>,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Sequence> {
+    let Some(ty) = ty else { return Ok(value.clone()) };
+    let converted = if let SequenceType::Items {
+        item: ItemType::Atomic(q),
+        ..
+    } = ty
+    {
+        let local = q.local();
+        let mut result = Sequence::empty();
+        for a in ctx.docs.atomize_sequence(value, ctx.atomization)? {
+            let atom = match a {
+                Atomic::UntypedAtomic(_)
+                    if !matches!(local, "anyAtomicType" | "untypedAtomic") =>
+                {
+                    cast::convert(a, local, ctx)?
+                }
+                Atomic::AnyUri(s) if local == "string" => Atomic::String(s),
+                Atomic::Integer(_) | Atomic::Decimal(_)
+                    if matches!(local, "double" | "float") =>
+                {
+                    cast::convert(a, local, ctx)?
+                }
+                Atomic::Float(_) if local == "double" => {
+                    cast::convert(a, local, ctx)?
+                }
+                _ => a,
+            };
+            result.push(Item::from(atom));
+        }
+        result
+    } else {
+        value.clone()
+    };
+    if matches_sequence_type(&converted, ty, ctx)? {
+        Ok(converted)
+    } else {
+        Err(Error::new(
+            ErrorCode::Xpty0004,
+            "function value does not match declared type",
+        ))
+    }
 }
 
 fn matches_sequence_type(
@@ -1692,7 +1842,7 @@ fn eval_lookup<'g>(
                 LookupKey::Expr(e) => {
                     let ks = eval_expr(e, ctx, host)?;
                     for a in ctx.docs.atomize_sequence(&ks, ctx.atomization)? {
-                        let idx = a.to_f64()? as i64;
+                        let idx = array_index(a, ctx)?;
                         out = out.concat(array_get_1based(arr, idx)?);
                     }
                 }
@@ -1712,6 +1862,27 @@ fn eval_lookup<'g>(
         }
     }
     Ok(out)
+}
+
+fn integer_argument(
+    atom: Atomic,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Integer> {
+    let atom = if matches!(atom, Atomic::UntypedAtomic(_)) {
+        cast::convert(atom, "integer", ctx)?
+    } else {
+        atom
+    };
+    match atom {
+        Atomic::Integer(i) => Ok(i),
+        _ => Err(Error::new(ErrorCode::Xpty0004, "expected an integer")),
+    }
+}
+
+fn array_index(atom: Atomic, ctx: &DynamicContext<'_, '_>) -> Result<i64> {
+    integer_argument(atom, ctx)?.as_i64().ok_or_else(|| {
+        Error::new(ErrorCode::Foay0001, "array index out of bounds")
+    })
 }
 
 fn array_get_1based(arr: &XdmArray, index: i64) -> Result<Sequence> {
@@ -1779,6 +1950,14 @@ fn eval_path<'g>(
     ctx: &DynamicContext<'_, 'g>,
     host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
+    // Resolve a step even if the path has no input nodes.
+    match step {
+        Expr::FunctionCall { name, args } => {
+            resolve_call(name, args.len(), ctx, host)?;
+        }
+        Expr::Step(s) => validate_node_test(&s.test, &ctx.static_ctx)?,
+        _ => {}
+    }
     let base_seq = eval_expr(base, ctx, host)?;
     let len = base_seq.len();
     let mut nodes: Vec<Node> = Vec::new();
@@ -1788,7 +1967,7 @@ fn eval_path<'g>(
     for (idx, item) in base_seq.iter().enumerate() {
         if !matches!(item, Item::Node(_)) {
             return Err(Error::new(
-                ErrorCode::Xpty0004,
+                ErrorCode::Xpty0019,
                 "path step input contains a non-node item",
             ));
         }
@@ -1809,7 +1988,7 @@ fn eval_path<'g>(
     }
     if saw_nodes && saw_values {
         return Err(Error::new(
-            ErrorCode::Xpty0004,
+            ErrorCode::Xpty0018,
             "path step cannot mix nodes and atomic values",
         ));
     }
@@ -1826,7 +2005,10 @@ fn eval_step<'g>(
     ctx: &DynamicContext<'_, 'g>,
     host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
-    let node = ctx.require_context_node()?;
+    validate_node_test(&step.test, &ctx.static_ctx)?;
+    let Item::Node(node) = ctx.require_context_item()? else {
+        return Err(Error::new(ErrorCode::Xpty0020, "axis requires a node"));
+    };
     let view = ctx.view(node.doc_id())?;
     let mut candidates = axis_nodes(step.axis, node, &view);
     if step.axis.is_reverse() {
@@ -1984,6 +2166,7 @@ pub(crate) fn match_node_test(
 ) -> bool {
     match test {
         NodeTest::AnyNode => true,
+        NodeTest::SchemaElement(_) | NodeTest::SchemaAttribute(_) => false,
         NodeTest::Text => {
             matches!(node, Node::Dom { id, .. } if view.kind(*id) == Some(XdmNodeKind::Text))
         }
@@ -2617,13 +2800,44 @@ fn extract_nodes(seq: &Sequence) -> Result<Vec<Node>> {
     Ok(out)
 }
 
+fn resolve_call<'g>(
+    name: &QNameRef,
+    arity: usize,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
+) -> Result<OwnedName> {
+    let qn = ctx.static_ctx.resolve_function_name(name)?;
+    let q = qn.as_name();
+    if host.is_none()
+        && matches!(q.uri(), FN_NS | XS_NS | MAP_NS | ARRAY_NS)
+        && !functions::available(q.uri(), q.local_name(), arity)
+        && !matches!(
+            (q.uri(), q.local_name(), arity),
+            (
+                FN_NS,
+                "current"
+                    | "current-group"
+                    | "current-grouping-key"
+                    | "current-output-uri",
+                0
+            ) | (FN_NS, "regex-group", 1)
+        )
+    {
+        return Err(Error::new(
+            ErrorCode::Xpst0017,
+            format!("unknown function {}#{}", q.local_name(), arity),
+        ));
+    }
+    Ok(qn)
+}
+
 fn eval_call<'g>(
     name: &QNameRef,
     args: &[Expr],
     ctx: &DynamicContext<'_, 'g>,
     host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
-    let qn = ctx.static_ctx.resolve_function_name(name)?;
+    let qn = resolve_call(name, args.len(), ctx, host)?;
     let mut vals = Vec::with_capacity(args.len());
     for a in args {
         vals.push(eval_expr(a, ctx, host)?);
@@ -2830,6 +3044,10 @@ fn eval_resolved_call<'g>(
             let item = ctx.require_context_item()?;
             Ok(Sequence::from(Atomic::string(&ctx.item_string(item)?)))
         }
+        ("string", [arg]) if arg.len() > 1 => Err(Error::new(
+            ErrorCode::Xpty0004,
+            "string expects at most one item",
+        )),
         ("string", [arg]) => match arg.first() {
             None => Ok(Sequence::from(Atomic::string(""))),
             Some(item) => {
@@ -2839,8 +3057,15 @@ fn eval_resolved_call<'g>(
         ("concat", list) if list.len() >= 2 => {
             let mut out = String::new();
             for seq in list {
-                if let Some(item) = seq.first() {
-                    out.push_str(&ctx.item_string(item)?);
+                let atoms = ctx.docs.atomize_sequence(seq, ctx.atomization)?;
+                if atoms.len() > 1 {
+                    return Err(Error::new(
+                        ErrorCode::Xpty0004,
+                        "concat expects at most one atomic value per argument",
+                    ));
+                }
+                if let Some(atom) = atoms.first() {
+                    out.push_str(&atom.to_xpath_string());
                 }
             }
             Ok(Sequence::from(Atomic::string(&out)))
@@ -2853,11 +3078,7 @@ fn eval_resolved_call<'g>(
             Ok(Sequence::from(Atomic::string(&out)))
         }
         ("string-join", [seq, sep]) => {
-            let sep_str = sep
-                .first()
-                .map(|i| ctx.item_string(i))
-                .transpose()?
-                .unwrap_or_default();
+            let sep_str = string_arg(sep, ctx)?;
             let mut out = String::new();
             for (idx, item) in seq.iter().enumerate() {
                 if idx > 0 {
@@ -2872,11 +3093,7 @@ fn eval_resolved_call<'g>(
             Ok(Sequence::from(Atomic::integer(s.chars().count() as i64)))
         }
         ("string-length", [arg]) => {
-            let s = arg
-                .first()
-                .map(|i| ctx.item_string(i))
-                .transpose()?
-                .unwrap_or_default();
+            let s = opt_string(arg, ctx)?;
             Ok(Sequence::from(Atomic::integer(s.chars().count() as i64)))
         }
         ("normalize-space", []) => {
@@ -2884,11 +3101,7 @@ fn eval_resolved_call<'g>(
             Ok(Sequence::from(Atomic::string(&normalize_space(&s))))
         }
         ("normalize-space", [arg]) => {
-            let s = arg
-                .first()
-                .map(|i| ctx.item_string(i))
-                .transpose()?
-                .unwrap_or_default();
+            let s = opt_string(arg, ctx)?;
             Ok(Sequence::from(Atomic::string(&normalize_space(&s))))
         }
         ("default-language", []) => Ok(Sequence::from(Atomic::string("en"))),
@@ -3060,8 +3273,8 @@ fn eval_resolved_call<'g>(
         }
         ("translate", [src, map, trans]) => {
             let s = opt_string(src, ctx)?;
-            let m: Vec<char> = opt_string(map, ctx)?.chars().collect();
-            let t: Vec<char> = opt_string(trans, ctx)?.chars().collect();
+            let m: Vec<char> = string_arg(map, ctx)?.chars().collect();
+            let t: Vec<char> = string_arg(trans, ctx)?.chars().collect();
             let mut out = String::with_capacity(s.len());
             for ch in s.chars() {
                 if let Some(pos) = m.iter().position(|&c| c == ch) {
@@ -3196,7 +3409,11 @@ fn eval_resolved_call<'g>(
             Ok(items.into_iter().collect())
         }
         ("remove", [target, pos]) => {
-            let p = single_atomic(pos, ctx)?.to_f64()? as i64;
+            let Some(p) =
+                integer_argument(single_atomic(pos, ctx)?, ctx)?.as_i64()
+            else {
+                return Ok(target.clone());
+            };
             if p < 1 || (p as usize) > target.len() {
                 return Ok(target.clone());
             }
@@ -3237,8 +3454,15 @@ fn eval_resolved_call<'g>(
         }
         ("codepoints-to-string", [arg]) => {
             let mut s = String::new();
-            for item in arg.iter() {
-                let cp = ctx.item_f64(item)? as i64;
+            for atom in ctx.docs.atomize_sequence(arg, ctx.atomization)? {
+                let cp = integer_argument(atom, ctx)?.as_i64().ok_or_else(
+                    || {
+                        Error::new(
+                            ErrorCode::Foch0001,
+                            "codepoint out of range",
+                        )
+                    },
+                )?;
                 let ch = u32::try_from(cp)
                     .ok()
                     .filter(|n|matches!(n,9|10|13|32..=0xd7ff|0xe000..=0xfffd|0x10000..=0x10ffff))
@@ -3297,7 +3521,7 @@ fn eval_resolved_call<'g>(
         }
         ("QName", [uri, name]) => {
             let uri = opt_string(uri, ctx)?;
-            cast::qname(&opt_string(name, ctx)?, Some(&uri), ctx)
+            cast::qname(&string_arg(name, ctx)?, Some(&uri), ctx)
                 .map(Sequence::from)
         }
         ("function-arity", [f]) => {
@@ -3323,6 +3547,12 @@ fn eval_resolved_call<'g>(
         ("apply", [func, arr]) => {
             let fitem = single_item(func)?;
             let a = single_array(arr)?;
+            if item_function_arity(fitem)? != a.len() {
+                return Err(Error::new(
+                    ErrorCode::Foap0001,
+                    "argument array length differs from function arity",
+                ));
+            }
             eval_call_item(fitem, a.members(), ctx, host)
         }
         ("for-each", [seq, action]) => {
@@ -3721,7 +3951,7 @@ fn eval_array_fn<'g>(
             Ok(Sequence::from(Atomic::integer(single_array(a)?.len() as i64)))
         }
         ("get", [a, idx]) => {
-            let i = single_atomic(idx, ctx)?.to_f64()? as i64;
+            let i = array_index(single_atomic(idx, ctx)?, ctx)?;
             array_get_1based(single_array(a)?, i)
         }
         ("head", [a]) => array_get_1based(single_array(a)?, 1),
@@ -4398,9 +4628,15 @@ fn string_arg(seq: &Sequence, ctx: &DynamicContext<'_, '_>) -> Result<String> {
 }
 
 fn opt_string(seq: &Sequence, ctx: &DynamicContext<'_, '_>) -> Result<String> {
-    match seq.first() {
-        None => Ok(String::new()),
-        Some(item) => ctx.item_string(item),
+    let atoms = ctx.docs.atomize_sequence(seq, ctx.atomization)?;
+    match atoms.as_slice() {
+        [] => Ok(String::new()),
+        [Atomic::String(s) | Atomic::UntypedAtomic(s) | Atomic::AnyUri(s)] => {
+            Ok(s.to_string())
+        }
+        _ => {
+            Err(Error::new(ErrorCode::Xpty0004, "expected an optional string"))
+        }
     }
 }
 

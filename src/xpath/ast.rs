@@ -147,6 +147,10 @@ pub enum NodeTest {
     Element(Option<NameTest>),
     Attribute(Option<NameTest>),
     NamespaceNode,
+    /// A declaration required by `schema-element()`.
+    SchemaElement(QNameRef),
+    /// A declaration required by `schema-attribute()`.
+    SchemaAttribute(QNameRef),
     /// `element(N, T)` or `attribute(N, T)`: `test` with a type
     /// annotation. Without schema awareness, elements are `xs:untyped`
     /// and attributes `xs:untypedAtomic`, so `T` must be one of those

@@ -61,8 +61,22 @@ pub enum ErrorCode {
     Foty0013,
     /// `err:FOTY0014`: string value of a function item.
     Foty0014,
+    /// `err:FOAP0001`: wrong number of arguments to `fn:apply`.
+    Foap0001,
     /// `err:XPTY0004`: general type error.
     Xpty0004,
+    /// `err:XQST0070`: reserved namespace URI.
+    Xqst0070,
+    /// `err:XQST0039`: duplicate function parameter.
+    Xqst0039,
+    /// `err:XPST0051`: unknown or invalid type name.
+    Xpst0051,
+    /// `err:XPTY0020`: axis context item is not a node.
+    Xpty0020,
+    /// `err:XPTY0019`: non-node input to a path step.
+    Xpty0019,
+    /// `err:XPTY0018`: mixed nodes and non-nodes in path result.
+    Xpty0018,
     /// `err:XQDY0137`: duplicate key in a map constructor.
     Xqdy0137,
     /// `err:FOAR0001`: division by zero.
@@ -403,7 +417,14 @@ impl ErrorCode {
             "FOTY0012" => ErrorCode::Foty0012,
             "FOTY0013" => ErrorCode::Foty0013,
             "FOTY0014" => ErrorCode::Foty0014,
+            "FOAP0001" => ErrorCode::Foap0001,
             "XPTY0004" => ErrorCode::Xpty0004,
+            "XQST0070" => ErrorCode::Xqst0070,
+            "XQST0039" => ErrorCode::Xqst0039,
+            "XPST0051" => ErrorCode::Xpst0051,
+            "XPTY0020" => ErrorCode::Xpty0020,
+            "XPTY0019" => ErrorCode::Xpty0019,
+            "XPTY0018" => ErrorCode::Xpty0018,
             "XQDY0137" => ErrorCode::Xqdy0137,
             "FOAR0001" => ErrorCode::Foar0001,
             "FOAR0002" => ErrorCode::Foar0002,
@@ -580,7 +601,14 @@ impl ErrorCode {
             ErrorCode::Foty0012 => "FOTY0012",
             ErrorCode::Foty0013 => "FOTY0013",
             ErrorCode::Foty0014 => "FOTY0014",
+            ErrorCode::Foap0001 => "FOAP0001",
             ErrorCode::Xpty0004 => "XPTY0004",
+            ErrorCode::Xqst0070 => "XQST0070",
+            ErrorCode::Xqst0039 => "XQST0039",
+            ErrorCode::Xpst0051 => "XPST0051",
+            ErrorCode::Xpty0020 => "XPTY0020",
+            ErrorCode::Xpty0019 => "XPTY0019",
+            ErrorCode::Xpty0018 => "XPTY0018",
             ErrorCode::Xqdy0137 => "XQDY0137",
             ErrorCode::Foar0001 => "FOAR0001",
             ErrorCode::Foar0002 => "FOAR0002",

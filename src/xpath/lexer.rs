@@ -461,7 +461,16 @@ impl<'a> Lexer<'a> {
                     format!("unclosed 'Q{{' at byte {start}"),
                 ));
             }
-            let uri = &self.src[uri_start..self.pos];
+            let uri = self.src[uri_start..self.pos]
+                .split_ascii_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if uri == "http://www.w3.org/2000/xmlns/" {
+                return Err(Error::new(
+                    ErrorCode::Xqst0070,
+                    "reserved xmlns namespace",
+                ));
+            }
             self.bump();
             let local = if self.peek().is_some_and(is_ncname_start) {
                 self.read_ncname()
