@@ -331,8 +331,8 @@ impl TransformOptions {
 /// assert_eq!(out.secondary[0].1.to_xml()?, "<extra/>");
 /// # Ok::<(), Box<dyn core::error::Error>>(())
 /// ```
-pub struct TransformOutput<'g> {
-    pub primary: Document<'g>,
+pub struct TransformOutput<'g, P = Document<'g>> {
+    pub primary: P,
     pub secondary: Vec<(Box<str>, Document<'g>)>,
 }
 
@@ -414,7 +414,7 @@ impl Stylesheet {
         source: &Document<'g>,
         opts: &TransformOptions,
     ) -> Result<TransformOutput<'g>> {
-        self.run_transform(source, opts, None)
+        self.run_transform(source, opts, None, false)
     }
 
     /// Transforms `source` with explicit [`TransformOptions`] and a
@@ -444,7 +444,49 @@ impl Stylesheet {
         opts: &TransformOptions,
         resolver: &dyn DocumentResolver<'g>,
     ) -> Result<TransformOutput<'g>> {
-        self.run_transform(source, opts, Some(resolver))
+        self.run_transform(source, opts, Some(resolver), false)
+    }
+
+    /// Builds the primary result as an XDM document, allowing text
+    /// and multiple elements at the top level. The returned XPath
+    /// context is focused on that document. Secondary results still
+    /// use the single-root EXI DOM.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xslt::{Stylesheet, TransformOptions};
+    /// use exege::xpath::parse;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let xsl = br#"<xsl:stylesheet version="4.0"
+    ///   xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    ///   <xsl:template match="/">hello<a/><b/></xsl:template>
+    /// </xsl:stylesheet>"#;
+    /// let style = Document::parse_xml(&strings, xsl)?;
+    /// let sheet = Stylesheet::compile(&style)?;
+    /// let src = Document::parse_xml(&strings, b"<r/>")?;
+    /// let out = sheet.transform_fragment(
+    ///     &src, &TransformOptions::new(), None,
+    /// )?;
+    /// let test = parse("count(/*) = 2 and /text() = 'hello'")?;
+    /// assert!(test.evaluate(&out.primary)?.effective_boolean_value()?);
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    pub fn transform_fragment<'g>(
+        &self,
+        source: &Document<'g>,
+        opts: &TransformOptions,
+        resolver: Option<&dyn DocumentResolver<'g>>,
+    ) -> Result<TransformOutput<'g, DynamicContext<'g, 'g>>> {
+        let out = self.run_transform(source, opts, resolver, true)?;
+        let docs = DocSet::new();
+        let root = out.primary.document_node();
+        let id = docs.add_fragment(out.primary);
+        let item = Item::Node(Node::dom(id, root));
+        let primary = DynamicContext::new(docs)
+            .with_current_item(item.clone())
+            .with_context_item(item);
+        Ok(TransformOutput { primary, secondary: out.secondary })
     }
 
     fn run_transform<'g>(
@@ -452,6 +494,7 @@ impl Stylesheet {
         source: &Document<'g>,
         opts: &TransformOptions,
         doc_resolver: Option<&dyn DocumentResolver<'g>>,
+        fragment: bool,
     ) -> Result<TransformOutput<'g>> {
         let stripped;
         let effective_source = if self.space_rules.iter().any(|r| r.strip) {
@@ -462,7 +505,11 @@ impl Stylesheet {
         };
 
         let mut dst = Document::new(effective_source.strings());
-        let doc_node = dst.document_node();
+        let doc_node = if fragment {
+            fragment_root(&mut dst)?
+        } else {
+            dst.document_node()
+        };
         let mut builder = ResultBuilder {
             dst: &mut dst,
             stack: vec![Frame {
@@ -1127,6 +1174,14 @@ fn collect_key_nodes(
     }
 }
 
+// TreeView hides this container while the builder still enforces
+// document-level attribute and namespace constraints.
+fn fragment_root(doc: &mut Document<'_>) -> Result<NodeId> {
+    let root = doc.new_element("_exege_fragment")?;
+    doc.set_root(root)?;
+    Ok(root)
+}
+
 struct Frame {
     id: NodeId,
     is_doc: bool,
@@ -1167,11 +1222,8 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
     fn open_element(&mut self, name: OwnedName) -> Result<NodeId> {
         self.charge_node()?;
         let el = self.dst.new_element(name.as_name())?;
-        let (parent_id, is_doc) = {
-            let p = self.current();
-            (p.id, p.is_doc)
-        };
-        if is_doc {
+        let parent_id = self.current().id;
+        if parent_id == self.dst.document_node() {
             self.dst.set_root(el)?;
         } else {
             self.dst.append_child(parent_id, el)?;
@@ -1197,13 +1249,12 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
         // Empty text nodes survive in sequences until tree
         // construction.
         if text.is_empty() && !(self.sequence_root && self.stack.len() == 1) {
+            // Even an empty text node breaks a run of atomic values.
+            self.current_mut().last_atomic = false;
             return Ok(());
         }
-        let (parent_id, is_doc) = {
-            let p = self.current();
-            (p.id, p.is_doc)
-        };
-        if is_doc {
+        let parent_id = self.current().id;
+        if parent_id == self.dst.document_node() {
             if text.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
             {
                 return Ok(());
@@ -1233,11 +1284,8 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
     }
 
     fn emit_value(&mut self, value: exi::OwnedValue) -> Result<()> {
-        let (parent_id, is_doc) = {
-            let p = self.current();
-            (p.id, p.is_doc)
-        };
-        if is_doc {
+        let parent_id = self.current().id;
+        if parent_id == self.dst.document_node() {
             return Err(Error::new(
                 ErrorCode::Xtde0410,
                 "cannot emit value directly under document node",
@@ -1353,17 +1401,12 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
         id: NodeId,
     ) -> Result<()> {
         self.charge_node()?;
-        let (parent_id, is_doc) = {
-            let p = self.current();
-            (p.id, p.is_doc)
-        };
+        let parent_id = self.current().id;
         let copy = self.dst.import(src, id, true)?;
-        if is_doc {
-            if src.kind(id) == exi::dom::NodeKind::Element {
-                self.dst.set_root(copy)?;
-            } else {
-                self.dst.append_child(parent_id, copy)?;
-            }
+        if parent_id == self.dst.document_node()
+            && src.kind(id) == exi::dom::NodeKind::Element
+        {
+            self.dst.set_root(copy)?;
         } else {
             self.dst.append_child(parent_id, copy)?;
         }
@@ -2475,7 +2518,8 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     let is_doc = builder.current().is_doc;
                     let mut staged = Document::new(self.source.strings());
                     let (root_id, rem_nodes) = (
-                        if is_doc {
+                        if builder.current().id == builder.dst.document_node()
+                        {
                             staged.document_node()
                         } else {
                             let w = staged.new_element("_exege_try")?;
@@ -3040,6 +3084,24 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
         tunnel_params: &[(OwnedName, Sequence)],
         builder: &mut ResultBuilder<'_, 'g>,
     ) -> Result<()> {
+        // Filter items before constructing text so discarded items
+        // cannot introduce or suppress spaces between atomic values.
+        if body.iter().all(|i| {
+            matches!(
+                i,
+                Instruction::Sequence { .. }
+                    | Instruction::ValueOf { .. }
+                    | Instruction::LiteralText(_)
+                    | Instruction::TextTemplate { .. }
+            )
+        }) {
+            let seq = eval_seq_body(body, &mut ctx.clone(), self.host)?;
+            let kept = seq
+                .into_iter()
+                .filter(|item| !is_empty_item(item, ctx))
+                .collect();
+            return self.emit_items(&kept, ctx, mode, tunnel_params, builder);
+        }
         let mut staged = Document::new(self.source.strings());
         let root = staged.new_element("_exege_where")?;
         staged.set_root(root)?;
@@ -3536,7 +3598,7 @@ fn eval_seq_body<'d, 'g>(
             }
             Instruction::Document(body) => {
                 let mut doc = Document::new(host.source.strings());
-                let doc_node = doc.document_node();
+                let doc_node = fragment_root(&mut doc)?;
                 let mut builder = ResultBuilder {
                     dst: &mut doc,
                     stack: vec![Frame {
@@ -3566,8 +3628,9 @@ fn eval_seq_body<'d, 'g>(
                     &[],
                     &mut builder,
                 )?;
-                let id = ctx.docs().add_created(doc);
-                out.push(Item::Node(Node::dom(id, doc_node)));
+                let root = doc.document_node();
+                let id = ctx.docs().add_fragment(doc);
+                out.push(Item::Node(Node::dom(id, root)));
             }
             Instruction::SourceDocument { href, body, static_ctx } => {
                 let ictx = ctx.clone().with_static(static_ctx.clone());
@@ -4209,6 +4272,9 @@ fn eval_var_value<'d, 'g>(
     host: &XsltHost<'_, 'd, 'g>,
 ) -> Result<Sequence> {
     match value {
+        VarValue::Required(code) => {
+            Err(Error::new(*code, "missing required parameter"))
+        }
         VarValue::Select(expr) => expr.evaluate_with_host(ctx, host),
         VarValue::Sequence(body, atomic) => {
             let seq = eval_seq_body(body, &mut ctx.clone(), host)?;
@@ -4242,7 +4308,7 @@ fn eval_var_value<'d, 'g>(
             }
             if body_constructs_nodes(body) {
                 let mut tmp_doc = Document::new(source.strings());
-                let doc_node = tmp_doc.document_node();
+                let doc_node = fragment_root(&mut tmp_doc)?;
                 let mut tmp_builder = ResultBuilder {
                     dst: &mut tmp_doc,
                     stack: vec![Frame {
@@ -4275,7 +4341,7 @@ fn eval_var_value<'d, 'g>(
                 // Shared by every clone of the context, so the tree
                 // outlives a function call that made it.
                 let root = tmp_doc.document_node();
-                let doc_id = ctx.docs().add_created(tmp_doc);
+                let doc_id = ctx.docs().add_fragment(tmp_doc);
                 return Ok(Sequence::one(Item::Node(Node::dom(doc_id, root))));
             }
             let mut engine = Engine {

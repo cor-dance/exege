@@ -119,6 +119,8 @@ pub struct MergeKey {
 /// A variable or parameter initializer.
 #[derive(Clone, Debug)]
 pub enum VarValue {
+    /// Raise this error if no value is supplied by the caller.
+    Required(ErrorCode),
     Select(Expr),
     Body(Vec<Instruction>),
     Sequence(Vec<Instruction>, Option<QNameRef>),
@@ -2210,17 +2212,71 @@ fn compile_var(
         Error::new(ErrorCode::Xtse0010, "xsl:variable missing 'name'")
     })?;
     let name = resolve_attr_qname(&raw_name, el, view)?;
-    let value = match doc.attribute(el, "select") {
-        Some(sel) => VarValue::Select(parse(&sel)?),
-        None => {
-            let body = compile_body(el, view, state)?;
-            match doc.attribute(el, "as") {
-                Some(ty) => sequence_value(body, &ty, sc),
-                None => VarValue::Body(body),
-            }
-        }
-    };
+    let value = binding_value(el, view, state, sc)?
+        .unwrap_or_else(|| VarValue::Body(Vec::new()));
     Ok((name, value))
+}
+
+fn binding_value(
+    el: NodeId,
+    view: &TreeView<'_, '_>,
+    state: &CompileState,
+    sc: &StaticContext,
+) -> Result<Option<VarValue>> {
+    let doc = view.document();
+    if !forwards_compatible(el, view) {
+        let global = view.parent(el).and_then(|p| view.parent(p))
+            == Some(view.document_node());
+        let allowed: &[&str] = match doc.node_name(el) {
+            "with-param" => &["name", "select", "as", "tunnel"],
+            "param" if global => {
+                &["name", "select", "as", "static", "required", "tunnel"]
+            }
+            "param"
+                if view
+                    .parent(el)
+                    .is_some_and(|p| is_xsl_element(p, view, "template")) =>
+            {
+                &["name", "select", "as", "required", "tunnel"]
+            }
+            // Function and iteration parameters have their own rules.
+            "param" => &[],
+            "variable" if global => {
+                if matches!(
+                    doc.attribute(el, "static").as_deref().map(str::trim),
+                    Some("yes" | "true" | "1")
+                ) {
+                    &["name", "select", "as", "static"]
+                } else {
+                    &["name", "select", "as", "static", "visibility"]
+                }
+            }
+            _ => &["name", "select", "as"],
+        };
+        if !allowed.is_empty() {
+            check_attributes(el, view, allowed)?;
+        }
+    }
+    let body = compile_body(el, view, state)?;
+    if let Some(sel) = doc.attribute(el, "select") {
+        if !body.is_empty() {
+            return Err(Error::new(
+                ErrorCode::Xtse0620,
+                "binding has both select and content",
+            ));
+        }
+        return Ok(Some(VarValue::Select(parse(&sel)?)));
+    }
+    if body.is_empty()
+        && (!is_xsl_element(el, view, "variable")
+            || doc.attribute(el, "as").is_none())
+    {
+        return Ok(None);
+    }
+    Ok(Some(match doc.attribute(el, "as") {
+        Some(ty) => sequence_value(body, &ty, sc),
+        None => VarValue::Body(body),
+    }))
 }
 
 fn compile_param(
@@ -2234,23 +2290,49 @@ fn compile_param(
         Error::new(ErrorCode::Xtse0010, "xsl:param/with-param missing 'name'")
     })?;
     let name = resolve_attr_qname(&raw_name, el, view)?;
-    let default = match doc.attribute(el, "select") {
-        Some(sel) => Some(VarValue::Select(parse(&sel)?)),
-        None => {
-            let body = compile_body(el, view, state)?;
-            if body.is_empty() {
-                None
-            } else if let Some(ty) = doc.attribute(el, "as") {
-                Some(sequence_value(body, &ty, sc))
-            } else {
-                Some(VarValue::Body(body))
-            }
+    let mut default = binding_value(el, view, state, sc)?;
+    let parent = view.parent(el);
+    let global =
+        parent.and_then(|p| view.parent(p)) == Some(view.document_node());
+    if is_xsl_element(el, view, "param")
+        && (global
+            || parent.is_some_and(|p| is_xsl_element(p, view, "template")))
+    {
+        let required = doc
+            .attribute(el, "required")
+            .map(|v| parse_xsl_bool(&v, "required"))
+            .transpose()?
+            .unwrap_or(false);
+        if required && default.is_some() {
+            return Err(Error::new(
+                ErrorCode::Xtse0010,
+                "required parameter has a default",
+            ));
         }
-    };
+        // An implicit empty sequence must satisfy the declared type.
+        let implicit = default.is_none()
+            && doc.attribute(el, "as").is_some_and(|ty| {
+                let ty = ty.trim();
+                !ty.ends_with(['?', '*']) && ty != "empty-sequence()"
+            });
+        if required || implicit {
+            default = Some(VarValue::Required(if required && global {
+                ErrorCode::Xtde0050
+            } else {
+                ErrorCode::Xtde0700
+            }));
+        }
+    }
     let tunnel = match doc.attribute(el, "tunnel") {
         Some(v) => parse_xsl_bool(&v, "tunnel")?,
         None => false,
     };
+    if global && tunnel {
+        return Err(Error::new(
+            ErrorCode::Xtse0020,
+            "a global parameter cannot be tunnelled",
+        ));
+    }
     Ok(ParamDecl { name, default, tunnel, static_ctx: sc.clone() })
 }
 

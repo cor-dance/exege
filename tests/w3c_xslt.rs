@@ -436,7 +436,7 @@ impl<'g> Set<'_, 'g> {
             .with_resolver(&resolver);
         let actual =
             Stylesheet::compile_with(&style, &compile).and_then(|sheet| {
-                sheet.transform_with_docs(&source, &opts, &external)
+                sheet.transform_fragment(&source, &opts, Some(&external))
             });
         self.check(result, actual.as_ref(), None)
     }
@@ -444,7 +444,10 @@ impl<'g> Set<'_, 'g> {
     fn check(
         &self,
         n: NodeId,
-        actual: Result<&TransformOutput<'_>, &exege::Error>,
+        actual: Result<
+            &TransformOutput<'g, DynamicContext<'_, 'g>>,
+            &exege::Error,
+        >,
         secondary: Option<&str>,
     ) -> Check {
         let d = self.doc;
@@ -502,19 +505,24 @@ impl<'g> Set<'_, 'g> {
             return Err(Skip(format!("assertion {name}")));
         }
         let output = actual.map_err(|e| Fail(e.to_string()))?;
-        let doc = if let Some(uri) = secondary {
-            &output
-                .secondary
-                .iter()
-                .find(|(key, _)| key.as_ref() == uri)
-                .ok_or_else(|| Fail(format!("missing result {uri}")))?
-                .1
+        let ctx = if let Some(uri) = secondary {
+            DynamicContext::from_doc(
+                &output
+                    .secondary
+                    .iter()
+                    .find(|(key, _)| key.as_ref() == uri)
+                    .ok_or_else(|| Fail(format!("missing result {uri}")))?
+                    .1,
+            )
         } else {
-            &output.primary
+            output.primary.clone()
         };
+        let node = ctx.context_item().unwrap().as_node().unwrap();
+        let view = ctx.docs().get(node.doc_id()).unwrap();
+        let doc = view.document();
         let ok = match name {
             "assert" => {
-                let mut ctx = DynamicContext::from_doc(doc);
+                let mut ctx = ctx.clone();
                 ctx.bind_var(
                     OwnedName::new("", "result"),
                     Sequence::one(ctx.context_item().unwrap().clone()),
@@ -538,9 +546,7 @@ impl<'g> Set<'_, 'g> {
                     }
                 };
                 norm(d.content(n))
-                    == norm(
-                        TreeView::new(doc).string_value(doc.document_node()),
-                    )
+                    == norm(view.string_value(doc.document_node()))
             }
             _ => {
                 let bytes = self.bytes(n)?;
@@ -560,7 +566,8 @@ impl<'g> Set<'_, 'g> {
                 } else {
                     expected.document_node()
                 };
-                events(&expected, parent) == events(doc, doc.document_node())
+                events(&TreeView::new(&expected), parent, !wrapped)
+                    == events(&view, doc.document_node(), !wrapped)
             }
         };
         if ok {
@@ -586,8 +593,17 @@ enum Event {
     Value(NodeKind, String, String),
 }
 
-fn events(doc: &Document<'_>, root: NodeId) -> Vec<Event> {
-    fn visit(v: &TreeView<'_, '_>, id: NodeId, out: &mut Vec<Event>) {
+fn events(
+    view: &TreeView<'_, '_>,
+    root: NodeId,
+    xml_document: bool,
+) -> Vec<Event> {
+    fn visit(
+        v: &TreeView<'_, '_>,
+        id: NodeId,
+        out: &mut Vec<Event>,
+        exterior: bool,
+    ) {
         let doc = v.document();
         let name = |n| {
             doc.name(n)
@@ -604,9 +620,20 @@ fn events(doc: &Document<'_>, root: NodeId) -> Vec<Event> {
                     let (uri, local) = name(a);
                     out.push(Event::Attribute(uri, local, v.string_value(a)));
                 }
-                visit(v, n, out);
+                visit(v, n, out, false);
                 out.push(Event::End);
             } else {
+                // Parsing a well-formed XML document discards
+                // whitespace outside the root. Preserve it for fragment
+                // comparisons.
+                if exterior
+                    && doc.kind(n) == NodeKind::Text
+                    && v.string_value(n)
+                        .trim_matches([' ', '\t', '\r', '\n'])
+                        .is_empty()
+                {
+                    continue;
+                }
                 out.push(Event::Value(
                     doc.kind(n),
                     name(n).1,
@@ -616,7 +643,7 @@ fn events(doc: &Document<'_>, root: NodeId) -> Vec<Event> {
         }
     }
     let mut out = Vec::new();
-    visit(&TreeView::new(doc), root, &mut out);
+    visit(view, root, &mut out, xml_document);
     out
 }
 
@@ -632,12 +659,15 @@ fn transform_catalog_case() {
         <xsl:param name="n"/>
     </xsl:stylesheet>"#).unwrap();
     fs::write(path.join("included.xsl"), br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
-        <xsl:template name="go"><out><xsl:value-of select="document('data.xml')/data, $n"/></out></xsl:template>
+        <xsl:template name="go"><xsl:text> </xsl:text><out><xsl:value-of select="document('data.xml')/data, $n"/></out></xsl:template>
     </xsl:stylesheet>"#).unwrap();
     let d = xml(&pool, br#"<test-set><test-case>
         <environment><source file="data.xml" uri="data.xml"/></environment>
         <test><stylesheet file="main.xsl"/><initial-template name="go"/><param name="n" select="1+2"/></test>
-        <result><assert-xml><![CDATA[<out>abc 3</out>]]></assert-xml></result>
+        <result><all-of>
+          <assert-xml><![CDATA[<out>abc 3</out>]]></assert-xml>
+          <assert>count(/node()) = 2 and /text() = ' '</assert>
+        </all-of></result>
     </test-case></test-set>"#).unwrap();
     let set = Set { base: &path, dir: &path, doc: &d };
     let result = set.run(child(&d, d.root().unwrap(), "test-case").unwrap());
@@ -655,8 +685,9 @@ fn inline_catalog() {
     </result></test-set>"#).unwrap();
     let path = Path::new(".");
     let set = Set { base: path, dir: path, doc: &d };
+    let result = xml(&pool, br#"<r a="1" b="2">x</r>"#).unwrap();
     let output = TransformOutput {
-        primary: xml(&pool, br#"<r a="1" b="2">x</r>"#).unwrap(),
+        primary: DynamicContext::from_doc(&result),
         secondary: vec![],
     };
     let mut cases =

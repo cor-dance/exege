@@ -423,6 +423,31 @@ fn match_step_at<'g>(
     host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<bool> {
     let step = &steps[idx];
+    // XPath normally filters by axis before applying the node test.
+    // Pattern matching starts with the candidate itself.
+    if matches!(step.test, NodeTest::AnyNode) {
+        let eligible = match (step.axis, node) {
+            (Axis::Attribute, Node::Dom { id, .. }) => {
+                view.kind(*id) == Some(XdmNodeKind::Attribute)
+            }
+            (Axis::Namespace, Node::Namespace(_)) => true,
+            (Axis::Child | Axis::Descendant, Node::Dom { id, .. }) => {
+                matches!(
+                    view.kind(*id),
+                    Some(
+                        XdmNodeKind::Element
+                            | XdmNodeKind::Text
+                            | XdmNodeKind::Comment
+                            | XdmNodeKind::ProcessingInstruction
+                    )
+                )
+            }
+            _ => false,
+        };
+        if !eligible {
+            return Ok(false);
+        }
+    }
     if !match_node_test(step.axis, &step.test, node, view, sc) {
         return Ok(false);
     }

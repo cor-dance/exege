@@ -220,6 +220,12 @@ pub enum ErrorCode {
     Xtte1020,
     /// `err:XTSE0580`: two parameters with one name.
     Xtse0580,
+    /// `err:XTDE0050`: a required global parameter was omitted.
+    Xtde0050,
+    /// `err:XTDE0700`: a required parameter was omitted.
+    Xtde0700,
+    /// `err:XTSE0620`: a binding has both select and content.
+    Xtse0620,
     /// `err:XTSE0670`: two xsl:with-param with one name.
     Xtse0670,
     /// `err:XTDE1390`: a system property name that is not a QName.
@@ -381,6 +387,9 @@ impl ErrorCode {
             "XTTE3360" => ErrorCode::Xtte3360,
             "XTTE1020" => ErrorCode::Xtte1020,
             "XTSE0580" => ErrorCode::Xtse0580,
+            "XTDE0050" => ErrorCode::Xtde0050,
+            "XTDE0700" => ErrorCode::Xtde0700,
+            "XTSE0620" => ErrorCode::Xtse0620,
             "XTSE0670" => ErrorCode::Xtse0670,
             "XTDE1390" => ErrorCode::Xtde1390,
             "XTDE1400" => ErrorCode::Xtde1400,
@@ -509,6 +518,9 @@ impl ErrorCode {
             ErrorCode::Xtte3360 => "XTTE3360",
             ErrorCode::Xtte1020 => "XTTE1020",
             ErrorCode::Xtse0580 => "XTSE0580",
+            ErrorCode::Xtde0050 => "XTDE0050",
+            ErrorCode::Xtde0700 => "XTDE0700",
+            ErrorCode::Xtse0620 => "XTSE0620",
             ErrorCode::Xtse0670 => "XTSE0670",
             ErrorCode::Xtde1390 => "XTDE1390",
             ErrorCode::Xtde1400 => "XTDE1400",

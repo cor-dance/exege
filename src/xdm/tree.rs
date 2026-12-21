@@ -1322,7 +1322,7 @@ impl<'d, 'g> DocSet<'d, 'g> {
         self.store_created(doc, false)
     }
 
-    #[cfg(feature = "xml")]
+    #[cfg(any(feature = "xml", feature = "xslt"))]
     pub(crate) fn add_fragment(&self, doc: Document<'g>) -> DocId {
         self.store_created(doc, true)
     }

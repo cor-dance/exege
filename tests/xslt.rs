@@ -1262,3 +1262,75 @@ fn copy_fragment_keeps_top_level_text() {
     let result = Stylesheet::compile(&doc).unwrap().transform(&src).unwrap();
     assert_eq!(result.to_xml().unwrap(), "<out><a/>text<b/></out>");
 }
+
+#[cfg(feature = "xml")]
+#[test]
+fn fragment_output_preserves_document_focus() {
+    let strings = pool();
+    let src = Document::parse_xml(&strings, b"<r/>").unwrap();
+    let style = Document::parse_xml(&strings, br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    <xsl:template match="/"><xsl:text>before</xsl:text><a/><xsl:try><xsl:sequence select="1, 2"/><xsl:catch>caught</xsl:catch></xsl:try><b/>after</xsl:template>
+    </xsl:stylesheet>"#).unwrap();
+    let sheet = Stylesheet::compile(&style).unwrap();
+    let out = sheet
+        .transform_fragment(&src, &TransformOptions::new(), None)
+        .unwrap();
+    let check = exege::xpath::parse("count(/node()) = 5 and /a/parent::node() is . and /b/preceding-sibling::a and string(.) = 'before1 2after'").unwrap();
+    assert!(
+        check
+            .evaluate(&out.primary)
+            .unwrap()
+            .effective_boolean_value()
+            .unwrap()
+    );
+}
+
+#[cfg(feature = "xml")]
+#[test]
+fn child_pattern_and_empty_text_boundaries() {
+    let strings = pool();
+    let src = Document::parse_xml(&strings, b"<r a='x'/>").unwrap();
+    let style = Document::parse_xml(&strings, br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    <xsl:template match="node()">
+        <out><xsl:sequence select="1, 2"/><xsl:value-of select="''"/><xsl:sequence select="3, 4"/><xsl:apply-templates select="@*"/></out>
+    </xsl:template>
+    </xsl:stylesheet>"#).unwrap();
+    let result = Stylesheet::compile(&style).unwrap().transform(&src).unwrap();
+    assert_eq!(result.to_xml().unwrap(), "<out>1 23 4x</out>");
+}
+
+#[cfg(feature = "xml")]
+#[test]
+fn filter_empty_items_before_atomic_spacing() {
+    let strings = pool();
+    let src = Document::parse_xml(&strings, b"<r/>").unwrap();
+    let style = Document::parse_xml(&strings, br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    <xsl:template match="/"><out><xsl:where-populated>
+      <xsl:sequence select="1, '', 2"/><xsl:value-of select="''"/><xsl:sequence select="3"/>
+    </xsl:where-populated></out></xsl:template>
+    </xsl:stylesheet>"#).unwrap();
+    let result = Stylesheet::compile(&style).unwrap().transform(&src).unwrap();
+    assert_eq!(result.to_xml().unwrap(), "<out>1 2 3</out>");
+}
+
+#[cfg(feature = "xml")]
+#[test]
+fn missing_and_supplied_parameters() {
+    let strings = pool();
+    let src = Document::parse_xml(&strings, b"<r/>").unwrap();
+    let style = Document::parse_xml(&strings, br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    <xsl:param name="g" required="yes" tunnel="no"/>
+    <xsl:template match="/"><xsl:param name="p" as="item()"/><out/></xsl:template>
+    </xsl:stylesheet>"#).unwrap();
+    let sheet = Stylesheet::compile(&style).unwrap();
+    assert_eq!(
+        sheet.transform(&src).err().unwrap().code().as_str(),
+        "XTDE0050"
+    );
+    let opts = TransformOptions::new()
+        .with_param(OwnedName::new("", "g"), Sequence::empty());
+    assert_eq!(
+        sheet.transform_with(&src, &opts).err().unwrap().code().as_str(),
+        "XTDE0700"
+    );
+}
