@@ -31,6 +31,7 @@ use crate::xdm::{
     Atomic, AtomizationMode, DocId, DocSet, Item, Node, Sequence, TreeView,
     XdmArray, XdmMap, XdmNodeKind,
 };
+use crate::xpath::eval::equal_values;
 use crate::xpath::{
     DynamicContext, Expr, HostFunctions, NameTest, QNameRef, StaticContext,
     TextResolver,
@@ -1085,7 +1086,11 @@ impl<'s, 'd, 'g> XsltHost<'s, 'd, 'g> {
         let entries = self.key_entries(qn, doc, ctx)?;
         let mut nodes = Vec::new();
         for (k, n) in entries.iter() {
-            if !values.iter().any(|v| k.same_key(v)) {
+            // XSLT 4.0 keys distinguish absent and explicit timezones.
+            if !values.iter().any(|v| match k {
+                Atomic::DateTime(_) => k.same_key(v),
+                _ => crate::xpath::eval::value_matches(k, v),
+            }) {
                 continue;
             }
             if args.len() == 3 && anchor != root && n != node {
@@ -4733,7 +4738,7 @@ fn compute_groups<'g>(
                 for key in keys {
                     if let Some((_, members)) =
                         groups.iter_mut().find(|(k, _)| {
-                            k.as_ref().is_some_and(|ek| ek.same_key(&key))
+                            k.as_ref().is_some_and(|ek| equal_values(ek, &key))
                         })
                     {
                         members.push(item.clone());
@@ -4754,7 +4759,7 @@ fn compute_groups<'g>(
                 )?;
                 let key = keys.into_iter().next();
                 let same = match (&groups.last().map(|(k, _)| k), &key) {
-                    (Some(Some(prev)), Some(cur)) => prev.same_key(cur),
+                    (Some(Some(prev)), Some(cur)) => equal_values(prev, cur),
                     (Some(None), None) => true,
                     _ => false,
                 };

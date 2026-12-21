@@ -484,6 +484,11 @@ impl Parser {
     }
 
     fn parse_item_type(&mut self) -> Result<ItemType> {
+        if self.eat(&TokenKind::LParen) {
+            let item = self.parse_item_type()?;
+            self.expect(&TokenKind::RParen, "')'")?;
+            return Ok(item);
+        }
         if self.is_kw("item") && self.peek_at(1) == Some(&TokenKind::LParen) {
             self.pos += 2;
             self.expect(&TokenKind::RParen, "')'")?;
@@ -974,7 +979,10 @@ impl Parser {
                 return Err(self.err("expected integer arity after '#'"));
             };
             let arity = s.parse::<usize>().map_err(|_| {
-                self.err(&format!("invalid function arity: {s}"))
+                Error::new(
+                    ErrorCode::Foar0002,
+                    "function arity exceeds implementation limit",
+                )
             })?;
             return Ok(Expr::NamedFunctionRef { name, arity });
         }

@@ -165,11 +165,30 @@ impl Regex {
                 quoted,
             });
         }
-        let chars: Vec<char> = pattern.chars().collect();
+        let mut chars: Vec<char> = pattern.chars().collect();
+        if flags.ignore_ws {
+            let mut depth = 0usize;
+            let mut escaped = false;
+            chars.retain(|&c| {
+                if depth == 0 && matches!(c, ' ' | '\t' | '\r' | '\n') {
+                    return false;
+                }
+                if escaped {
+                    escaped = false;
+                } else {
+                    match c {
+                        '\\' => escaped = true,
+                        '[' => depth += 1,
+                        ']' => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+                true
+            });
+        }
         let mut p = Parser {
             chars,
             pos: 0,
-            flags,
             group_count: 0,
             open: Vec::new(),
             parents: vec![0],
@@ -272,6 +291,12 @@ impl Regex {
     /// # Ok::<(), exege::Error>(())
     /// ```
     pub fn tokenize(&self, input: &str) -> Result<Vec<String>> {
+        if self.is_match("") {
+            return Err(Error::new(
+                ErrorCode::Forx0003,
+                "token separator matches the empty string",
+            ));
+        }
         if input.is_empty() {
             return Ok(Vec::new());
         }
@@ -714,23 +739,11 @@ struct Parser {
     parents: Vec<usize>,
     chars: Vec<char>,
     pos: usize,
-    flags: RegexFlags,
     group_count: usize,
 }
 
 impl Parser {
-    fn skip_ws(&mut self) {
-        if self.flags.ignore_ws {
-            while self.pos < self.chars.len()
-                && matches!(self.chars[self.pos], ' ' | '\t' | '\r' | '\n')
-            {
-                self.pos += 1;
-            }
-        }
-    }
-
     fn peek(&mut self) -> Option<char> {
-        self.skip_ws();
         self.chars.get(self.pos).copied()
     }
 
@@ -831,7 +844,6 @@ impl Parser {
     }
 
     fn read_uint(&mut self) -> Result<usize> {
-        self.skip_ws();
         let start = self.pos;
         while self.pos < self.chars.len()
             && self.chars[self.pos].is_ascii_digit()

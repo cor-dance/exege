@@ -1237,3 +1237,89 @@ fn builtin_argument_types_and_cardinality() {
         "A"
     );
 }
+
+#[test]
+fn range_consumers_respect_materialization_limit() {
+    let ctx = DynamicContext::new(DocSet::new()).with_max_sequence_len(5);
+    for expr in [
+        "count(1 to 3000000000) eq 3000000000",
+        "count(subsequence(1 to 3000000000, 2000000001)) eq 1000000000",
+        "deep-equal(subsequence(1 to 3000000000, 2147483648, 2), (2147483648,2147483649))",
+        "empty(subsequence(1 to 3000000000, -10, 5))",
+        "empty(subsequence(1 to 3000000000, xs:double('-INF'), xs:double('INF')))",
+        "deep-equal(subsequence(2 to 9, 0, 3), (2,3))",
+        "1000000000000000020001 = (1000000000000000000000 to 1000000000000010000003)",
+        "not(12 = (20 to 2))",
+    ] {
+        assert!(
+            parse(expr)
+                .unwrap()
+                .evaluate(&ctx)
+                .unwrap()
+                .effective_boolean_value()
+                .unwrap(),
+            "{expr}"
+        );
+    }
+    assert_eq!(
+        parse("subsequence(1 to 1000, 20, 6)")
+            .unwrap()
+            .evaluate(&ctx)
+            .unwrap_err()
+            .code(),
+        ErrorCode::LimitExceeded
+    );
+}
+
+#[test]
+fn sequence_equality_and_map_keys() {
+    let strings = pool();
+    let doc = Document::new(&strings);
+    for expr in [
+        "empty(index-of(xs:double('NaN'),xs:float('NaN')))",
+        "deep-equal(xs:double('NaN'),xs:float('NaN'))",
+        "deep-equal(1.01,xs:float(1.01))",
+        "map:keys(map:put(map{3:'a'}, xs:float(3),'b')) instance of xs:float",
+        "deep-equal(map{1:['a']},map{1:['A']},'http://www.w3.org/2013/collation/UCA?strength=primary')",
+        "not(deep-equal(map{'a':1},map{'A':1},'http://www.w3.org/2013/collation/UCA?strength=primary'))",
+    ] {
+        assert_eq!(eval_str(expr, &doc), "true", "{expr}");
+    }
+}
+
+#[test]
+fn function_signature_variance() {
+    let strings = pool();
+    let doc = Document::new(&strings);
+    for expr in [
+        "function($x as xs:decimal) as xs:integer {1} instance of function(xs:integer) as xs:decimal",
+        "not(function($x as xs:integer) as xs:decimal {1} instance of function(xs:decimal) as xs:integer)",
+        "not(name#1 instance of function(node()*) as xs:string)",
+        "not(map{1:'x'} instance of function(xs:integer) as xs:string)",
+        "map{1:'x'} instance of function(xs:integer) as xs:string?",
+        "not(map{1:1} instance of function(xs:integer) as xs:string?)",
+        "function($x as (map(*))) as xs:integer {1} instance of function(map(xs:integer, xs:string)) as xs:integer",
+    ] {
+        assert_eq!(eval_str(expr, &doc), "true", "{expr}");
+    }
+    assert_eq!(
+        evaluate("1 ! (function(){.})()", &doc).unwrap_err().code(),
+        ErrorCode::Xpdy0002
+    );
+}
+
+#[test]
+fn higher_order_argument_conversion_and_focus() {
+    let strings = pool();
+    let doc = Document::new(&strings);
+    for expr in [
+        "deep-equal((1,2,3)!position#0(),(1,2,3))",
+        "function($f as function(item()) as xs:double){ $f(2) instance of xs:double }(function($v as xs:integer) as xs:integer {$v})",
+        "matches('a b','a\\ sb','x')",
+        "matches(' ','[ ]','x')",
+        "not(map:contains(map{xs:double('1.1'):1}, xs:decimal('1.1')))",
+        "map:contains(map{xs:double('1.5'):1}, xs:decimal('1.5'))",
+    ] {
+        assert_eq!(eval_str(expr, &doc), "true", "{expr}");
+    }
+}

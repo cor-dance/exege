@@ -338,7 +338,10 @@ pub(super) fn aggregate(
     Ok(Sequence::from(acc))
 }
 
-pub(super) fn range(a: Atomic, b: Atomic, limit: usize) -> Result<Sequence> {
+pub(super) fn bounds(
+    a: Atomic,
+    b: Atomic,
+) -> Result<core::ops::RangeInclusive<i128>> {
     let bound = |a: Atomic| match a {
         Atomic::Integer(_) => fixed(&a).map(|(n, _)| n),
         Atomic::UntypedAtomic(s) => {
@@ -349,7 +352,14 @@ pub(super) fn range(a: Atomic, b: Atomic, limit: usize) -> Result<Sequence> {
             "expected integer range bound",
         )),
     };
-    let (start, end) = (bound(a)?, bound(b)?);
+    Ok(bound(a)?..=bound(b)?)
+}
+
+pub(super) fn range(
+    bounds: core::ops::RangeInclusive<i128>,
+    limit: usize,
+) -> Result<Sequence> {
+    let (start, end) = bounds.into_inner();
     if start > end {
         return Ok(Sequence::empty());
     }

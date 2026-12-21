@@ -42,6 +42,7 @@ mod numeric;
 mod picture;
 mod rng;
 mod serialize;
+mod signatures;
 mod timezone;
 mod uri;
 #[cfg(feature = "xslt")]
@@ -927,7 +928,6 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
     }
 
     /// A copy with no focus: the context item is absent.
-    #[cfg(feature = "xslt")]
     pub(crate) fn without_focus(&self) -> Self {
         let mut c = self.clone();
         c.context_item = None;
@@ -1349,6 +1349,11 @@ enum Callable {
         arity: usize,
         static_ctx: StaticContext,
     },
+    Coerced {
+        target: Item,
+        params: Vec<SequenceType>,
+        ret: SequenceType,
+    },
     Partial {
         target: Item,
         bound: Vec<Option<Sequence>>,
@@ -1417,7 +1422,7 @@ fn eval_call_item<'g>(
                             ),
                         ));
                     }
-                    let mut inner = call_ctx.clone();
+                    let mut inner = call_ctx.without_focus();
                     inner.static_ctx = static_ctx.clone();
                     inner.vars = closure_vars.clone();
                     for ((pname, pty), arg) in params.iter().zip(args.iter()) {
@@ -1441,6 +1446,24 @@ fn eval_call_item<'g>(
                     let mut inner = call_ctx.clone();
                     inner.static_ctx = static_ctx.clone();
                     eval_resolved_call(name, args, &inner, host)
+                }
+                Callable::Coerced { target, params, ret } => {
+                    if params.len() != args.len() {
+                        return Err(Error::new(
+                            ErrorCode::Xpty0004,
+                            "function arity mismatch",
+                        ));
+                    }
+                    let converted = args
+                        .iter()
+                        .zip(params)
+                        .map(|(v, t)| {
+                            function_conversion(v, Some(t), &call_ctx)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let result =
+                        eval_call_item(target, &converted, &call_ctx, host)?;
+                    function_conversion(&result, Some(ret), &call_ctx)
                 }
                 Callable::Partial { target, bound } => {
                     let expected =
@@ -1605,10 +1628,31 @@ fn function_conversion(
 ) -> Result<Sequence> {
     let Some(ty) = ty else { return Ok(value.clone()) };
     let converted = if let SequenceType::Items {
-        item: ItemType::Atomic(q),
+        item: ItemType::Function { params, ret },
         ..
     } = ty
     {
+        let mut result = Sequence::empty();
+        for target in value.iter() {
+            if item_function_arity(target)? != params.len() {
+                return Err(Error::new(
+                    ErrorCode::Xpty0004,
+                    "function arity mismatch",
+                ));
+            }
+            let f = XdmFunction::new(
+                None,
+                params.len(),
+                Callable::Coerced {
+                    target: target.clone(),
+                    params: params.clone(),
+                    ret: *ret.clone(),
+                },
+            );
+            result.push(Item::Function(f));
+        }
+        result
+    } else if let SequenceType::Items { item: ItemType::Atomic(q), .. } = ty {
         let local = q.local();
         let mut result = Sequence::empty();
         for a in ctx.docs.atomize_sequence(value, ctx.atomization)? {
@@ -1701,11 +1745,9 @@ fn matches_item_type(
         ItemType::AnyFunction => {
             Ok(matches!(it, Item::Function(_) | Item::Map(_) | Item::Array(_)))
         }
-        ItemType::Function { params, .. } => match it {
-            Item::Function(f) => Ok(f.arity() == params.len()),
-            Item::Map(_) | Item::Array(_) => Ok(params.len() == 1),
-            _ => Ok(false),
-        },
+        ItemType::Function { params, ret } => {
+            signatures::matches(it, params, ret, ctx)
+        }
         ItemType::AnyMap => Ok(matches!(it, Item::Map(_))),
         ItemType::Map { key, value } => {
             let Item::Map(m) = it else {
@@ -2368,28 +2410,15 @@ fn eval_binary<'g>(
         BinaryOp::Concat => {
             let l = eval_expr(left, ctx, host)?;
             let r = eval_expr(right, ctx, host)?;
-            let mut s = if let Some(i) = l.first() {
-                ctx.item_string(i)?
-            } else {
-                String::new()
-            };
-            if let Some(i) = r.first() {
-                s.push_str(&ctx.item_string(i)?);
-            }
+            let mut s = String::new();
+            append_concat(&mut s, &l, ctx)?;
+            append_concat(&mut s, &r, ctx)?;
             Ok(Sequence::from(Atomic::string(&s)))
         }
-        BinaryOp::To => {
-            let l = eval_expr(left, ctx, host)?;
-            let r = eval_expr(right, ctx, host)?;
-            if l.is_empty() || r.is_empty() {
-                return Ok(Sequence::empty());
-            }
-            numeric::range(
-                single_atomic(&l, ctx)?,
-                single_atomic(&r, ctx)?,
-                ctx.max_sequence_len,
-            )
-        }
+        BinaryOp::To => numeric::range(
+            range_bounds(left, right, ctx, host)?,
+            ctx.max_sequence_len,
+        ),
         BinaryOp::Union | BinaryOp::Intersect | BinaryOp::Except => {
             let mut l = extract_nodes(&eval_expr(left, ctx, host)?)?;
             let mut r = extract_nodes(&eval_expr(right, ctx, host)?)?;
@@ -2517,6 +2546,100 @@ fn eval_arith<'g>(
     numeric::arith(op, &la, &ra).map(Sequence::from)
 }
 
+fn range_bounds<'g>(
+    left: &Expr,
+    right: &Expr,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
+) -> Result<core::ops::RangeInclusive<i128>> {
+    let l = eval_expr(left, ctx, host)?;
+    let r = eval_expr(right, ctx, host)?;
+    if l.is_empty() || r.is_empty() {
+        return Ok(empty_range());
+    }
+    numeric::bounds(single_atomic(&l, ctx)?, single_atomic(&r, ctx)?)
+}
+
+fn empty_range() -> core::ops::RangeInclusive<i128> {
+    core::ops::RangeInclusive::new(1, 0)
+}
+
+// Keep positions one-based and the end exclusive, including infinities.
+fn subsequence_window(
+    start: &Sequence,
+    len: Option<&Sequence>,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<(i128, i128)> {
+    let position = |s: &Sequence| {
+        let a = single_atomic(s, ctx)?;
+        if !a.atomic_type().is_numeric()
+            && !matches!(a, Atomic::UntypedAtomic(_))
+        {
+            return Err(Error::new(
+                ErrorCode::Xpty0004,
+                "expected numeric position",
+            ));
+        }
+        Ok(round_xpath_f64(a.to_f64()?))
+    };
+    let first = position(start)?;
+    let end = match len {
+        Some(l) => first + position(l)?,
+        None => f64::INFINITY,
+    };
+    if first.is_nan() || end.is_nan() {
+        return Ok((1, 1));
+    }
+    Ok(((first as i128).max(1), (end as i128).max(1)))
+}
+
+// Count and slice ranges before applying the materialized sequence
+// limit.
+fn compact_range<'g>(
+    expr: &Expr,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
+) -> Result<Option<core::ops::RangeInclusive<i128>>> {
+    match expr {
+        Expr::Binary { op: BinaryOp::To, left, right } => {
+            range_bounds(left, right, ctx, host).map(Some)
+        }
+        Expr::FunctionCall { name, args }
+            if name.local() == "subsequence"
+                && matches!(args.len(), 2 | 3)
+                && ctx
+                    .static_ctx
+                    .resolve_function_name(name)?
+                    .as_name()
+                    .uri()
+                    == FN_NS =>
+        {
+            slice_range(args, ctx, host)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn slice_range<'g>(
+    args: &[Expr],
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
+) -> Result<Option<core::ops::RangeInclusive<i128>>> {
+    let Some(range) = compact_range(&args[0], ctx, host)? else {
+        return Ok(None);
+    };
+    let start = eval_expr(&args[1], ctx, host)?;
+    let len = args.get(2).map(|e| eval_expr(e, ctx, host)).transpose()?;
+    let (first, end) = subsequence_window(&start, len.as_ref(), ctx)?;
+    let (lo, hi) = range.into_inner();
+    if end <= first || lo > hi || lo.abs_diff(hi) < (first - 1) as u128 {
+        return Ok(Some(empty_range()));
+    }
+    let last =
+        if len.is_none() { hi } else { hi.min(lo.saturating_add(end - 2)) };
+    Ok(Some((lo + (first - 1))..=last))
+}
+
 fn eval_general_cmp<'g>(
     op: BinaryOp,
     left: &Expr,
@@ -2524,6 +2647,29 @@ fn eval_general_cmp<'g>(
     ctx: &DynamicContext<'_, 'g>,
     host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
+    // An existential comparison against an integer interval needs only
+    // its endpoints and, for equality, a membership check.
+    let pair = match (left, right) {
+        (Expr::Literal(Atomic::Integer(n)), r) => Some((n, r, false)),
+        (l, Expr::Literal(Atomic::Integer(n))) => Some((n, l, true)),
+        _ => None,
+    };
+    if let Some((n, expr, reverse)) = pair {
+        if let Some(range) = compact_range(expr, ctx, host)? {
+            let compare = |bound: &i128| {
+                let order = n.cmp_num(&Integer::parse(&bound.to_string())?);
+                Ok::<_, Error>(if reverse { order.reverse() } else { order })
+            };
+            let (a, b) = (compare(range.start())?, compare(range.end())?);
+            let found = !range.is_empty()
+                && if op == BinaryOp::GenEq {
+                    a == Ordering::Equal || b == Ordering::Equal || a != b
+                } else {
+                    matches_cmp(op, a) || matches_cmp(op, b)
+                };
+            return Ok(Sequence::from(Atomic::boolean(found)));
+        }
+    }
     let l = ctx
         .docs
         .atomize_sequence(&eval_expr(left, ctx, host)?, ctx.atomization)?;
@@ -2566,11 +2712,28 @@ fn eval_value_cmp<'g>(
 
 // Sequence functions use the implicit timezone for equality. Map keys
 // retain the distinction between an explicit and an absent timezone.
-fn equal_values(a: &Atomic, b: &Atomic) -> bool {
+// Incomparable values and NaNs never match in index-of or xsl:key.
+pub(crate) fn value_matches(a: &Atomic, b: &Atomic) -> bool {
+    if a.atomic_type().is_numeric() && b.atomic_type().is_numeric() {
+        return matches!(
+            compare_atomic(a, b, false),
+            Ok(Some(Ordering::Equal))
+        );
+    }
+    equal_values(a, b)
+}
+
+// Grouping and deep equality also treat two NaNs as equivalent.
+pub(crate) fn equal_values(a: &Atomic, b: &Atomic) -> bool {
     match (a, b) {
         (Atomic::DateTime(x), Atomic::DateTime(y)) => {
             x.kind == y.kind
                 && datetime_to_utc_nanos(x) == datetime_to_utc_nanos(y)
+        }
+        _ if a.atomic_type().is_numeric() && b.atomic_type().is_numeric() => {
+            matches!(compare_atomic(a, b, false), Ok(Some(Ordering::Equal)))
+                || (a.to_f64().is_ok_and(f64::is_nan)
+                    && b.to_f64().is_ok_and(f64::is_nan))
         }
         _ => a.same_key(b),
     }
@@ -2838,6 +3001,36 @@ fn eval_call<'g>(
     host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
     let qn = resolve_call(name, args.len(), ctx, host)?;
+    if qn.as_name().uri() == FN_NS {
+        match (qn.as_name().local_name(), args) {
+            ("count", [arg]) => {
+                if let Some(r) = compact_range(arg, ctx, host)? {
+                    let count = if r.is_empty() {
+                        0
+                    } else {
+                        r.end()
+                            .abs_diff(*r.start())
+                            .checked_add(1)
+                            .ok_or_else(|| {
+                                Error::new(
+                                    ErrorCode::Foar0002,
+                                    "range count overflow",
+                                )
+                            })?
+                    };
+                    return Ok(Sequence::from(Atomic::Integer(
+                        Integer::parse(&count.to_string())?,
+                    )));
+                }
+            }
+            ("subsequence", [_, _] | [_, _, _]) => {
+                if let Some(r) = slice_range(args, ctx, host)? {
+                    return numeric::range(r, ctx.max_sequence_len);
+                }
+            }
+            _ => {}
+        }
+    }
     let mut vals = Vec::with_capacity(args.len());
     for a in args {
         vals.push(eval_expr(a, ctx, host)?);
@@ -3011,33 +3204,14 @@ fn eval_resolved_call<'g>(
             v.reverse();
             Ok(v.into_iter().collect())
         }
-        ("subsequence", [seq, start]) => {
-            let s = round_xpath_f64(single_atomic(start, ctx)?.to_f64()?);
-            if s.is_nan() {
-                return Ok(Sequence::empty());
-            }
+        ("subsequence", [seq, start] | [seq, start, _]) => {
+            let (first, end) = subsequence_window(start, vals.get(2), ctx)?;
+            let offset = |p: i128| (p - 1).min(seq.len() as i128) as usize;
             Ok(seq
                 .iter()
-                .enumerate()
-                .filter(|(i, _)| ((*i + 1) as f64) >= s)
-                .map(|(_, item)| item.clone())
-                .collect())
-        }
-        ("subsequence", [seq, start, len]) => {
-            let s = round_xpath_f64(single_atomic(start, ctx)?.to_f64()?);
-            let l = round_xpath_f64(single_atomic(len, ctx)?.to_f64()?);
-            let end = s + l;
-            if s.is_nan() || l.is_nan() || end.is_nan() {
-                return Ok(Sequence::empty());
-            }
-            Ok(seq
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| {
-                    let p = (*i + 1) as f64;
-                    p >= s && p < end
-                })
-                .map(|(_, item)| item.clone())
+                .skip(offset(first))
+                .take(offset(end).saturating_sub(offset(first)))
+                .cloned()
                 .collect())
         }
         ("string", []) => {
@@ -3057,16 +3231,7 @@ fn eval_resolved_call<'g>(
         ("concat", list) if list.len() >= 2 => {
             let mut out = String::new();
             for seq in list {
-                let atoms = ctx.docs.atomize_sequence(seq, ctx.atomization)?;
-                if atoms.len() > 1 {
-                    return Err(Error::new(
-                        ErrorCode::Xpty0004,
-                        "concat expects at most one atomic value per argument",
-                    ));
-                }
-                if let Some(atom) = atoms.first() {
-                    out.push_str(&atom.to_xpath_string());
-                }
+                append_concat(&mut out, seq, ctx)?;
             }
             Ok(Sequence::from(Atomic::string(&out)))
         }
@@ -3172,10 +3337,15 @@ fn eval_resolved_call<'g>(
             "min" | "max" | "distinct-values" | "collation-key",
             [_, collation],
         ) => {
-            match collation::Collation::resolve(&opt_string(collation, ctx)?)?
+            match collation::Collation::resolve(&string_arg(collation, ctx)?)?
             {
                 collation::Collation::Codepoint => {
                     eval_resolved_call(qn, &vals[..vals.len() - 1], ctx, host)
+                }
+                other if local == "deep-equal" => {
+                    Ok(Sequence::from(Atomic::boolean(deep_equal_seq(
+                        &vals[0], &vals[1], ctx, &other,
+                    )?)))
                 }
                 other => collation::call(local, vals, &other, ctx)
                     .unwrap_or_else(|| {
@@ -3387,16 +3557,21 @@ fn eval_resolved_call<'g>(
         ("index-of", [seq, search]) => {
             let target = single_atomic(search, ctx)?;
             let mut out = Sequence::empty();
-            for (idx, item) in seq.iter().enumerate() {
-                let atoms = ctx.docs.atomize_item(item, ctx.atomization)?;
-                if atoms.iter().any(|a| equal_values(a, &target)) {
+            for (idx, atom) in ctx
+                .docs
+                .atomize_sequence(seq, ctx.atomization)?
+                .iter()
+                .enumerate()
+            {
+                if value_matches(atom, &target) {
                     out.push(Item::from(Atomic::integer((idx + 1) as i64)));
                 }
             }
             Ok(out)
         }
         ("deep-equal", [a, b]) => {
-            let ok = deep_equal_seq(a, b, ctx)?;
+            let ok =
+                deep_equal_seq(a, b, ctx, &collation::Collation::Codepoint)?;
             Ok(Sequence::from(Atomic::boolean(ok)))
         }
         ("insert-before", [target, pos, inserts]) => {
@@ -4189,12 +4364,13 @@ fn deep_equal_seq(
     a: &Sequence,
     b: &Sequence,
     ctx: &DynamicContext<'_, '_>,
+    col: &collation::Collation,
 ) -> Result<bool> {
     if a.len() != b.len() {
         return Ok(false);
     }
     for (x, y) in a.iter().zip(b.iter()) {
-        if !deep_equal_item(x, y, ctx)? {
+        if !deep_equal_item(x, y, ctx, col)? {
             return Ok(false);
         }
     }
@@ -4205,8 +4381,21 @@ fn deep_equal_item(
     a: &Item,
     b: &Item,
     ctx: &DynamicContext<'_, '_>,
+    col: &collation::Collation,
 ) -> Result<bool> {
     match (a, b) {
+        (
+            Item::Atomic(
+                Atomic::String(x)
+                | Atomic::AnyUri(x)
+                | Atomic::UntypedAtomic(x),
+            ),
+            Item::Atomic(
+                Atomic::String(y)
+                | Atomic::AnyUri(y)
+                | Atomic::UntypedAtomic(y),
+            ),
+        ) => Ok(col.compare(x, y) == Ordering::Equal),
         (Item::Atomic(x), Item::Atomic(y)) => Ok(equal_values(x, y)),
         (Item::Map(m1), Item::Map(m2)) => {
             if m1.len() != m2.len() {
@@ -4216,7 +4405,7 @@ fn deep_equal_item(
                 let Some(v2) = m2.get(k) else {
                     return Ok(false);
                 };
-                if !deep_equal_seq(v1, v2, ctx)? {
+                if !deep_equal_seq(v1, v2, ctx, col)? {
                     return Ok(false);
                 }
             }
@@ -4227,15 +4416,15 @@ fn deep_equal_item(
                 return Ok(false);
             }
             for (m1, m2) in a1.members().iter().zip(a2.members().iter()) {
-                if !deep_equal_seq(m1, m2, ctx)? {
+                if !deep_equal_seq(m1, m2, ctx, col)? {
                     return Ok(false);
                 }
             }
             Ok(true)
         }
-        (Item::Node(n1), Item::Node(n2)) => deep_equal_node(n1, n2, ctx),
+        (Item::Node(n1), Item::Node(n2)) => deep_equal_node(n1, n2, ctx, col),
         (Item::Function(_), _) | (_, Item::Function(_)) => Err(Error::new(
-            ErrorCode::Foty0013,
+            ErrorCode::Foty0015,
             "cannot apply deep-equal to a function item",
         )),
         _ => Ok(false),
@@ -4246,6 +4435,7 @@ fn deep_equal_node(
     n1: &Node,
     n2: &Node,
     ctx: &DynamicContext<'_, '_>,
+    col: &collation::Collation,
 ) -> Result<bool> {
     match (n1, n2) {
         (Node::Namespace(a), Node::Namespace(b)) => {
@@ -4268,12 +4458,18 @@ fn deep_equal_node(
                     {
                         return Ok(false);
                     }
-                    Ok(v1.node_string_value(n1) == v2.node_string_value(n2))
+                    Ok(col.compare(
+                        &v1.node_string_value(n1).unwrap_or_default(),
+                        &v2.node_string_value(n2).unwrap_or_default(),
+                    ) == Ordering::Equal)
                 }
-                Some(XdmNodeKind::ProcessingInstruction) => Ok(v1
-                    .node_name(*id1)
-                    == v2.node_name(*id2)
-                    && v1.node_string_value(n1) == v2.node_string_value(n2)),
+                Some(XdmNodeKind::ProcessingInstruction) => {
+                    Ok(v1.node_name(*id1) == v2.node_name(*id2)
+                        && col.compare(
+                            &v1.node_string_value(n1).unwrap_or_default(),
+                            &v2.node_string_value(n2).unwrap_or_default(),
+                        ) == Ordering::Equal)
+                }
                 Some(XdmNodeKind::Element) | Some(XdmNodeKind::Document) => {
                     if k1 == Some(XdmNodeKind::Element) {
                         if v1.node_name(*id1) != v2.node_name(*id2) {
@@ -4290,9 +4486,13 @@ fn deep_equal_node(
                                 v1.node_string_value(&Node::dom(*d1, *attr1));
                             let found = a2.iter().any(|attr2| {
                                 v2.node_name(*attr2) == name1
-                                    && v2.node_string_value(&Node::dom(
-                                        *d2, *attr2,
-                                    )) == val1
+                                    && col.compare(
+                                        &v2.node_string_value(&Node::dom(
+                                            *d2, *attr2,
+                                        ))
+                                        .unwrap_or_default(),
+                                        val1.as_deref().unwrap_or_default(),
+                                    ) == Ordering::Equal
                             });
                             if !found {
                                 return Ok(false);
@@ -4333,6 +4533,7 @@ fn deep_equal_node(
                             &Node::dom(*d1, *x),
                             &Node::dom(*d2, *y),
                             ctx,
+                            col,
                         )? {
                             return Ok(false);
                         }
@@ -4616,6 +4817,24 @@ fn eval_temporal_arith(
         }
         _ => Ok(None),
     }
+}
+
+fn append_concat(
+    out: &mut String,
+    seq: &Sequence,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<()> {
+    let atoms = ctx.docs.atomize_sequence(seq, ctx.atomization)?;
+    if atoms.len() > 1 {
+        return Err(Error::new(
+            ErrorCode::Xpty0004,
+            "concat expects at most one atomic value per argument",
+        ));
+    }
+    if let Some(atom) = atoms.first() {
+        out.push_str(&atom.to_xpath_string());
+    }
+    Ok(())
 }
 
 fn string_arg(seq: &Sequence, ctx: &DynamicContext<'_, '_>) -> Result<String> {

@@ -423,7 +423,7 @@ impl XdmMap {
     /// ```
     pub fn insert(&mut self, key: Atomic, value: Sequence) {
         match self.position(&key) {
-            Some(i) => self.entries[i].1 = value,
+            Some(i) => self.entries[i] = (key, value),
             None => {
                 self.index
                     .entry(key_hash(&key))

@@ -61,6 +61,8 @@ pub enum ErrorCode {
     Foty0013,
     /// `err:FOTY0014`: string value of a function item.
     Foty0014,
+    /// `err:FOTY0015`: function item in `fn:deep-equal`.
+    Foty0015,
     /// `err:FOAP0001`: wrong number of arguments to `fn:apply`.
     Foap0001,
     /// `err:XPTY0004`: general type error.
@@ -417,6 +419,7 @@ impl ErrorCode {
             "FOTY0012" => ErrorCode::Foty0012,
             "FOTY0013" => ErrorCode::Foty0013,
             "FOTY0014" => ErrorCode::Foty0014,
+            "FOTY0015" => ErrorCode::Foty0015,
             "FOAP0001" => ErrorCode::Foap0001,
             "XPTY0004" => ErrorCode::Xpty0004,
             "XQST0070" => ErrorCode::Xqst0070,
@@ -601,6 +604,7 @@ impl ErrorCode {
             ErrorCode::Foty0012 => "FOTY0012",
             ErrorCode::Foty0013 => "FOTY0013",
             ErrorCode::Foty0014 => "FOTY0014",
+            ErrorCode::Foty0015 => "FOTY0015",
             ErrorCode::Foap0001 => "FOAP0001",
             ErrorCode::Xpty0004 => "XPTY0004",
             ErrorCode::Xqst0070 => "XQST0070",

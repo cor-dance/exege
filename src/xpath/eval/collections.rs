@@ -49,7 +49,7 @@ pub(super) fn map_call<'g>(
 
 fn merge(maps: &Sequence, options: Option<&Sequence>) -> Result<Sequence> {
     let mut rule = "use-first".to_string();
-    if let Some(opts) = options.filter(|o| !o.is_empty()) {
+    if let Some(opts) = options {
         if let Some(v) = single_map(opts)?.get(&Atomic::string("duplicates")) {
             rule = match v.first().and_then(Item::as_atomic) {
                 Some(Atomic::String(s) | Atomic::UntypedAtomic(s))

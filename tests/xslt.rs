@@ -285,8 +285,10 @@ fn current_and_xsl_key() {
     .unwrap();
     let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
       <xsl:key name="defs" match="def" use="@id"/>
+      <xsl:key name="numeric" match="def" use="number('3.7')"/>
       <xsl:template match="/doc">
         <out>
+          <numeric><xsl:value-of select="count(key('numeric',3.7))"/></numeric>
           <by-cur><xsl:for-each select="refs/ref"><xsl:value-of select="/doc/defs/def[@id = current()/@to]"/></xsl:for-each></by-cur>
           <by-key><xsl:for-each select="refs/ref"><xsl:value-of select="key('defs', @to)"/></xsl:for-each></by-key>
         </out>
@@ -298,7 +300,7 @@ fn current_and_xsl_key() {
     let out = sheet.transform(&src).unwrap();
     assert_eq!(
         out.to_xml().unwrap(),
-        "<out><by-cur>BetaAlpha</by-cur><by-key>BetaAlpha</by-key></out>"
+        "<out><numeric>2</numeric><by-cur>BetaAlpha</by-cur><by-key>BetaAlpha</by-key></out>"
     );
 
     let bad_key = Document::parse_xml(

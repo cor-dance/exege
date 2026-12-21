@@ -293,7 +293,7 @@ impl Integer {
     }
 
     /// Compares two integers numerically.
-    fn cmp_num(&self, other: &Self) -> Ordering {
+    pub(crate) fn cmp_num(&self, other: &Self) -> Ordering {
         match (self, other) {
             (Integer::Small(a), Integer::Small(b)) => a.cmp(b),
             (Integer::Small(a), Integer::Big(b)) => {
@@ -1353,6 +1353,35 @@ impl Atomic {
             (Atomic::Decimal(a), Atomic::Decimal(b)) => a.eq_num(b),
             (Atomic::Integer(i), Atomic::Decimal(d))
             | (Atomic::Decimal(d), Atomic::Integer(i)) => d.eq_int(i),
+            (
+                exact @ (Atomic::Integer(_) | Atomic::Decimal(_)),
+                approx @ (Atomic::Float(_) | Atomic::Double(_)),
+            )
+            | (
+                approx @ (Atomic::Float(_) | Atomic::Double(_)),
+                exact @ (Atomic::Integer(_) | Atomic::Decimal(_)),
+            ) => {
+                let Ok(f) = approx.to_f64() else {
+                    return false;
+                };
+                if !f.is_finite() {
+                    return false;
+                }
+                if f == 0.0 {
+                    return exact.to_xpath_string() == "0";
+                }
+                // A binary fraction with denominator 2^n needs n
+                // decimal places. Compare without rounding the exact
+                // key to f64.
+                let bits = f.to_bits();
+                let exponent = ((bits >> 52) & 0x7ff) as usize;
+                let mantissa = (bits & ((1 << 52) - 1))
+                    | (u64::from(exponent != 0) << 52);
+                let places = 1075usize.saturating_sub(
+                    exponent.max(1) + mantissa.trailing_zeros() as usize,
+                );
+                exact.to_xpath_string() == format!("{f:.places$}")
+            }
             (a, b)
                 if a.atomic_type().is_numeric()
                     && b.atomic_type().is_numeric() =>
