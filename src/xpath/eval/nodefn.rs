@@ -33,15 +33,18 @@ pub(super) fn available(local: &str, n: usize) -> bool {
         "lang" | "id" | "idref" | "element-with-id" => matches!(n, 1 | 2),
         "resolve-QName" => n == 2,
         "namespace-uri-for-prefix" => n == 2,
+        #[cfg(feature = "xslt")]
+        "transform" => n == 1,
         "default-collation" => n == 0,
         _ => false,
     }
 }
 
-pub(super) fn call(
+pub(super) fn call<'g>(
     local: &str,
     vals: &[Sequence],
-    ctx: &DynamicContext<'_, '_>,
+    ctx: &DynamicContext<'_, 'g>,
+    _host: Option<&dyn HostFunctions<'g>>,
 ) -> Option<Result<Sequence>> {
     if !available(local, vals.len()) {
         return None;
@@ -52,6 +55,8 @@ pub(super) fn call(
         }
         ("id" | "idref" | "element-with-id", _) => ids(local, vals, ctx),
         ("resolve-QName", [name, el]) => resolve_qname(name, el, ctx),
+        #[cfg(feature = "xslt")]
+        ("transform", [options]) => transform::call(options, ctx, _host),
         ("unordered", [seq]) => Ok(seq.clone()),
         ("default-collation", []) => {
             Ok(Sequence::from(Atomic::string(CODEPOINT)))
@@ -397,7 +402,7 @@ fn node_name(
 }
 
 #[cfg(feature = "xml")]
-fn parse_xml(
+pub(super) fn parse_xml(
     text: &Sequence,
     ctx: &DynamicContext<'_, '_>,
     fragment: bool,

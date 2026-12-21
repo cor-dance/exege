@@ -63,6 +63,12 @@ const DEFAULT_MAX_SEQUENCE_LEN: usize = 1_000_000;
 /// ```
 #[derive(Clone, Debug)]
 pub struct TransformOptions {
+    pub(crate) transform_depth: usize,
+    pub(crate) source_fragment: bool,
+    pub(crate) selection: Option<NodeId>,
+    pub(crate) global_node: Option<NodeId>,
+    pub(crate) template_params: Vec<(OwnedName, Sequence)>,
+    pub(crate) tunnel_params: Vec<(OwnedName, Sequence)>,
     base_output_uri: Option<Rc<str>>,
     text: Option<TextSource>,
     params: Vec<(OwnedName, Sequence)>,
@@ -85,6 +91,12 @@ impl Default for TransformOptions {
             initial_template: None,
             global_context: true,
             atomization: AtomizationMode::default(),
+            transform_depth: 0,
+            source_fragment: false,
+            selection: None,
+            global_node: None,
+            template_params: Vec::new(),
+            tunnel_params: Vec::new(),
             max_depth: DEFAULT_MAX_DEPTH,
             max_output_nodes: DEFAULT_MAX_OUTPUT_NODES,
             max_sequence_len: DEFAULT_MAX_SEQUENCE_LEN,
@@ -515,6 +527,12 @@ impl Stylesheet {
     ) -> Result<TransformOutput<'g>> {
         let stripped;
         let effective_source = if self.space_rules.iter().any(|r| r.strip) {
+            if opts.selection.is_some() || opts.global_node.is_some() {
+                return Err(Error::new(
+                    ErrorCode::Foxt0001,
+                    "subtree selection with whitespace stripping",
+                ));
+            }
             stripped = strip_document(source, &self.space_rules)?;
             &stripped
         } else {
@@ -551,6 +569,16 @@ impl Stylesheet {
         .with_atomization(opts.atomization)
         .with_max_call_depth(opts.max_depth)
         .with_max_sequence_len(opts.max_sequence_len);
+        if let Some(node) = opts.global_node {
+            let item = Item::from(Node::dom(DocId(0), node));
+            base_ctx = base_ctx
+                .with_context_item(item.clone())
+                .with_current_item(item);
+        }
+        if opts.source_fragment {
+            base_ctx.docs_mut().mark_fragment(DocId(0));
+        }
+        base_ctx.transform_depth = opts.transform_depth;
         if let Some(TextSource(text)) = &opts.text {
             base_ctx = base_ctx.with_text_resolver(text.clone());
         }
@@ -670,21 +698,22 @@ impl Stylesheet {
                 base_ctx.context_item().cloned(),
                 1,
                 1,
-                &[],
-                &[],
+                &opts.template_params,
+                &opts.tunnel_params,
                 &base_ctx,
                 &mut builder,
             )?;
         } else {
             let root_item = Item::from(Node::dom(
                 DocId(0),
-                effective_source.document_node(),
+                opts.selection
+                    .unwrap_or_else(|| effective_source.document_node()),
             ));
             engine.apply_templates(
                 &[root_item],
                 &mode,
-                &[],
-                &[],
+                &opts.template_params,
+                &opts.tunnel_params,
                 &base_ctx,
                 &mut builder,
             )?;
@@ -721,7 +750,7 @@ struct XsltHost<'s, 'd, 'g> {
 }
 
 /// The `xsl:` system properties (XSLT 4.0 §20.4.1) and their values.
-const SYSTEM_PROPERTIES: &[(&str, &str)] = &[
+pub(crate) const SYSTEM_PROPERTIES: &[(&str, &str)] = &[
     ("version", "4.0"),
     ("vendor", "exege"),
     ("vendor-url", "https://github.com/arcriley/exege"),
@@ -1218,6 +1247,7 @@ impl<'s, 'd, 'g> XsltHost<'s, 'd, 'g> {
             .with_max_call_depth(self.max_depth)
             .with_max_sequence_len(self.max_sequence_len)
             .with_call_depth(next_depth);
+        fctx.transform_depth = caller.transform_depth;
         if let Some(text) = caller.text_resolver() {
             fctx = fctx.with_text_resolver(text);
         }

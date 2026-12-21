@@ -110,7 +110,7 @@ pub struct TreeView<'d, 'g> {
     pub(crate) base_uri: Option<&'d str>,
     doc: &'d Document<'g>,
     doc_id: DocId,
-    fragment: bool,
+    pub(crate) fragment: bool,
 }
 
 impl<'d, 'g> TreeView<'d, 'g> {
@@ -1054,14 +1054,14 @@ impl<'d, 'g> TreeView<'d, 'g> {
 
 #[derive(Clone)]
 enum DocEntry<'d, 'g> {
-    Borrowed(&'d Document<'g>),
+    Borrowed { doc: &'d Document<'g>, fragment: bool },
     Owned(Rc<Document<'g>>),
 }
 
 impl<'g> DocEntry<'_, 'g> {
     fn as_doc(&self) -> &Document<'g> {
         match self {
-            DocEntry::Borrowed(d) => d,
+            DocEntry::Borrowed { doc, .. } => doc,
             DocEntry::Owned(d) => d.as_ref(),
         }
     }
@@ -1182,7 +1182,7 @@ impl<'d, 'g> DocSet<'d, 'g> {
     /// ```
     pub fn from_doc(doc: &'d Document<'g>) -> Self {
         DocSet {
-            docs: vec![DocEntry::Borrowed(doc)],
+            docs: vec![DocEntry::Borrowed { doc, fragment: false }],
             created: Rc::default(),
             strings: Some(doc.strings()),
         }
@@ -1205,7 +1205,7 @@ impl<'d, 'g> DocSet<'d, 'g> {
     pub fn add(&mut self, doc: &'d Document<'g>) -> DocId {
         self.strings.get_or_insert(doc.strings());
         let id = DocId(self.docs.len() as u32);
-        self.docs.push(DocEntry::Borrowed(doc));
+        self.docs.push(DocEntry::Borrowed { doc, fragment: false });
         id
     }
 
@@ -1385,7 +1385,20 @@ impl<'d, 'g> DocSet<'d, 'g> {
                     .or_else(|| entry.doc.url()),
             });
         }
-        self.get_doc(id).map(|doc| TreeView::with_doc_id(doc, id))
+        let entry = self.docs.get(id.0 as usize)?;
+        let mut view = TreeView::with_doc_id(entry.as_doc(), id);
+        view.fragment =
+            matches!(entry, DocEntry::Borrowed { fragment: true, .. });
+        Some(view)
+    }
+
+    #[cfg(feature = "xslt")]
+    pub(crate) fn mark_fragment(&mut self, id: DocId) {
+        if let DocEntry::Borrowed { fragment, .. } =
+            &mut self.docs[id.0 as usize]
+        {
+            *fragment = true;
+        }
     }
 
     /// Atomizes one [`Item`] (`fn:data`). Maps fail with

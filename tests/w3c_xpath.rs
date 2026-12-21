@@ -408,6 +408,12 @@ fn unsupported(doc: &Document<'_>, parent: NodeId) -> Option<String> {
                         .any(|v| matches!(v, "1.0" | "1.0:5+"));
                 if (xml10
                     || (kind == "feature" && value == "higherOrderFunctions")
+                    || (cfg!(all(feature = "xslt", feature = "xml"))
+                        && kind == "feature"
+                        && matches!(
+                            value.as_str(),
+                            "fn-transform-XSLT" | "fn-transform-XSLT30"
+                        ))
                     || kind == "spec"
                         && value.split_whitespace().any(|v| {
                             matches!(v, "XP20+" | "XP30+" | "XP31+" | "XP31")

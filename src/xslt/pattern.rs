@@ -111,7 +111,70 @@ impl Pattern {
                 format!("invalid predicate pattern {input:?}"),
             ));
         }
+        // Function heads take literal or variable arguments. Parsing
+        // XPath removes grouping parentheses, so check their syntax
+        // here.
+        if branches.iter().any(|b| b.selection.is_some()) {
+            use crate::xpath::lexer::{TokenKind, tokenize};
+            let tokens = tokenize(input)?;
+            let mut depth = 0;
+            for w in tokens.windows(3) {
+                match &w[0].kind {
+                    TokenKind::LBracket => depth += 1,
+                    TokenKind::RBracket => depth -= 1,
+                    TokenKind::Name(n)
+                        if depth == 0
+                            && matches!(
+                                n.as_ref(),
+                                "doc" | "key" | "id" | "element-with-id"
+                            )
+                            && w[1].kind == TokenKind::LParen
+                            && w[2].kind == TokenKind::LParen =>
+                    {
+                        return Err(Error::new(
+                            ErrorCode::Xtse0340,
+                            "parenthesized pattern argument",
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
         Ok(Pattern { branches })
+    }
+
+    pub(crate) fn validate(
+        &self,
+        sc: &StaticContext,
+        globals: &[super::compile::GlobalDecl],
+    ) -> Result<()> {
+        for branch in &self.branches {
+            for step in &branch.steps {
+                crate::xpath::eval::validate_node_test(&step.test, sc)?;
+            }
+            if let Some(expr) = &branch.selection {
+                crate::xpath::eval::validate_names(expr, sc)?;
+                let mut head = expr.as_ref();
+                while let Expr::Path { base, .. } | Expr::Filter { base, .. } =
+                    head
+                {
+                    head = base;
+                }
+                if let Expr::VarRef(q) = head {
+                    let name = sc.resolve_var_name(q)?;
+                    if !globals
+                        .iter()
+                        .any(|g| g.name.as_name() == name.as_name())
+                    {
+                        return Err(Error::new(
+                            ErrorCode::Xpst0008,
+                            "unknown pattern variable",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Tests whether `node` matches this pattern and returns the
@@ -239,8 +302,10 @@ fn selectable(expr: &Expr, head: bool) -> bool {
         Expr::Root | Expr::VarRef(_) => head,
         Expr::FunctionCall { name, args } => {
             head && matches!(
-                name.local(),
-                "id" | "key" | "doc" | "root" | "element-with-id"
+                (name.local(), args.len()),
+                ("id" | "doc" | "element-with-id", 1)
+                    | ("key", 2)
+                    | ("root", 0)
             ) && args
                 .iter()
                 .all(|arg| matches!(arg, Expr::Literal(_) | Expr::VarRef(_)))

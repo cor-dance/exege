@@ -44,6 +44,8 @@ mod rng;
 mod serialize;
 mod signatures;
 mod timezone;
+#[cfg(feature = "xslt")]
+pub(crate) mod transform;
 mod uri;
 #[cfg(feature = "xslt")]
 pub(crate) use functions::available as function_available;
@@ -454,6 +456,8 @@ const DEFAULT_MAX_SEQUENCE_LEN: usize = 1_000_000;
 
 #[derive(Clone)]
 pub struct DynamicContext<'d, 'g> {
+    #[cfg(feature = "xslt")]
+    pub(crate) transform_depth: usize,
     // None denotes temporary output. A final result may lack a URI.
     #[cfg(feature = "xslt")]
     pub(crate) output_uri: Option<Option<Rc<str>>>,
@@ -494,6 +498,8 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
             context_item: None,
             current_item: None,
             #[cfg(feature = "xslt")]
+            transform_depth: 0,
+            #[cfg(feature = "xslt")]
             output_uri: None,
             current_group: None,
             current_grouping_key: None,
@@ -533,6 +539,8 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
             docs,
             context_item: Some(Item::Node(root_doc.clone())),
             current_item: Some(Item::Node(root_doc)),
+            #[cfg(feature = "xslt")]
+            transform_depth: 0,
             #[cfg(feature = "xslt")]
             output_uri: None,
             current_group: None,
@@ -1533,7 +1541,7 @@ fn eval_cast_single(
 }
 
 // Prefix resolution is static, including in branches never evaluated.
-fn validate_names(expr: &Expr, ctx: &StaticContext) -> Result<()> {
+pub(crate) fn validate_names(expr: &Expr, ctx: &StaticContext) -> Result<()> {
     let name = |q: &QNameRef| -> Result<()> {
         if let QNameRef::Prefixed { prefix: Some(p), .. } = q {
             if ctx.namespace_uri(p).is_none() {
@@ -1630,7 +1638,10 @@ fn validate_names(expr: &Expr, ctx: &StaticContext) -> Result<()> {
     }
 }
 
-fn validate_node_test(test: &NodeTest, ctx: &StaticContext) -> Result<()> {
+pub(crate) fn validate_node_test(
+    test: &NodeTest,
+    ctx: &StaticContext,
+) -> Result<()> {
     let name = match test {
         NodeTest::Name(n)
         | NodeTest::Element(Some(n))
@@ -3172,7 +3183,7 @@ fn eval_resolved_call<'g>(
     if let Some(res) = jsonfn::call(local, vals, ctx, host) {
         return res;
     }
-    if let Some(res) = nodefn::call(local, vals, ctx) {
+    if let Some(res) = nodefn::call(local, vals, ctx, host) {
         return res;
     }
     if let Some(res) = analyze::call(local, vals, ctx) {

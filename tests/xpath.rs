@@ -1510,3 +1510,87 @@ fn xml_id_whitespace() {
     assert_eq!(eval_str("string(id('abc')/@xml:id)", &doc), "abc");
     assert_eq!(eval_str("string(/r/@id)", &doc), "   abc   ");
 }
+
+#[cfg(all(feature = "xml", feature = "xslt"))]
+#[test]
+fn transform_from_xpath() {
+    let strings = pool();
+    let doc = Document::parse_xml(&strings, b"<input>hello</input>").unwrap();
+    let sheet = r#"<xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+      <xsl:param name="suffix"/>
+      <xsl:template match="/"><out><xsl:value-of select="concat(input,$suffix)"/></out></xsl:template>
+      <xsl:template name="main"><named/></xsl:template>
+    </xsl:stylesheet>"#;
+    let expr = format!(
+        r#"transform#1(map {{
+        'stylesheet-text':'{sheet}', 'source-node':.,
+        'stylesheet-params':map {{QName('', 'suffix'):'!'}}
+    }})?output/out/string()"#
+    );
+    assert_eq!(eval_str(&expr, &doc), "hello!");
+    let expr = format!(
+        r#"transform(map {{
+        'stylesheet-node':parse-xml('{sheet}'),
+        'initial-template':QName('', 'main'),
+        'delivery-format':'serialized'
+    }})?output"#
+    );
+    assert_eq!(eval_str(&expr, &doc), "<named/>");
+    assert_eq!(
+        evaluate("transform(map{})", &doc).unwrap_err().code().as_str(),
+        "FOXT0002"
+    );
+}
+
+#[cfg(all(feature = "xml", feature = "xslt"))]
+#[test]
+fn transform_result_documents_and_parameters() {
+    let strings = pool();
+    let doc = Document::parse_xml(&strings, b"<input>hello</input>").unwrap();
+    let expr = r#"let $r := transform(map {
+        'stylesheet-text':'<xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+            <xsl:param name="prefix" static="yes" />
+            <xsl:template match="input">
+                <xsl:param name="suffix" tunnel="yes"/>
+                <out><xsl:value-of select="concat($prefix, ., $suffix)"/></out>
+                <xsl:result-document href="other.xml"><out>second</out></xsl:result-document>
+            </xsl:template>
+        </xsl:stylesheet>',
+        'source-node':/input,
+        'static-params':map {QName('', 'prefix'):'say '},
+        'tunnel-params':map {QName('', 'suffix'):'!'},
+        'base-output-uri':'https://example.org/main.xml',
+        'post-process':function($uri, $doc){string($doc/out)}
+    }) return ($r('https://example.org/main.xml'),$r('https://example.org/other.xml'))"#;
+    assert_eq!(eval_str(expr, &doc), "say hello!,second");
+}
+
+#[cfg(all(feature = "xml", feature = "xslt"))]
+#[test]
+fn transform_fragment_keeps_source_tree() {
+    let strings = pool();
+    let doc = Document::parse_xml(&strings, b"<r/>").unwrap();
+    let expr = r#"let $src := parse-xml-fragment('<doc>text</doc><out xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xsl:version="3.0"><xsl:value-of select="/doc"/></out>')
+        return transform(map{'stylesheet-node':$src/out,'source-node':$src})?output/out/string()"#;
+    assert_eq!(eval_str(expr, &doc), "text");
+}
+
+#[cfg(all(feature = "xml", feature = "xslt"))]
+#[test]
+fn transform_compiles_shadow_match() {
+    let strings = pool();
+    let doc = Document::parse_xml(&strings, b"<input/>").unwrap();
+    let expr = r#"transform(map {
+        'stylesheet-text':'<xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+            <xsl:param name="pattern" static="yes"/>
+            <xsl:template _match="{$pattern}"><hit/></xsl:template>
+        </xsl:stylesheet>',
+        'source-node':.,
+        'static-params':map {QName('', 'pattern'):'input'}
+    })?output/hit/name()"#;
+    assert_eq!(eval_str(expr, &doc), "hit");
+    for bad in ["root($v)", "doc()", "doc((\"x\"))", "$missing", "bad:name"] {
+        let expr = expr.replace("'input'", &format!("'{bad}'"));
+        assert!(evaluate(&expr, &doc).is_err(), "{bad}");
+    }
+}

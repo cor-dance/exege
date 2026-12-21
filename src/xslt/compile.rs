@@ -1023,6 +1023,8 @@ fn normalize_relative_path(
 /// ```
 #[derive(Clone)]
 pub struct CompileOptions<'r, 'g> {
+    pub(crate) root: Option<NodeId>,
+    pub(crate) static_params: Vec<(OwnedName, crate::xdm::Sequence)>,
     resolver: Option<&'r dyn ModuleResolver<'g>>,
     base_uri: Option<Box<str>>,
     max_depth: usize,
@@ -1047,6 +1049,8 @@ impl<'r, 'g> CompileOptions<'r, 'g> {
     /// ```
     pub fn new() -> Self {
         CompileOptions {
+            root: None,
+            static_params: Vec::new(),
             resolver: None,
             base_uri: None,
             max_depth: 32,
@@ -1275,6 +1279,7 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
         doc: &Document<'g>,
         base_uri: Option<&str>,
         forced_precedence: Option<usize>,
+        root: Option<NodeId>,
     ) -> Result<Box<str>> {
         if self.active_stack.len() > self.opts.max_depth {
             return Err(Error::new(
@@ -1283,7 +1288,7 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
             ));
         }
         let view = TreeView::new(doc);
-        let Some(root) = doc.root() else {
+        let Some(root) = root.or_else(|| doc.root()) else {
             return Err(Error::new(
                 ErrorCode::Xtse0150,
                 "stylesheet document has no root element",
@@ -1372,9 +1377,16 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                     .attribute(child, "static")
                     .is_some_and(|v| parse_xsl_bool(&v, "static") == Ok(true))
             {
-                let value = static_value(child, &view, &root_state)?;
                 let raw = doc.attribute(child, "name").unwrap_or_default();
                 let name = resolve_attr_qname(&raw, child, &view)?;
+                let supplied =
+                    self.opts.static_params.iter().find(|(n, _)| *n == name);
+                let value = match supplied {
+                    Some((_, v)) if is_xsl_element(child, &view, "param") => {
+                        v.clone()
+                    }
+                    _ => static_value(child, &view, &root_state)?,
+                };
                 self.statics.retain(|(n, _)| *n != name);
                 self.statics.push((name, value));
                 root_state.statics = Rc::from(self.statics.clone());
@@ -1521,6 +1533,7 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                     resolved.document,
                     Some(resolved.uri),
                     None,
+                    None,
                 );
                 self.active_stack.pop();
                 res?;
@@ -1576,6 +1589,7 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                     resolved.document,
                     Some(resolved.uri),
                     Some(prec),
+                    None,
                 );
                 self.active_stack.pop();
                 res?;
@@ -1880,8 +1894,12 @@ impl Stylesheet {
             aliases: Vec::new(),
             statics: Vec::new(),
         };
-        let version =
-            compiler.compile_module(doc, opts.base_uri.as_deref(), None)?;
+        let version = compiler.compile_module(
+            doc,
+            opts.base_uri.as_deref(),
+            None,
+            opts.root,
+        )?;
         if let Some(prop) = compiler.properties.iter().find(|p| p.conflict) {
             return Err(Error::new(
                 ErrorCode::Xtse0545,
@@ -1889,6 +1907,9 @@ impl Stylesheet {
             ));
         }
         for (i, t) in compiler.templates.iter().enumerate() {
+            if let Some(pattern) = &t.match_pattern {
+                pattern.validate(&t.static_ctx, &compiler.globals)?;
+            }
             if let Some(name) = &t.name {
                 if compiler.templates.iter().any(|other| {
                     other.precedence > t.precedence
@@ -2304,6 +2325,7 @@ fn check_package_version(
         let avt = ValueTemplate::parse(&raw)?;
         let mut ctx = DynamicContext::new(crate::xdm::DocSet::from_doc(doc))
             .with_static(build_static_context(root, view, state));
+        ctx.transform_depth = crate::xpath::eval::transform::MAX_DEPTH;
         for (name, value) in state.statics.iter() {
             ctx.bind_var(name.clone(), value.clone());
         }
@@ -2482,10 +2504,29 @@ fn compile_template(
     order: usize,
 ) -> Result<Template> {
     let doc = view.document();
-    let match_pattern = match doc.attribute(el, "match") {
-        Some(m) => Some(Pattern::parse(&m)?),
-        None => None,
-    };
+    let match_pattern =
+        match (doc.attribute(el, "match"), doc.attribute(el, "_match")) {
+            (Some(_), Some(_)) => {
+                return Err(Error::new(
+                    ErrorCode::Xtse0090,
+                    "duplicate match attribute",
+                ));
+            }
+            (Some(m), None) => Some(Pattern::parse(&m)?),
+            (None, Some(raw)) => {
+                let mut ctx =
+                    DynamicContext::new(crate::xdm::DocSet::from_doc(doc))
+                        .with_static(sc.clone());
+                ctx.transform_depth = crate::xpath::eval::transform::MAX_DEPTH;
+                for (name, value) in state.statics.iter() {
+                    ctx.bind_var(name.clone(), value.clone());
+                }
+                let m = ValueTemplate::parse(&raw)?
+                    .evaluate_with_host(&ctx, &StaticHost)?;
+                Some(Pattern::parse(&m)?)
+            }
+            _ => None,
+        };
     let name = match doc.attribute(el, "name") {
         Some(n) => Some(resolve_attr_qname(&n, el, view)?),
         None => None,
@@ -3204,6 +3245,8 @@ fn static_eval(
         crate::xdm::DocSet::new().with_strings(view.document().strings()),
     )
     .with_static(sc);
+    // Static evaluation starts a fresh context outside runtime limits.
+    ctx.transform_depth = crate::xpath::eval::transform::MAX_DEPTH;
     for (name, value) in state.statics.iter() {
         ctx.bind_var(name.clone(), value.clone());
     }

@@ -162,6 +162,12 @@ pub enum ErrorCode {
     Foay0001,
     /// `err:FOAY0002`: negative array length.
     Foay0002,
+    /// `err:FOXT0001`: no suitable XSLT processor.
+    Foxt0001,
+    /// `err:FOXT0002`: invalid transformation options.
+    Foxt0002,
+    /// `err:FOXT0004`: transformation disabled.
+    Foxt0004,
     /// `err:FODC0006`: string passed to `fn:parse-xml` is not XML.
     Fodc0006,
     /// `err:FOCA0002`: invalid lexical value.
@@ -471,6 +477,9 @@ impl ErrorCode {
             "FORX0004" => ErrorCode::Forx0004,
             "FOAY0001" => ErrorCode::Foay0001,
             "FOAY0002" => ErrorCode::Foay0002,
+            "FOXT0001" => ErrorCode::Foxt0001,
+            "FOXT0002" => ErrorCode::Foxt0002,
+            "FOXT0004" => ErrorCode::Foxt0004,
             "FODC0006" => ErrorCode::Fodc0006,
             "FOCA0002" => ErrorCode::Foca0002,
             "FOCA0005" => ErrorCode::Foca0005,
@@ -657,6 +666,9 @@ impl ErrorCode {
             ErrorCode::Forx0004 => "FORX0004",
             ErrorCode::Foay0001 => "FOAY0001",
             ErrorCode::Foay0002 => "FOAY0002",
+            ErrorCode::Foxt0001 => "FOXT0001",
+            ErrorCode::Foxt0002 => "FOXT0002",
+            ErrorCode::Foxt0004 => "FOXT0004",
             ErrorCode::Fodc0006 => "FODC0006",
             ErrorCode::Foca0002 => "FOCA0002",
             ErrorCode::Foca0005 => "FOCA0005",
