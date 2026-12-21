@@ -1334,3 +1334,173 @@ fn missing_and_supplied_parameters() {
         "XTDE0700"
     );
 }
+
+#[cfg(feature = "xml")]
+#[test]
+fn chained_pattern_positions_and_number_pictures() {
+    let strings = pool();
+    let src =
+        Document::parse_xml(&strings, b"<r><x/><x a='1'/><x a='2'/><x/></r>")
+            .unwrap();
+    let style = Document::parse_xml(&strings, br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    <xsl:template match="/"><out><xsl:apply-templates select="r/x"/></out></xsl:template>
+    <xsl:template match="x[@a][last()]">
+      <xsl:number select="." start-at="0"/>
+      <xsl:number value="1,2,3,4" format="[1+1-1]"/>
+      <xsl:number value="999.6" grouping-size="3" grouping-separator=","/>
+      <xsl:number value="()" format="[1]"/>
+    </xsl:template>
+    </xsl:stylesheet>"#).unwrap();
+    let result = Stylesheet::compile(&style).unwrap().transform(&src).unwrap();
+    assert_eq!(result.to_xml().unwrap(), "<out>2[1+2-3-4]1,000[]</out>");
+}
+
+#[cfg(feature = "xml")]
+#[test]
+fn atomic_next_match_and_grouped_paths() {
+    let strings = pool();
+    let src = Document::parse_xml(&strings, b"<r><a/><b/></r>").unwrap();
+    let style = Document::parse_xml(&strings, br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns:xs="http://www.w3.org/2001/XMLSchema" exclude-result-prefixes="xs">
+    <xsl:template match="/"><out><xsl:apply-templates select="17, r/*"/></out></xsl:template>
+    <xsl:template match=".[. instance of xs:integer]"><n><xsl:next-match/></n></xsl:template>
+    <xsl:template match="r/(a|b)"><xsl:copy/></xsl:template>
+    </xsl:stylesheet>"#).unwrap();
+    let result = Stylesheet::compile(&style).unwrap().transform(&src).unwrap();
+    assert_eq!(result.to_xml().unwrap(), "<out><n>17</n><a/><b/></out>");
+}
+
+#[cfg(feature = "xml")]
+#[test]
+fn declaration_errors_are_static() {
+    let strings = pool();
+    for (body, code) in [
+        ("<xsl:template match='/' mode='a a'/>", "XTSE0550"),
+        ("<xsl:template name='a/b'/>", "XTSE0020"),
+        ("<xsl:template name='z:t'/>", "XTSE0280"),
+        ("<xsl:template match='/'/>", "XTSE3085"),
+        (
+            "<xsl:mode on-no-match='fail'/><xsl:mode on-no-match='deep-copy'/>",
+            "XTSE0545",
+        ),
+        (
+            "<xsl:template name='a'><xsl:number value='1' count='x'/></xsl:template>",
+            "XTSE0975",
+        ),
+    ] {
+        let style = format!(
+            "<xsl:package version='4.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>{body}</xsl:package>"
+        );
+        let doc = Document::parse_xml(&strings, style.as_bytes()).unwrap();
+        assert_eq!(
+            Stylesheet::compile(&doc).unwrap_err().code().as_str(),
+            code,
+            "{body}"
+        );
+    }
+    assert!(exege::xslt::Pattern::parse("key('k',40+2)//a").is_err());
+}
+
+#[cfg(feature = "xml")]
+#[test]
+fn output_uris_and_computed_names() {
+    let strings = pool();
+    let src = Document::parse_xml(&strings, b"<r/>").unwrap();
+    let style = Document::parse_xml(&strings, br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    <xsl:template match="/">
+      <xsl:variable name="u" select="current-output-uri()"/>
+      <out temp="{empty($u)}" uri="{current-output-uri()}"/>
+      <xsl:result-document href="other.xml"><other uri="{current-output-uri()}"/></xsl:result-document>
+    </xsl:template>
+    </xsl:stylesheet>"#).unwrap();
+    let opts =
+        TransformOptions::new().with_base_output_uri("file:///tmp/main.xml");
+    let result = Stylesheet::compile(&style)
+        .unwrap()
+        .transform_full(&src, &opts)
+        .unwrap();
+    assert_eq!(
+        result.primary.to_xml().unwrap(),
+        r#"<out temp="true" uri="file:///tmp/main.xml"/>"#
+    );
+    assert_eq!(
+        result.secondary[0].1.to_xml().unwrap(),
+        r#"<other uri="file:///tmp/other.xml"/>"#
+    );
+}
+
+#[cfg(feature = "xml")]
+#[test]
+fn key_body_indexes_only_the_requested_subtree() {
+    let strings = pool();
+    let src = Document::parse_xml(&strings, b"<r><x id='z'/></r>").unwrap();
+    let style = Document::parse_xml(&strings, br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    <xsl:key name="k" match="x"><xsl:sequence select="string(@id)"/></xsl:key>
+    <xsl:template match="/">
+      <xsl:variable name="t"><r><a><x id="z">A</x></a><x id="z">B</x></r></xsl:variable>
+      <out><xsl:value-of select="key('k','z',$t/r/a)"/></out>
+    </xsl:template>
+    </xsl:stylesheet>"#).unwrap();
+    let result = Stylesheet::compile(&style).unwrap().transform(&src).unwrap();
+    assert_eq!(result.to_xml().unwrap(), "<out>A</out>");
+}
+
+#[cfg(feature = "xml")]
+#[test]
+fn document_options_and_base_node() {
+    let strings = pool();
+    let mut src = Document::parse_xml(&strings, b"<r/>").unwrap();
+    src.set_url("file:///docs/main.xml");
+    let data = Document::parse_xml(&strings, b"<a>  <b/>  </a>").unwrap();
+    let mut docs = exege::xslt::MemoryDocResolver::new();
+    docs.add("file:///docs/data.xml", &data);
+    let style = Document::parse_xml(&strings, br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    <xsl:template match="/">
+      <out><xsl:value-of select="count(document('data.xml', /)/a/text()), count(document('data.xml', {'base-uri':base-uri(/),'strip-space':'all'})/a/text())"/></out>
+    </xsl:template>
+    </xsl:stylesheet>"#).unwrap();
+    let result = Stylesheet::compile(&style)
+        .unwrap()
+        .transform_with_docs(&src, &TransformOptions::new(), &docs)
+        .unwrap();
+    assert_eq!(result.primary.to_xml().unwrap(), "<out>2 0</out>");
+}
+
+#[cfg(feature = "xml")]
+#[test]
+fn optional_function_arguments_use_caller_focus() {
+    let strings = pool();
+    let src = Document::parse_xml(&strings, b"<r value='7'/>").unwrap();
+    let style = Document::parse_xml(&strings,br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns:f="urn:f" exclude-result-prefixes="f">
+    <xsl:function name="f:add">
+        <xsl:param name="x"/>
+        <xsl:param name="y" required="no" select="current()/@value"/>
+        <xsl:sequence select="$x + $y"/>
+    </xsl:function>
+    <xsl:template match="r"><out><xsl:value-of select="f:add(3), f:add(3,4), function-available('f:add',1)"/></out></xsl:template>
+    </xsl:stylesheet>"#).unwrap();
+    let result = Stylesheet::compile(&style).unwrap().transform(&src).unwrap();
+    assert_eq!(result.to_xml().unwrap(), "<out>10 7 true</out>");
+}
+
+#[cfg(feature = "xml")]
+#[test]
+fn absent_template_rule_and_group_errors() {
+    let strings = pool();
+    let src = Document::parse_xml(&strings, b"<r/>").unwrap();
+    for (body, code) in [
+        (
+            "<xsl:for-each select='.'><xsl:next-match/></xsl:for-each>",
+            "XTDE0560",
+        ),
+        ("<xsl:sequence select='current-group()'/>", "XTDE1061"),
+        ("<xsl:sequence select='current-grouping-key()'/>", "XTDE1071"),
+        ("<xsl:sequence select='true#0'/>", "XTDE0450"),
+    ] {
+        let style = format!(
+            "<xsl:stylesheet version='4.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:template match='/'><out>{body}</out></xsl:template></xsl:stylesheet>"
+        );
+        let doc = Document::parse_xml(&strings, style.as_bytes()).unwrap();
+        let sheet = Stylesheet::compile(&doc).unwrap();
+        assert_eq!(sheet.transform(&src).err().unwrap().code().as_str(), code);
+    }
+}

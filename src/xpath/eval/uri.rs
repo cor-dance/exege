@@ -164,7 +164,7 @@ fn document_uri(view: &TreeView<'_, '_>, id: NodeId) -> Option<String> {
 /// The base URI of a node: `xml:base` on the element and its ancestors,
 /// resolved against the document's URI. Nodes other than documents,
 /// elements and processing instructions use their parent's.
-fn base_uri(view: &TreeView<'_, '_>, id: NodeId) -> Option<String> {
+pub(crate) fn base_uri(view: &TreeView<'_, '_>, id: NodeId) -> Option<String> {
     let start = match view.kind(id)? {
         XdmNodeKind::Document => {
             return view.document().url().map(str::to_string);

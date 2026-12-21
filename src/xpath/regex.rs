@@ -1033,7 +1033,7 @@ impl Parser {
     }
 }
 
-pub(super) fn zero_digit(ch: char) -> Option<u32> {
+pub(crate) fn zero_digit(ch: char) -> Option<u32> {
     let i =
         tables::CATEGORIES.partition_point(|(first, _)| *first <= ch as u32);
     let (start, cat) = tables::CATEGORIES[i - 1];

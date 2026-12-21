@@ -22,6 +22,7 @@ use exi::OwnedName;
 use exi::dom::{Document, NodeId};
 
 use crate::xdm::{TreeView, XdmNodeKind};
+use crate::xpath::eval::ncname;
 use crate::xpath::{
     BinaryOp, DecimalFormat, DynamicContext, Expr, HostFunctions, NameTest,
     QNameRef, StaticContext, parse,
@@ -158,7 +159,7 @@ pub(crate) struct SpaceRule {
 pub struct KeyDecl {
     pub name: OwnedName,
     pub match_pattern: Pattern,
-    pub use_expr: Expr,
+    pub use_expr: VarValue,
     pub static_ctx: StaticContext,
 }
 
@@ -171,6 +172,14 @@ pub struct FunctionDecl {
     pub params: Vec<ParamDecl>,
     pub body: Vec<Instruction>,
     pub static_ctx: StaticContext,
+}
+
+impl FunctionDecl {
+    pub(crate) fn arities(&self) -> core::ops::RangeInclusive<usize> {
+        let min =
+            self.params.iter().take_while(|p| p.default.is_none()).count();
+        min..=self.params.len()
+    }
 }
 
 /// Grouping criteria for `<xsl:for-each-group>`.
@@ -385,6 +394,9 @@ pub enum Instruction {
     },
     Number {
         value: Option<Expr>,
+        select: Option<Expr>,
+        start_at: Option<ValueTemplate>,
+        grouping: Option<(ValueTemplate, ValueTemplate)>,
         count: Option<Pattern>,
         from: Option<Pattern>,
         level: NumberLevel,
@@ -1173,7 +1185,16 @@ pub struct Stylesheet {
     pub(crate) accumulators: Vec<Accumulator>,
 }
 
+struct ModeProperty {
+    mode: ModeName,
+    name: String,
+    value: String,
+    precedence: usize,
+    conflict: bool,
+}
+
 struct ModuleCompiler<'r, 'g> {
+    properties: Vec<ModeProperty>,
     opts: &'r CompileOptions<'r, 'g>,
     active_stack: Vec<Box<str>>,
     visited: Vec<Box<str>>,
@@ -1275,6 +1296,7 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
             ));
         };
         let base_state = CompileState {
+            declared_modes: None,
             default_mode: ModeName::Default,
             expand_text: false,
             extension_uris: Vec::new(),
@@ -1329,7 +1351,9 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
             Error::new(ErrorCode::Xtse0010, "missing version attribute")
         })?;
         check_booleans(root, &view)?;
-        let first_template = self.templates.len();
+        if !forwards_compatible(root, &view) {
+            check_package_version(root, &view, package, &base_state)?;
+        }
         let mut root_state = update_state(root, &view, &base_state, true)?;
         for child in view.children(root) {
             let early =
@@ -1367,6 +1391,24 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
         if self.loaded_modules == 1 {
             self.default_mode = root_state.default_mode.clone();
         }
+        if package
+            && doc
+                .attribute(root, "declared-modes")
+                .map(|v| parse_xsl_bool(&v, "declared-modes"))
+                .transpose()?
+                .unwrap_or(true)
+        {
+            let mut declared = Vec::new();
+            for child in view.children(root) {
+                if is_xsl_element(child, &view, "mode")
+                    && use_when(child, &view, &root_state)?
+                {
+                    declared.push(mode_name(child, &view)?);
+                }
+            }
+            root_state.declared_modes = Some(declared.into());
+        }
+
         let mut seen_non_import = false;
         let mut my_precedence: Option<usize> = forced_precedence;
 
@@ -1385,6 +1427,55 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
             let local = name.local_name();
             if local == "note" {
                 continue;
+            }
+            if !forwards_compatible(child, &view) {
+                let attrs: &[&str] = match local {
+                    "import" | "include" => &["href"],
+                    "key" => &[
+                        "name",
+                        "match",
+                        "use",
+                        "composite",
+                        "collation",
+                        "range-key",
+                    ],
+                    "attribute-set" => &[
+                        "name",
+                        "use-attribute-sets",
+                        "visibility",
+                        "streamable",
+                    ],
+                    "strip-space" | "preserve-space" => &["elements"],
+                    "template" => &[
+                        "name",
+                        "match",
+                        "mode",
+                        "priority",
+                        "as",
+                        "visibility",
+                        "item-type",
+                    ],
+                    "import-schema" => {
+                        return Err(Error::new(
+                            ErrorCode::Xtse1650,
+                            "schema import requires schema awareness",
+                        ));
+                    }
+                    _ => &[],
+                };
+                if !attrs.is_empty() {
+                    check_attributes(child, &view, attrs)?;
+                }
+            }
+            if matches!(
+                local,
+                "import" | "include" | "strip-space" | "preserve-space"
+            ) && has_content(child, &view)
+            {
+                return Err(Error::new(
+                    ErrorCode::Xtse0260,
+                    "declaration must be empty",
+                ));
             }
             if local == "import" {
                 if seen_non_import {
@@ -1505,7 +1596,7 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                     )?);
                 }
                 "key" => {
-                    self.keys.push(compile_key(child, &view, &sc)?);
+                    self.keys.push(compile_key(child, &view, &st, &sc)?);
                 }
                 "function" => {
                     let order = self.functions.len();
@@ -1565,12 +1656,14 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                         }
                     }
 
-                    let mode = match doc.attribute(child, "name") {
-                        None => ModeName::Default,
-                        Some(q) => ModeName::Named(resolve_attr_qname(
-                            &q, child, &view,
-                        )?),
-                    };
+                    let mode = mode_name(child, &view)?;
+                    check_mode(
+                        child,
+                        &view,
+                        &mode,
+                        prec,
+                        &mut self.properties,
+                    )?;
                     if let Some(rule) =
                         doc.attribute(child, "on-multiple-match")
                     {
@@ -1645,6 +1738,15 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                         &view,
                     )?;
                     let attrs = compile_body(child, &view, &st)?;
+                    if attrs
+                        .iter()
+                        .any(|a| !matches!(a, Instruction::Attribute { .. }))
+                    {
+                        return Err(Error::new(
+                            ErrorCode::Xtse0010,
+                            "expected xsl:attribute in attribute set",
+                        ));
+                    }
                     let order = self.attribute_sets.len();
                     self.attribute_sets.push(AttributeSetDecl {
                         name,
@@ -1685,25 +1787,6 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                         ErrorCode::Xtse0010,
                         format!("unsupported top-level xsl:{other}"),
                     ));
-                }
-            }
-        }
-        // In a package, modes must be declared unless
-        // declared-modes="no" (XTSE3085).
-        let declared = doc
-            .attribute(root, "declared-modes")
-            .is_none_or(|v| parse_xsl_bool(&v, "declared-modes") != Ok(false));
-        if package && declared {
-            for t in &self.templates[first_template..] {
-                for m in &t.modes {
-                    if matches!(m, ModeName::Named(_))
-                        && !self.modes.iter().any(|(d, _)| d.matches(m))
-                    {
-                        return Err(Error::new(
-                            ErrorCode::Xtse3085,
-                            "mode is not declared with xsl:mode",
-                        ));
-                    }
                 }
             }
         }
@@ -1779,6 +1862,7 @@ impl Stylesheet {
             opts,
             active_stack,
             visited,
+            properties: Vec::new(),
             multiple_match: Vec::new(),
             modes: Vec::new(),
             default_mode: ModeName::Default,
@@ -1798,6 +1882,50 @@ impl Stylesheet {
         };
         let version =
             compiler.compile_module(doc, opts.base_uri.as_deref(), None)?;
+        if let Some(prop) = compiler.properties.iter().find(|p| p.conflict) {
+            return Err(Error::new(
+                ErrorCode::Xtse0545,
+                format!("conflicting mode property {}", prop.name),
+            ));
+        }
+        for (i, t) in compiler.templates.iter().enumerate() {
+            if let Some(name) = &t.name {
+                if compiler.templates.iter().any(|other| {
+                    other.precedence > t.precedence
+                        && other
+                            .name
+                            .as_ref()
+                            .is_some_and(|n| n.as_name() == name.as_name())
+                }) {
+                    continue;
+                }
+                if compiler.templates[..i].iter().any(|other| {
+                    other.precedence == t.precedence
+                        && other
+                            .name
+                            .as_ref()
+                            .is_some_and(|n| n.as_name() == name.as_name())
+                }) {
+                    return Err(Error::new(
+                        ErrorCode::Xtse0660,
+                        "duplicate named template",
+                    ));
+                }
+            }
+        }
+        for (i, f) in compiler.functions.iter().enumerate() {
+            if compiler.functions[..i].iter().any(|other| {
+                other.precedence == f.precedence
+                    && other.name.as_name() == f.name.as_name()
+                    && other.arities().start() <= f.arities().end()
+                    && f.arities().start() <= other.arities().end()
+            }) {
+                return Err(Error::new(
+                    ErrorCode::Xtse0770,
+                    "overlapping function arities",
+                ));
+            }
+        }
         Ok(Stylesheet {
             version,
             multiple_match: compiler.multiple_match,
@@ -1906,6 +2034,7 @@ impl Stylesheet {
 
 #[derive(Clone)]
 struct CompileState {
+    declared_modes: Option<Rc<[ModeName]>>,
     default_mode: ModeName,
     expand_text: bool,
     extension_uris: Vec<Box<str>>,
@@ -1936,6 +2065,33 @@ fn update_state(
 ) -> Result<CompileState> {
     let doc = view.document();
     let mut state = parent.clone();
+    let attr = |name: &str| {
+        if is_xsl {
+            doc.attribute(el, name)
+        } else {
+            doc.attribute(el, (XSL_NS, name))
+        }
+    };
+    let constructs = !is_xsl
+        || matches!(
+            doc.node_name(el),
+            "element"
+                | "attribute"
+                | "copy"
+                | "copy-of"
+                | "document"
+                | "result-document"
+        );
+    if matches!(attr("default-validation").as_deref(), Some("strict"))
+        || constructs
+            && (attr("type").is_some()
+                || matches!(attr("validation").as_deref(), Some("strict")))
+    {
+        return Err(Error::new(
+            ErrorCode::Xtse1660,
+            "schema validation requires schema awareness",
+        ));
+    }
 
     let default_mode = if is_xsl {
         doc.attribute(el, "default-mode")
@@ -1986,6 +2142,14 @@ fn update_state(
         doc.attribute(el, (XSL_NS, "exclude-result-prefixes"))
     };
     if let Some(list) = excl_attr {
+        if list.split_ascii_whitespace().any(|s| s == "#all")
+            && list.trim() != "#all"
+        {
+            return Err(Error::new(
+                ErrorCode::Xtse0808,
+                "#all must appear alone",
+            ));
+        }
         for tok in list.split([' ', '\t', '\r', '\n']) {
             if tok.is_empty() {
                 continue;
@@ -2005,11 +2169,21 @@ fn update_state(
                     if !state.excluded_uris.iter().any(|u| u.as_ref() == uri) {
                         state.excluded_uris.push(uri.into());
                     }
+                } else {
+                    return Err(Error::new(
+                        ErrorCode::Xtse0809,
+                        "no default namespace to exclude",
+                    ));
                 }
             } else if let Some(uri) = doc.search_ns(el, Some(tok)) {
                 if !state.excluded_uris.iter().any(|u| u.as_ref() == uri) {
                     state.excluded_uris.push(uri.into());
                 }
+            } else {
+                return Err(Error::new(
+                    ErrorCode::Xtse0808,
+                    format!("unbound excluded prefix {tok}"),
+                ));
             }
         }
     }
@@ -2079,23 +2253,168 @@ fn resolve_attr_qname(
     view: &TreeView<'_, '_>,
 ) -> Result<OwnedName> {
     let raw = raw.trim_matches([' ', '\t', '\r', '\n']);
+    let invalid =
+        || Error::new(ErrorCode::Xtse0020, format!("invalid QName {raw:?}"));
     if let Some((uri, local)) =
         raw.strip_prefix("Q{").and_then(|q| q.split_once('}'))
     {
+        if !ncname(local) || uri.contains('{') {
+            return Err(invalid());
+        }
         return Ok(OwnedName::new(uri, local));
     }
     if let Some((prefix, local)) = raw.split_once(':') {
+        if !ncname(prefix) || !ncname(local) {
+            return Err(invalid());
+        }
         let uri =
             view.document().search_ns(el, Some(prefix)).ok_or_else(|| {
                 Error::new(
-                    ErrorCode::Xpst0081,
+                    ErrorCode::Xtse0280,
                     format!("unbound namespace prefix '{prefix}'"),
                 )
             })?;
         Ok(OwnedName::new(uri, local).with_prefix(prefix))
     } else {
+        if !ncname(raw) {
+            return Err(invalid());
+        }
         Ok(OwnedName::new("", raw))
     }
+}
+
+fn check_package_version(
+    root: NodeId,
+    view: &TreeView<'_, '_>,
+    package: bool,
+    state: &CompileState,
+) -> Result<()> {
+    let doc = view.document();
+    let version = doc.attribute(root, "package-version");
+    if doc.attribute(root, (XSL_NS, "package-version")).is_some()
+        || (!package && version.is_some())
+    {
+        return Err(Error::new(
+            ErrorCode::Xtse0090,
+            "unexpected package-version",
+        ));
+    }
+    let shadow = doc.attribute(root, "_package-version");
+    let version = if let Some(raw) = shadow {
+        let avt = ValueTemplate::parse(&raw)?;
+        let mut ctx = DynamicContext::new(crate::xdm::DocSet::from_doc(doc))
+            .with_static(build_static_context(root, view, state));
+        for (name, value) in state.statics.iter() {
+            ctx.bind_var(name.clone(), value.clone());
+        }
+        avt.evaluate_with_host(&ctx, &StaticHost)?
+    } else if let Some(v) = version {
+        v
+    } else {
+        return Ok(());
+    };
+    let ver = version.trim();
+    let (numbers, suffix) =
+        ver.split_once('-').map_or((ver, None), |(n, s)| (n, Some(s)));
+    if numbers
+        .split('.')
+        .any(|n| n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()))
+        || suffix.is_some_and(|s| !ncname(s))
+    {
+        return Err(Error::new(
+            ErrorCode::Xtse0020,
+            "invalid package version",
+        ));
+    }
+    Ok(())
+}
+
+fn mode_name(el: NodeId, view: &TreeView<'_, '_>) -> Result<ModeName> {
+    match view.document().attribute(el, "name") {
+        None => Ok(ModeName::Default),
+        Some(s) => resolve_attr_qname(&s, el, view).map(ModeName::Named),
+    }
+}
+
+fn check_declared_mode(state: &CompileState, m: &ModeName) -> Result<()> {
+    if let Some(declared) = &state.declared_modes {
+        if !matches!(m, ModeName::All | ModeName::Current)
+            && !declared.contains(m)
+        {
+            return Err(Error::new(
+                ErrorCode::Xtse3085,
+                "mode is not declared with xsl:mode",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_mode(
+    el: NodeId,
+    view: &TreeView<'_, '_>,
+    mode: &ModeName,
+    precedence: usize,
+    seen: &mut Vec<ModeProperty>,
+) -> Result<()> {
+    for a in view.attributes(el) {
+        let Some(q) = view.node_name(a) else {
+            continue;
+        };
+        if !q.uri().is_empty() {
+            continue;
+        }
+        let name = q.local_name();
+        let raw = view.string_value(a);
+        let v = raw.trim();
+        let value = match name {
+            "visibility" => {
+                if !matches!(v, "public" | "private" | "final")
+                    || (*mode == ModeName::Default && v != "private")
+                {
+                    return Err(Error::new(
+                        ErrorCode::Xtse0020,
+                        "invalid mode visibility",
+                    ));
+                }
+                v
+            }
+            "typed" if matches!(v, "strict" | "lax" | "unspecified") => v,
+            "typed"
+            | "copy-namespaces"
+            | "streamable"
+            | "warning-on-no-match"
+            | "warning-on-multiple-match" => {
+                if parse_xsl_bool(v, name)? {
+                    "yes"
+                } else {
+                    "no"
+                }
+            }
+            "on-no-match" | "on-multiple-match" => v,
+            _ => continue,
+        };
+        if let Some(old) =
+            seen.iter_mut().find(|p| &p.mode == mode && p.name == name)
+        {
+            if precedence > old.precedence {
+                old.precedence = precedence;
+                old.value = value.into();
+                old.conflict = false;
+            } else if precedence == old.precedence && old.value != value {
+                old.conflict = true;
+            }
+        } else {
+            seen.push(ModeProperty {
+                mode: mode.clone(),
+                name: name.into(),
+                value: value.into(),
+                precedence,
+                conflict: false,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn parse_modes(
@@ -2126,6 +2445,34 @@ fn parse_modes(
     Ok(out)
 }
 
+fn reserved_namespace(uri: &str) -> bool {
+    matches!(
+        uri,
+        XSL_NS
+            | "http://www.w3.org/XML/1998/namespace"
+            | "http://www.w3.org/2001/XMLSchema"
+            | "http://www.w3.org/2001/XMLSchema-instance"
+            | "http://www.w3.org/2005/xpath-functions"
+            | "http://www.w3.org/2005/xpath-functions/map"
+            | "http://www.w3.org/2005/xpath-functions/array"
+            | "http://www.w3.org/2005/xpath-functions/math"
+    )
+}
+
+fn has_content(el: NodeId, view: &TreeView<'_, '_>) -> bool {
+    view.children(el).into_iter().any(|id| match view.kind(id) {
+        Some(XdmNodeKind::Element) => !is_xsl_element(id, view, "note"),
+        Some(XdmNodeKind::Text) => {
+            preserve_space(el, view)
+                || !view
+                    .string_value(id)
+                    .trim_matches([' ', '\t', '\r', '\n'])
+                    .is_empty()
+        }
+        _ => false,
+    })
+}
+
 fn compile_template(
     el: NodeId,
     view: &TreeView<'_, '_>,
@@ -2143,24 +2490,75 @@ fn compile_template(
         Some(n) => Some(resolve_attr_qname(&n, el, view)?),
         None => None,
     };
-    if match_pattern.is_none() && name.is_none() {
+    if name.as_ref().is_some_and(|n| {
+        reserved_namespace(n.as_name().uri())
+            && !n.as_name().is(XSL_NS, "initial-template")
+    }) {
+        return Err(Error::new(ErrorCode::Xtse0080, "reserved template name"));
+    }
+    if match_pattern.is_none()
+        && (name.is_none()
+            || doc.attribute(el, "mode").is_some()
+            || doc.attribute(el, "priority").is_some())
+    {
         return Err(Error::new(
-            ErrorCode::Xtse0010,
-            "xsl:template requires 'match' or 'name'",
+            ErrorCode::Xtse0500,
+            "invalid template name or match attributes",
         ));
     }
+    let raw = doc.attribute(el, "mode");
+    let invalid =
+        || Error::new(ErrorCode::Xtse0550, "invalid template mode list");
+    if raw.as_ref().is_some_and(|m| m.trim().is_empty()) {
+        return Err(invalid());
+    }
     let modes =
-        parse_modes(&state.default_mode, doc.attribute(el, "mode"), el, view)?;
+        parse_modes(&state.default_mode, raw, el, view).map_err(|e| {
+            if e.code() == ErrorCode::Xtse0020 { invalid() } else { e }
+        })?;
+    for (i, m) in modes.iter().enumerate() {
+        if modes[..i].contains(m)
+            || *m == ModeName::Current
+            || (*m == ModeName::All && modes.len() != 1)
+        {
+            return Err(invalid());
+        }
+    }
+    if match_pattern.is_some() {
+        for m in &modes {
+            check_declared_mode(state, m)?;
+        }
+    }
+
     let priority = match doc.attribute(el, "priority") {
-        Some(p) => Some(p.trim().parse::<f64>().map_err(|_| {
-            Error::new(ErrorCode::Xtse0020, format!("invalid priority {p:?}"))
-        })?),
+        Some(p) => Some(
+            p.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && !p.contains(['e', 'E']))
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Xtse0530,
+                        format!("invalid priority {p:?}"),
+                    )
+                })?,
+        ),
         None => None,
     };
     let mut params = Vec::new();
     let mut body = Vec::new();
     for child in view.children(el) {
         if is_xsl_element(child, view, "param") {
+            // Whitespace before a parameter is stripped even under
+            // xml:space="preserve".
+            if body.iter().all(|instr| matches!(instr,Instruction::LiteralText(t) if t.trim().is_empty())){
+                body.clear();
+            } else {
+                return Err(Error::new(
+                    ErrorCode::Xtse0010,
+                    "parameters must precede the body",
+                ));
+            }
             let pst = update_state(child, view, state, true)?;
             let psc = build_static_context(child, view, &pst);
             params.push(compile_param(child, view, &pst, &psc)?);
@@ -2169,6 +2567,12 @@ fn compile_template(
         if let Some(instr) = compile_node(child, view, state)? {
             body.push(instr);
         }
+    }
+    if has_duplicate(params.iter().map(|p| &p.name)) {
+        return Err(Error::new(
+            ErrorCode::Xtse0580,
+            "duplicate parameter name",
+        ));
     }
     Ok(Template {
         match_pattern,
@@ -2499,6 +2903,30 @@ fn compile_literal_element(
             continue;
         };
         if aname.uri() == XSL_NS {
+            let local = aname.local_name().trim_start_matches('_');
+            if !matches!(
+                local,
+                "version"
+                    | "expand-text"
+                    | "use-when"
+                    | "type"
+                    | "validation"
+                    | "use-attribute-sets"
+                    | "exclude-result-prefixes"
+                    | "extension-element-prefixes"
+                    | "xpath-default-namespace"
+                    | "default-mode"
+                    | "default-collation"
+                    | "default-validation"
+                    | "inherit-namespaces"
+                    | "schema-role"
+            ) && !forwards_compatible(el, view)
+            {
+                return Err(Error::new(
+                    ErrorCode::Xtse0805,
+                    format!("unknown XSLT attribute {local}"),
+                ));
+            }
             continue;
         }
         let val = doc.content(attr_id);
@@ -3157,6 +3585,18 @@ fn compile_branch(
     }])
 }
 
+pub(super) fn parse_starts(s: &str, code: ErrorCode) -> Result<Vec<i64>> {
+    let invalid = || Error::new(code, "invalid start-at list");
+    let starts = s
+        .split_ascii_whitespace()
+        .map(|n| n.parse().map_err(|_| invalid()))
+        .collect::<Result<Vec<_>>>()?;
+    if starts.is_empty() {
+        return Err(invalid());
+    }
+    Ok(starts)
+}
+
 fn compile_xsl_instr(
     el: NodeId,
     local: &str,
@@ -3174,6 +3614,22 @@ fn compile_xsl_instr(
     let state = update_state(el, view, parent_state, true)?;
     let sc = build_static_context(el, view, &state);
 
+    let conflict = match local {
+        "attribute" => Some(ErrorCode::Xtse0840),
+        "value-of" => Some(ErrorCode::Xtse0870),
+        "processing-instruction" => Some(ErrorCode::Xtse0880),
+        "namespace" => Some(ErrorCode::Xtse0910),
+        "comment" => Some(ErrorCode::Xtse0940),
+        _ => None,
+    };
+    if let Some(code) = conflict {
+        if doc.attribute(el, "select").is_some() && has_content(el, view) {
+            return Err(Error::new(
+                code,
+                format!("xsl:{local} has select and content"),
+            ));
+        }
+    }
     let instr = match local {
         "text" | "value-of" => {
             let select =
@@ -3210,6 +3666,7 @@ fn compile_xsl_instr(
                 view,
             )?;
             let mode = modes.into_iter().next().unwrap_or(ModeName::Default);
+            check_declared_mode(&state, &mode)?;
             let (sorts, with_params) =
                 compile_sorts_and_params(el, view, &state)?;
             Instruction::ApplyTemplates {
@@ -3248,6 +3705,12 @@ fn compile_xsl_instr(
             let mut body = Vec::new();
             for child in view.children(el) {
                 if is_xsl_element(child, view, "sort") {
+                    if !body.is_empty() {
+                        return Err(Error::new(
+                            ErrorCode::Xtse0010,
+                            "sort must precede the body",
+                        ));
+                    }
                     let sst = update_state(child, view, &state, true)?;
                     let ssc = build_static_context(child, view, &sst);
                     sorts.push(compile_sort(child, view, &ssc)?);
@@ -3555,7 +4018,7 @@ fn compile_xsl_instr(
                     .count();
             if count != 1 {
                 return Err(Error::new(
-                    ErrorCode::Xtse0010,
+                    ErrorCode::Xtse1080,
                     "xsl:for-each-group requires exactly one grouping attribute",
                 ));
             }
@@ -3613,7 +4076,41 @@ fn compile_xsl_instr(
             };
             let fmt_raw =
                 doc.attribute(el, "format").unwrap_or_else(|| "1".into());
+            if value.is_some()
+                && ["select", "count", "from", "level"]
+                    .iter()
+                    .any(|&a| doc.attribute(el, a).is_some())
+            {
+                return Err(Error::new(
+                    ErrorCode::Xtse0975,
+                    "value conflicts with node numbering",
+                ));
+            }
+            let select =
+                doc.attribute(el, "select").map(|s| parse(&s)).transpose()?;
+            let start_at = doc
+                .attribute(el, "start-at")
+                .map(|s| {
+                    if !s.contains('{') {
+                        parse_starts(&s, ErrorCode::Xtse0020)?;
+                    }
+                    ValueTemplate::parse(&s)
+                })
+                .transpose()?;
+            let grouping = match (
+                doc.attribute(el, "grouping-size"),
+                doc.attribute(el, "grouping-separator"),
+            ) {
+                (Some(size), Some(sep)) => Some((
+                    ValueTemplate::parse(&size)?,
+                    ValueTemplate::parse(&sep)?,
+                )),
+                _ => None,
+            };
             Instruction::Number {
+                select,
+                start_at,
+                grouping,
                 value,
                 count,
                 from,
@@ -3947,25 +4444,46 @@ fn compile_sorts_and_params(
 ) -> Result<(Vec<SortKey>, Vec<ParamDecl>)> {
     let mut sorts = Vec::new();
     let mut params = Vec::new();
+    let xsl = view.node_name(el).is_some_and(|n| n.uri() == XSL_NS);
+    let apply = is_xsl_element(el, view, "apply-templates");
+    let invalid = || {
+        Error::new(
+            ErrorCode::Xtse0010,
+            "invalid content in template invocation",
+        )
+    };
     for child in view.children(el) {
-        if view.kind(child) != Some(XdmNodeKind::Element) {
-            continue;
+        if view.kind(child) == Some(XdmNodeKind::Text)
+            && xsl
+            && !view.string_value(child).trim().is_empty()
+        {
+            return Err(invalid());
         }
-        let Some(cn) = view.node_name(child) else {
-            continue;
-        };
-        if cn.uri() != XSL_NS {
+        if view.kind(child) != Some(XdmNodeKind::Element)
+            || !use_when(child, view, state)?
+            || is_xsl_element(child, view, "note")
+        {
             continue;
         }
         let cst = update_state(child, view, state, true)?;
         let csc = build_static_context(child, view, &cst);
-        match cn.local_name() {
-            "sort" => sorts.push(compile_sort(child, view, &csc)?),
-            "with-param" => {
-                params.push(compile_param(child, view, &cst, &csc)?)
-            }
-            _ => {}
+        if apply && is_xsl_element(child, view, "sort") && params.is_empty() {
+            sorts.push(compile_sort(child, view, &csc)?);
+        } else if is_xsl_element(child, view, "with-param") {
+            params.push(compile_param(child, view, &cst, &csc)?);
+        } else if is_xsl_element(el, view, "next-match")
+            && is_xsl_element(child, view, "fallback")
+        {
+            continue;
+        } else if xsl && !forwards_compatible(el, view) {
+            return Err(invalid());
         }
+    }
+    if has_duplicate(params.iter().map(|p| &p.name)) {
+        return Err(Error::new(
+            ErrorCode::Xtse0670,
+            "duplicate parameter in call",
+        ));
     }
     Ok((sorts, params))
 }
@@ -4006,6 +4524,7 @@ fn compile_sort(
 fn compile_key(
     el: NodeId,
     view: &TreeView<'_, '_>,
+    state: &CompileState,
     sc: &StaticContext,
 ) -> Result<KeyDecl> {
     let doc = view.document();
@@ -4017,10 +4536,17 @@ fn compile_key(
         Error::new(ErrorCode::Xtse0010, "xsl:key missing 'match'")
     })?;
     let match_pattern = Pattern::parse(&raw_match)?;
-    let raw_use = doc.attribute(el, "use").ok_or_else(|| {
-        Error::new(ErrorCode::Xtse0010, "xsl:key missing 'use'")
-    })?;
-    let use_expr = parse(&raw_use)?;
+    let body = compile_body(el, view, state)?;
+    let use_expr = match (doc.attribute(el, "use"), body.is_empty()) {
+        (Some(raw), true) => VarValue::Select(parse(&raw)?),
+        (None, false) => VarValue::Sequence(body, None),
+        _ => {
+            return Err(Error::new(
+                ErrorCode::Xtse1205,
+                "key requires exactly one of use or content",
+            ));
+        }
+    };
     Ok(KeyDecl { name, match_pattern, use_expr, static_ctx: sc.clone() })
 }
 
@@ -4037,24 +4563,86 @@ fn compile_function(
         Error::new(ErrorCode::Xtse0740, "xsl:function missing 'name'")
     })?;
     let name = resolve_attr_qname(&raw_name, el, view)?;
+    if reserved_namespace(name.as_name().uri()) {
+        return Err(Error::new(ErrorCode::Xtse0080, "reserved function name"));
+    }
     if name.as_name().uri().is_empty() {
         return Err(Error::new(
             ErrorCode::Xtse0740,
             "xsl:function name must be in a namespace",
         ));
     }
+    if let (Some(a), Some(b)) = (
+        doc.attribute(el, "override"),
+        doc.attribute(el, "override-extension-function"),
+    ) {
+        if parse_xsl_bool(&a, "override")?
+            != parse_xsl_bool(&b, "override-extension-function")?
+        {
+            return Err(Error::new(
+                ErrorCode::Xtse0020,
+                "conflicting override attributes",
+            ));
+        }
+    }
+    if let Some(v) = doc.attribute(el, "new-each-time") {
+        if v.trim() != "maybe" {
+            parse_xsl_bool(&v, "new-each-time")?;
+        }
+    }
     let mut params = Vec::new();
     let mut body = Vec::new();
     for child in view.children(el) {
         if is_xsl_element(child, view, "param") {
+            // Whitespace before a parameter is stripped even under
+            // xml:space="preserve".
+            if body.iter().all(|instr| matches!(instr,Instruction::LiteralText(t) if t.trim().is_empty())){
+                body.clear();
+            } else {
+                return Err(Error::new(
+                    ErrorCode::Xtse0010,
+                    "parameters must precede the body",
+                ));
+            }
             let pst = update_state(child, view, state, true)?;
             let psc = build_static_context(child, view, &pst);
-            params.push(compile_param(child, view, &pst, &psc)?);
+            let mut p = compile_param(child, view, &pst, &psc)?;
+            let required = doc
+                .attribute(child, "required")
+                .map(|v| parse_xsl_bool(&v, "required"))
+                .transpose()?
+                .unwrap_or(true);
+            if required {
+                if p.default.is_some() {
+                    return Err(Error::new(
+                        ErrorCode::Xtse0760,
+                        "required argument has a default",
+                    ));
+                }
+                if params
+                    .last()
+                    .is_some_and(|last: &ParamDecl| last.default.is_some())
+                {
+                    return Err(Error::new(
+                        ErrorCode::Xtse0761,
+                        "required argument follows an optional argument",
+                    ));
+                }
+            } else if p.default.is_none() {
+                p.default = Some(VarValue::Sequence(Vec::new(), None));
+            }
+            params.push(p);
             continue;
         }
         if let Some(instr) = compile_node(child, view, state)? {
             body.push(instr);
         }
+    }
+    if has_duplicate(params.iter().map(|p| &p.name)) {
+        return Err(Error::new(
+            ErrorCode::Xtse0580,
+            "duplicate parameter name",
+        ));
     }
     Ok(FunctionDecl {
         name,

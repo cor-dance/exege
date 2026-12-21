@@ -257,7 +257,10 @@ impl<'g> Set<'_, 'g> {
                     {
                         return Err(Skip("special source".into()));
                     }
-                    let input = xml(pool, &self.bytes(n)?)?;
+                    let mut input = xml(pool, &self.bytes(n)?)?;
+                    if let Some(file) = d.attribute(n, "file") {
+                        input.set_url(&file_url(&self.dir.join(file)));
+                    }
                     if role == "." && source.is_none() {
                         source = Some(input);
                     } else if role.is_empty() {
@@ -319,7 +322,14 @@ impl<'g> Set<'_, 'g> {
                 "output"
                     if d.attribute(n, "tree").as_deref() != Some("no")
                         && d.attribute(n, "serialize").as_deref()
-                            != Some("yes") => {}
+                            != Some("yes") =>
+                {
+                    if let Some(file) = d.attribute(n, "file") {
+                        opts = opts.with_base_output_uri(&file_url(
+                            &self.dir.join(file),
+                        ));
+                    }
+                }
                 _ => return Err(Skip(format!("setup {name}"))),
             }
         }
@@ -410,7 +420,7 @@ impl<'g> Set<'_, 'g> {
                         else {
                             continue;
                         };
-                        if !tail.trim_start().starts_with(')')
+                        if !tail.trim_start().starts_with([')', ','])
                             || uri.is_empty()
                             || docs.len() >= 128
                             || docs.iter().any(|(k, _)| k == uri)

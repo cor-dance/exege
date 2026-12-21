@@ -170,7 +170,7 @@ fn duration(atom: &Atomic, kind: DurationKind) -> Result<Atomic> {
     Duration::new(kind, d.negative, months, secs, frac).map(Atomic::Duration)
 }
 
-pub(super) fn ncname(s: &str) -> bool {
+pub(crate) fn ncname(s: &str) -> bool {
     let mut chars = s.chars();
     chars.next().is_some_and(crate::xpath::lexer::is_ncname_start)
         && chars.all(crate::xpath::lexer::is_ncname_char)

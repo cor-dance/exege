@@ -506,7 +506,12 @@ impl<'a> Lexer<'a> {
 }
 
 pub(super) fn is_ncname_start(c: char) -> bool {
-    c == '_' || c.is_alphabetic()
+    // XML 1.0 NameStartChar, excluding the QName separator.
+    matches!(c, 'A'..='Z' | '_' | 'a'..='z' | '\u{c0}'..='\u{d6}'
+        | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{2ff}' | '\u{370}'..='\u{37d}'
+        | '\u{37f}'..='\u{1fff}' | '\u{200c}'..='\u{200d}' | '\u{2070}'..='\u{218f}'
+        | '\u{2c00}'..='\u{2fef}' | '\u{3001}'..='\u{d7ff}' | '\u{f900}'..='\u{fdcf}'
+        | '\u{fdf0}'..='\u{fffd}' | '\u{10000}'..='\u{effff}')
 }
 
 pub(super) fn is_ncname_char(c: char) -> bool {

@@ -21,6 +21,7 @@ use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::cmp::Ordering;
 
 use exi::OwnedName;
@@ -61,6 +62,7 @@ const DEFAULT_MAX_SEQUENCE_LEN: usize = 1_000_000;
 /// ```
 #[derive(Clone, Debug)]
 pub struct TransformOptions {
+    base_output_uri: Option<Rc<str>>,
     text: Option<TextSource>,
     params: Vec<(OwnedName, Sequence)>,
     initial_mode: Option<OwnedName>,
@@ -75,6 +77,7 @@ pub struct TransformOptions {
 impl Default for TransformOptions {
     fn default() -> Self {
         TransformOptions {
+            base_output_uri: None,
             text: None,
             params: Vec::new(),
             initial_mode: None,
@@ -142,6 +145,19 @@ impl TransformOptions {
     /// ```
     pub fn new() -> Self {
         TransformOptions::default()
+    }
+
+    /// Sets the base URI for principal and secondary output.
+    /// The transformation still returns all results in memory.
+    ///
+    /// ```
+    /// use exege::xslt::TransformOptions;
+    /// let opts = TransformOptions::new()
+    ///     .with_base_output_uri("file:///tmp/main.xml");
+    /// ```
+    pub fn with_base_output_uri(mut self, uri: &str) -> Self {
+        self.base_output_uri = Some(Rc::from(uri));
+        self
     }
 
     /// Supplies a global stylesheet parameter value.
@@ -571,7 +587,7 @@ impl Stylesheet {
         // Build global variables with a temporary host so globals can
         // invoke `xsl:function`.
         let mut globals: Vec<(OwnedName, Sequence)> = Vec::new();
-        let mut key_index: Vec<(OwnedName, Vec<(Atomic, Node)>)> = Vec::new();
+        let cache = TransformCache::default();
         for g in winning_globals {
             if g.is_param {
                 let supplied = opts
@@ -587,7 +603,8 @@ impl Stylesheet {
                 sheet: self,
                 source: effective_source,
                 globals: &globals,
-                key_index: &key_index,
+                cache: &cache,
+                output_base: opts.base_output_uri.as_deref(),
                 ext_docs: &ext_docs,
                 atomization: opts.atomization,
                 max_depth: opts.max_depth,
@@ -616,15 +633,12 @@ impl Stylesheet {
             globals.push((g.name.clone(), val));
         }
 
-        if !self.keys.is_empty() {
-            key_index = build_key_index(self, effective_source, &base_ctx)?;
-        }
-
         let host = XsltHost {
             sheet: self,
             source: effective_source,
             globals: &globals,
-            key_index: &key_index,
+            cache: &cache,
+            output_base: opts.base_output_uri.as_deref(),
             ext_docs: &ext_docs,
             atomization: opts.atomization,
             max_depth: opts.max_depth,
@@ -636,6 +650,7 @@ impl Stylesheet {
             None => self.default_mode.clone(),
         };
 
+        base_ctx.output_uri = Some(opts.base_output_uri.clone());
         let mut engine = Engine {
             sheet: self,
             source: effective_source,
@@ -647,14 +662,9 @@ impl Stylesheet {
         };
         if let Some(name) = &opts.initial_template {
             let tmpl = self.named_template(name)?;
-            let active = ActiveTemplate {
-                precedence: tmpl.precedence,
-                priority: tmpl.priority.unwrap_or(0.0),
-                order: tmpl.order,
-            };
             engine.run_template(
                 tmpl,
-                active,
+                None,
                 &mode,
                 base_ctx.context_item().cloned(),
                 1,
@@ -683,13 +693,25 @@ impl Stylesheet {
 }
 
 type KeyEntry = (Atomic, Node);
-type KeyIndex = Vec<(OwnedName, Vec<KeyEntry>)>;
+struct KeyIndex {
+    name: OwnedName,
+    doc: DocId,
+    // None while the key is being constructed, to catch cycles.
+    entries: Option<Rc<[KeyEntry]>>,
+}
+
+#[derive(Default)]
+struct TransformCache {
+    keys: RefCell<Vec<KeyIndex>>,
+    stripped: RefCell<Vec<(DocId, DocId)>>,
+}
 
 struct XsltHost<'s, 'd, 'g> {
+    output_base: Option<&'s str>,
     sheet: &'s Stylesheet,
     source: &'d Document<'g>,
     globals: &'s [(OwnedName, Sequence)],
-    key_index: &'s KeyIndex,
+    cache: &'s TransformCache,
     ext_docs: &'s [(Box<str>, DocId)],
     atomization: AtomizationMode,
     max_depth: usize,
@@ -762,6 +784,15 @@ impl<'g> HostFunctions<'g> for XsltHost<'_, '_, 'g> {
     ) -> Option<Result<Sequence>> {
         if name.as_name().uri() == FN_NS {
             match (name.as_name().local_name(), args.len()) {
+                ("current-output-uri", 0) => {
+                    let value = ctx
+                        .output_uri
+                        .as_ref()
+                        .and_then(|v| v.as_deref())
+                        .map(|s| Sequence::from(Atomic::any_uri(s)))
+                        .unwrap_or_else(Sequence::empty);
+                    return Some(Ok(value));
+                }
                 // Without streaming, a copy is the node itself.
                 ("copy-of" | "snapshot", 1) => {
                     return Some(Ok(args[0].clone()));
@@ -811,50 +842,14 @@ impl<'g> HostFunctions<'g> for XsltHost<'_, '_, 'g> {
         {
             return Some(res);
         }
-        // `fn:key($name, $values)`
-        if name.as_name().is(FN_NS, "key") && args.len() == 2 {
-            return Some(self.eval_key(&args[0], &args[1], ctx));
+        if name.as_name().is(FN_NS, "key") && matches!(args.len(), 2 | 3) {
+            return Some(self.eval_key(args, ctx));
         }
-        if name.as_name().is(FN_NS, "document") && args.len() == 1 {
-            return Some((|| {
-                let mut result = Sequence::empty();
-                let mut seen = Vec::new();
-                for item in args[0].iter() {
-                    let uri = ctx.item_string(item)?;
-                    let found;
-                    let id = match self
-                        .ext_docs
-                        .iter()
-                        .find(|(k, _)| k.as_ref() == uri)
-                    {
-                        Some((_, id)) => id,
-                        None => {
-                            let call = Expr::FunctionCall {
-                                name: QNameRef::Braced {
-                                    uri: FN_NS.into(),
-                                    local: "doc".into(),
-                                },
-                                args: vec![Expr::Literal(Atomic::string(
-                                    &uri,
-                                ))],
-                            };
-                            found = call.evaluate_with_host(ctx, self)?;
-                            match found.first() {
-                                Some(Item::Node(n)) => &n.doc_id(),
-                                _ => continue,
-                            }
-                        }
-                    };
-                    if !seen.contains(id) {
-                        seen.push(*id);
-                        result.push(Item::Node(Node::dom(
-                            *id,
-                            ctx.view(*id)?.document_node(),
-                        )));
-                    }
-                }
-                Ok(result)
-            })());
+        let document = name.as_name().is(FN_NS, "document");
+        if document && matches!(args.len(), 1 | 2)
+            || name.as_name().is(FN_NS, "doc") && args.len() == 2
+        {
+            return Some(self.documents(args, ctx, document));
         }
         // `fn:doc` and `fn:doc-available` for the documents given with
         // the transformation. Others are left to the built-in `fn:doc`.
@@ -888,7 +883,7 @@ impl<'g> HostFunctions<'g> for XsltHost<'_, '_, 'g> {
             .iter()
             .filter(|f| {
                 f.name.as_name() == name.as_name()
-                    && f.params.len() == args.len()
+                    && f.arities().contains(&args.len())
             })
             .max_by_key(|f| (f.precedence, f.order))?;
         Some(self.eval_user_function(func, args, ctx))
@@ -896,45 +891,307 @@ impl<'g> HostFunctions<'g> for XsltHost<'_, '_, 'g> {
 }
 
 impl<'s, 'd, 'g> XsltHost<'s, 'd, 'g> {
+    fn documents(
+        &self,
+        args: &[Sequence],
+        ctx: &DynamicContext<'_, 'g>,
+        document: bool,
+    ) -> Result<Sequence> {
+        let invalid =
+            || Error::new(ErrorCode::Xpty0004, "invalid document arguments");
+        if !document && args[0].len() > 1 {
+            return Err(invalid());
+        }
+        let mut base = None;
+        let mut strip = false;
+        let mut stable = true;
+        if let Some(options) = args.get(1) {
+            if options.len() > 1 {
+                return Err(invalid());
+            }
+            match options.first() {
+                None => (),
+                Some(Item::Node(node)) if document => {
+                    base = node_base(node, ctx)?;
+                }
+                Some(Item::Map(map)) => {
+                    for (k, v) in map.entries() {
+                        let option = k.to_xpath_string();
+                        let value = v
+                            .first()
+                            .filter(|_| v.len() == 1)
+                            .ok_or_else(invalid)?;
+                        match option.as_str() {
+                            "base-uri" => base = Some(ctx.item_string(value)?),
+                            "strip-space" => {
+                                strip = match ctx.item_string(value)?.as_str()
+                                {
+                                    "all" => true,
+                                    "none" => false,
+                                    _ => return Err(invalid()),
+                                }
+                            }
+                            "stable" => match value.as_atomic() {
+                                Some(Atomic::Boolean(b)) => stable = *b,
+                                _ => return Err(invalid()),
+                            },
+                            "dtd-validation" | "xinclude"
+                                if value.as_atomic()
+                                    != Some(&Atomic::Boolean(false)) =>
+                            {
+                                return Err(Error::new(
+                                    ErrorCode::Fodc0002,
+                                    "external XML processing unavailable",
+                                ));
+                            }
+                            "xsd-validation"
+                                if ctx.item_string(value)? != "skip" =>
+                            {
+                                return Err(Error::new(
+                                    ErrorCode::Fodc0002,
+                                    "schema validation unavailable",
+                                ));
+                            }
+                            _ => (),
+                        }
+                    }
+                }
+                _ => return Err(invalid()),
+            }
+        }
+        let mut result = Sequence::empty();
+        let mut seen = Vec::new();
+        for item in args[0].iter() {
+            let raw = ctx.item_string(item)?;
+            let node_uri = match item {
+                Item::Node(n) if document && base.is_none() => {
+                    node_base(n, ctx)?
+                }
+                _ => None,
+            };
+            let origin = base
+                .as_deref()
+                .or(node_uri.as_deref())
+                .or(ctx.static_context().base_uri());
+            let absolute = crate::xpath::eval::resolve_ref(&raw, origin).ok();
+            let lookup = |uri: &str| {
+                self.ext_docs
+                    .iter()
+                    .find(|(k, _)| k.as_ref() == uri)
+                    .map(|(_, id)| *id)
+            };
+            let id = match absolute
+                .as_deref()
+                .and_then(lookup)
+                .or_else(|| lookup(&raw))
+            {
+                Some(id) => id,
+                None => {
+                    doc_node(absolute.as_deref().unwrap_or(&raw), ctx, self)?
+                        .as_node()
+                        .ok_or_else(invalid)?
+                        .doc_id()
+                }
+            };
+            if seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+            let id = if strip || !stable {
+                self.document_copy(id, strip, stable, ctx)?
+            } else {
+                id
+            };
+            result.push(Item::Node(Node::dom(
+                id,
+                ctx.view(id)?.document_node(),
+            )));
+        }
+        Ok(result)
+    }
+
+    fn document_copy(
+        &self,
+        id: DocId,
+        strip: bool,
+        stable: bool,
+        ctx: &DynamicContext<'_, 'g>,
+    ) -> Result<DocId> {
+        if stable {
+            if let Some((_, copy)) =
+                self.cache.stripped.borrow().iter().find(|(d, _)| *d == id)
+            {
+                return Ok(*copy);
+            }
+        }
+        let rule = SpaceRule {
+            test: NameTest::Wildcard,
+            strip,
+            precedence: 0,
+            order: 0,
+            static_ctx: StaticContext::new(),
+        };
+        let copy = strip_document(ctx.view(id)?.document(), &[rule])?;
+        let copy_id = ctx.docs().add_created(copy);
+        if stable {
+            self.cache.stripped.borrow_mut().push((id, copy_id));
+        }
+        Ok(copy_id)
+    }
+
     fn eval_key(
         &self,
-        name_seq: &Sequence,
-        vals_seq: &Sequence,
-        ctx: &DynamicContext<'_, '_>,
+        args: &[Sequence],
+        ctx: &DynamicContext<'_, 'g>,
     ) -> Result<Sequence> {
-        let raw_name = match name_seq.first() {
-            Some(i) => ctx.item_string(i)?,
-            None => {
-                return Err(Error::new(
-                    ErrorCode::Xtde1260,
-                    "key() requires a key name",
-                ));
-            }
+        let invalid = || {
+            Error::new(
+                ErrorCode::Xtde1270,
+                "key requires a node rooted at a document",
+            )
         };
-        let qn = parse_qname_in_sc(&raw_name, ctx.static_context())?;
-        let bucket = self
-            .key_index
-            .iter()
-            .find(|(k, _)| k.as_name() == qn.as_name())
-            .map(|(_, entries)| entries)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Xtde1260,
-                    format!("unknown key '{}'", qn.as_name().local_name()),
-                )
+        let raw = ctx.item_string(
+            args[0].first().filter(|_| args[0].len() == 1).ok_or_else(
+                || Error::new(ErrorCode::Xpty0004, "expected key name"),
+            )?,
+        )?;
+        let qn =
+            parse_qname_in_sc(&raw, ctx.static_context()).map_err(|_| {
+                Error::new(ErrorCode::Xtde1260, "invalid key name")
             })?;
-        let docs = DocSet::from_doc(self.source);
-        let lookup_vals = docs.atomize_sequence(vals_seq, self.atomization)?;
-        let view = TreeView::new(self.source);
-        let mut nodes: Vec<Node> = Vec::new();
-        for (k, n) in bucket {
-            if lookup_vals.iter().any(|lv| k.same_key(lv)) {
-                nodes.push(n.clone());
+        if !self.sheet.keys.iter().any(|k| k.name.as_name() == qn.as_name()) {
+            return Err(Error::new(
+                ErrorCode::Xtde1260,
+                format!("unknown key {raw}"),
+            ));
+        }
+        let item = match args.get(2) {
+            Some(s) => s.first().filter(|_| s.len() == 1),
+            None => ctx.context_item(),
+        };
+        let node = item.and_then(Item::as_node).ok_or_else(invalid)?;
+        let doc = node.doc_id();
+        let view = ctx.view(doc)?;
+        let anchor = match node {
+            Node::Dom { id, .. } => *id,
+            Node::Namespace(ns) => ns.parent(),
+        };
+        let root = view.document_node();
+        if anchor != root && !view.ancestors(anchor).contains(&root) {
+            return Err(invalid());
+        }
+        let values =
+            ctx.docs().atomize_sequence(&args[1], self.atomization)?;
+        let entries = self.key_entries(qn, doc, ctx)?;
+        let mut nodes = Vec::new();
+        for (k, n) in entries.iter() {
+            if !values.iter().any(|v| k.same_key(v)) {
+                continue;
             }
+            if args.len() == 3 && anchor != root && n != node {
+                let Some((_, id)) = n.as_dom() else {
+                    continue;
+                };
+                if !view.ancestors(id).contains(&anchor) {
+                    continue;
+                }
+            }
+            nodes.push(n.clone());
         }
         nodes.sort_by(|a, b| view.compare_nodes(a, b));
         nodes.dedup();
         Ok(nodes.into_iter().map(Item::Node).collect())
+    }
+
+    fn key_entries(
+        &self,
+        name: OwnedName,
+        doc: DocId,
+        ctx: &DynamicContext<'_, 'g>,
+    ) -> Result<Rc<[KeyEntry]>> {
+        let keys = &self.cache.keys;
+        if let Some(index) = keys
+            .borrow()
+            .iter()
+            .find(|i| i.doc == doc && i.name.as_name() == name.as_name())
+        {
+            return index.entries.clone().ok_or_else(|| {
+                Error::new(ErrorCode::Xtde0640, "circular key dependency")
+            });
+        }
+        let slot = keys.borrow().len();
+        keys.borrow_mut().push(KeyIndex {
+            name: name.clone(),
+            doc,
+            entries: None,
+        });
+        let result = self.build_key(&name, doc, ctx);
+        match result {
+            Ok(entries) => {
+                keys.borrow_mut()[slot].entries = Some(entries.clone());
+                Ok(entries)
+            }
+            Err(e) => {
+                keys.borrow_mut().remove(slot);
+                Err(e)
+            }
+        }
+    }
+
+    fn build_key(
+        &self,
+        name: &OwnedName,
+        doc: DocId,
+        ctx: &DynamicContext<'_, 'g>,
+    ) -> Result<Rc<[KeyEntry]>> {
+        let view = ctx.view(doc)?;
+        let mut all = vec![Node::dom(doc, view.document_node())];
+        collect_key_nodes(view.document_node(), &view, &mut all);
+        let mut entries = Vec::new();
+        let mut base = ctx.clone();
+        base.output_uri = None;
+        base.clear_vars();
+        for (k, v) in self.globals {
+            base.bind_var(k.clone(), v.clone());
+        }
+        for key in self
+            .sheet
+            .keys
+            .iter()
+            .filter(|k| k.name.as_name() == name.as_name())
+        {
+            for node in &all {
+                if key
+                    .match_pattern
+                    .matched_priority_with_host(
+                        node,
+                        &base,
+                        &key.static_ctx,
+                        self,
+                    )?
+                    .is_none()
+                {
+                    continue;
+                }
+                let mut focus = base
+                    .with_focus(node.clone().into(), 1, 1)
+                    .with_current_item(node.clone().into())
+                    .with_static(key.static_ctx.clone());
+                let seq = eval_var_value(
+                    self.sheet,
+                    &key.use_expr,
+                    &mut focus,
+                    self.source,
+                    self,
+                )?;
+                for atom in
+                    ctx.docs().atomize_sequence(&seq, self.atomization)?
+                {
+                    entries.push((atom, node.clone()));
+                }
+            }
+        }
+        Ok(entries.into())
     }
 
     fn eval_user_function(
@@ -962,8 +1219,35 @@ impl<'s, 'd, 'g> XsltHost<'s, 'd, 'g> {
         for (k, v) in self.globals {
             fctx.bind_var(k.clone(), v.clone());
         }
-        for (param, val) in func.params.iter().zip(args.iter()) {
-            fctx.bind_var(param.name.clone(), val.clone());
+        for (i, param) in func.params.iter().enumerate() {
+            let val = if let Some(arg) = args.get(i) {
+                arg.clone()
+            } else {
+                // Defaults see the caller's focus and globals, without
+                // the caller's locals or earlier function arguments.
+                let mut defaults = caller
+                    .clone()
+                    .with_static(param.static_ctx.clone())
+                    .with_call_depth(next_depth);
+                defaults.clear_vars();
+                for (name, value) in self.globals {
+                    defaults.bind_var(name.clone(), value.clone());
+                }
+                let init = param.default.as_ref().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Xpst0017,
+                        "missing function argument",
+                    )
+                })?;
+                eval_var_value(
+                    self.sheet,
+                    init,
+                    &mut defaults,
+                    self.source,
+                    self,
+                )?
+            };
+            fctx.bind_var(param.name.clone(), val);
         }
         eval_seq_body(&func.body, &mut fctx, self)
     }
@@ -974,6 +1258,7 @@ const XSLT_FUNCTIONS: &[(&str, &[usize])] = &[
     ("key", &[2, 3]),
     ("document", &[1, 2]),
     ("current", &[0]),
+    ("current-output-uri", &[0]),
     ("current-group", &[0]),
     ("current-grouping-key", &[0]),
     ("regex-group", &[1]),
@@ -1087,7 +1372,7 @@ fn function_available(
     let fits = |n: usize| arity.is_none_or(|a| a == n);
     let user = functions
         .iter()
-        .any(|f| f.name.as_name().is(uri, local) && fits(f.params.len()));
+        .any(|f| f.name.as_name().is(uri, local) && f.arities().any(fits));
     let xslt = uri == FN_NS
         && XSLT_FUNCTIONS
             .iter()
@@ -1112,49 +1397,16 @@ fn parse_qname_in_sc(raw: &str, sc: &StaticContext) -> Result<OwnedName> {
     }
 }
 
-fn build_key_index(
-    sheet: &Stylesheet,
-    source: &Document<'_>,
-    base_ctx: &DynamicContext<'_, '_>,
-) -> Result<KeyIndex> {
-    let view = TreeView::new(source);
-    let doc_id = view.doc_id();
-    let mut all_nodes: Vec<Node> =
-        vec![Node::dom(doc_id, view.document_node())];
-    collect_key_nodes(view.document_node(), &view, &mut all_nodes);
-
-    let mut index: KeyIndex = Vec::new();
-    for key in &sheet.keys {
-        let slot = match index
-            .iter_mut()
-            .find(|(k, _)| k.as_name() == key.name.as_name())
-        {
-            Some((_, v)) => v,
-            None => {
-                index.push((key.name.clone(), Vec::new()));
-                &mut index.last_mut().unwrap().1
-            }
-        };
-        for node in &all_nodes {
-            if key
-                .match_pattern
-                .matched_priority(node, base_ctx, &key.static_ctx)?
-                .is_some()
-            {
-                let uctx = base_ctx
-                    .with_focus(Item::Node(node.clone()), 1, 1)
-                    .with_current_item(Item::Node(node.clone()))
-                    .with_static(key.static_ctx.clone());
-                let vals = key.use_expr.evaluate(&uctx)?;
-                for atom in DocSet::from_doc(source)
-                    .atomize_sequence(&vals, base_ctx.atomization())?
-                {
-                    slot.push((atom, node.clone()));
-                }
-            }
-        }
-    }
-    Ok(index)
+fn node_base(
+    node: &Node,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Option<String>> {
+    let view = ctx.view(node.doc_id())?;
+    let id = match node {
+        Node::Dom { id, .. } => *id,
+        Node::Namespace(ns) => ns.parent(),
+    };
+    Ok(crate::xpath::eval::base_uri(&view, id))
 }
 
 fn collect_key_nodes(
@@ -1310,7 +1562,7 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
         };
         if is_doc {
             return Err(Error::new(
-                ErrorCode::Xtde0410,
+                ErrorCode::Xtde0420,
                 "cannot add attribute to document node",
             ));
         }
@@ -1427,7 +1679,7 @@ struct Engine<'s, 'd, 'g, 'h> {
     sheet: &'s Stylesheet,
     source: &'d Document<'g>,
     host: &'h XsltHost<'s, 'd, 'g>,
-    active_templates: Vec<ActiveTemplate>,
+    active_templates: Vec<Option<ActiveTemplate>>,
     depth: usize,
     secondary: Vec<(Box<str>, Document<'g>)>,
     /// Set by `xsl:next-iteration` or `xsl:break`, which come last, so
@@ -1483,7 +1735,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
 
     fn find_template_filtered(
         &self,
-        node: &Node,
+        item: &Item,
         mode: &ModeName,
         ctx: &DynamicContext<'d, 'g>,
         max_rank: Option<(usize, f64, usize)>,
@@ -1501,12 +1753,9 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
             if strictly_lower_prec.is_some_and(|p| tmpl.precedence >= p) {
                 continue;
             }
-            if let Some(default_prio) = pat.matched_priority_with_host(
-                node,
-                ctx,
-                &tmpl.static_ctx,
-                self.host,
-            )? {
+            if let Some(default_prio) =
+                pat.match_item(item, ctx, &tmpl.static_ctx, self.host)?
+            {
                 let eff = tmpl.priority.unwrap_or(default_prio);
                 if let Some((mp, mpr, mo)) = max_rank {
                     let lower = tmpl.precedence < mp
@@ -1572,41 +1821,47 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
             let focus = ctx
                 .with_focus(item.clone(), pos, size)
                 .with_current_item(item.clone());
-            match item {
-                Item::Node(node) => {
-                    if let Some((tmpl, active)) = self.find_template_filtered(
-                        node, mode, &focus, None, None,
-                    )? {
-                        self.run_template(
-                            tmpl,
-                            active,
-                            mode,
-                            Some(item.clone()),
-                            pos,
-                            size,
-                            passed_params,
-                            tunnel_params,
-                            ctx,
-                            builder,
-                        )?;
-                    } else {
-                        self.run_builtin(
-                            node,
-                            mode,
-                            tunnel_params,
-                            &focus,
-                            builder,
-                        )?;
-                    }
+            if let Some((tmpl, active)) =
+                self.find_template_filtered(item, mode, &focus, None, None)?
+            {
+                self.run_template(
+                    tmpl,
+                    Some(active),
+                    mode,
+                    Some(item.clone()),
+                    pos,
+                    size,
+                    passed_params,
+                    tunnel_params,
+                    ctx,
+                    builder,
+                )?;
+            } else {
+                self.builtin_item(item, mode, tunnel_params, &focus, builder)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn builtin_item(
+        &mut self,
+        item: &Item,
+        mode: &ModeName,
+        tunnel_params: &[(OwnedName, Sequence)],
+        ctx: &DynamicContext<'d, 'g>,
+        builder: &mut ResultBuilder<'_, 'g>,
+    ) -> Result<()> {
+        if let Item::Node(node) = item {
+            return self.run_builtin(node, mode, tunnel_params, ctx, builder);
+        }
+        let rule = self.builtin_rule(mode)?;
+        if let Item::Atomic(a) = item {
+            match rule {
+                OnNoMatch::ShallowSkip | OnNoMatch::DeepSkip => (),
+                OnNoMatch::ShallowCopy | OnNoMatch::DeepCopy => {
+                    builder.emit_atomic(a)?
                 }
-                Item::Atomic(a) => match self.builtin_rule(mode)? {
-                    OnNoMatch::ShallowSkip | OnNoMatch::DeepSkip => (),
-                    OnNoMatch::ShallowCopy | OnNoMatch::DeepCopy => {
-                        builder.emit_atomic(a)?
-                    }
-                    _ => builder.emit_text(&a.to_xpath_string())?,
-                },
-                _ => {}
+                _ => builder.emit_text(&a.to_xpath_string())?,
             }
         }
         Ok(())
@@ -1616,7 +1871,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
     fn run_template(
         &mut self,
         tmpl: &'s Template,
-        active: ActiveTemplate,
+        active: Option<ActiveTemplate>,
         mode: &ModeName,
         item: Option<Item>,
         pos: usize,
@@ -1944,7 +2199,13 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                                 .into_iter()
                                 .map(|c| Item::from(Node::dom(*doc, c)))
                                 .collect(),
-                            _ => Vec::new(),
+                            Some(Item::Node(_)) => Vec::new(),
+                            _ => {
+                                return Err(Error::new(
+                                    ErrorCode::Xtte0510,
+                                    "apply-templates requires a context node",
+                                ));
+                            }
                         },
                     };
                     sort_items(&mut items, sorts, &local_ctx, self.host)?;
@@ -1965,98 +2226,67 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         builder,
                     )?;
                 }
-                Instruction::ApplyImports { with_params, static_ctx: _ } => {
-                    let Some(active) = self.active_templates.last().copied()
-                    else {
-                        continue;
+                Instruction::ApplyImports { with_params, .. }
+                | Instruction::NextMatch { with_params, .. } => {
+                    let missing = || {
+                        Error::new(
+                            ErrorCode::Xtde0560,
+                            "no current template rule",
+                        )
                     };
-                    let Some(item) = local_ctx.context_item().cloned() else {
-                        continue;
-                    };
+                    let active = self
+                        .active_templates
+                        .last()
+                        .copied()
+                        .flatten()
+                        .ok_or_else(missing)?;
+                    let item = local_ctx
+                        .context_item()
+                        .cloned()
+                        .ok_or_else(missing)?;
                     let (params, new_tunnels) =
                         self.eval_params(with_params, &mut local_ctx)?;
                     let eff_tunnels =
                         merge_params(tunnel_params, &new_tunnels);
-                    if let Item::Node(node) = &item {
-                        if let Some((tmpl, next_active)) = self
-                            .find_template_filtered(
-                                node,
-                                mode,
-                                &local_ctx,
-                                None,
-                                Some(active.precedence),
-                            )?
-                        {
-                            self.run_template(
-                                tmpl,
-                                next_active,
-                                mode,
-                                Some(item),
-                                1,
-                                1,
-                                &params,
-                                &eff_tunnels,
-                                &local_ctx,
-                                builder,
-                            )?;
-                        } else {
-                            self.run_builtin(
-                                node,
-                                mode,
-                                &eff_tunnels,
-                                &local_ctx,
-                                builder,
-                            )?;
-                        }
-                    }
-                }
-                Instruction::NextMatch { with_params, static_ctx: _ } => {
-                    let Some(active) = self.active_templates.last().copied()
-                    else {
-                        continue;
-                    };
-                    let Some(item) = local_ctx.context_item().cloned() else {
-                        continue;
-                    };
-                    let (params, new_tunnels) =
-                        self.eval_params(with_params, &mut local_ctx)?;
-                    let eff_tunnels =
-                        merge_params(tunnel_params, &new_tunnels);
-                    if let Item::Node(node) = &item {
-                        if let Some((tmpl, next_active)) = self
-                            .find_template_filtered(
-                                node,
-                                mode,
-                                &local_ctx,
+                    let (rank, prec) =
+                        if matches!(instr, Instruction::NextMatch { .. }) {
+                            (
                                 Some((
                                     active.precedence,
                                     active.priority,
                                     active.order,
                                 )),
                                 None,
-                            )?
-                        {
-                            self.run_template(
-                                tmpl,
-                                next_active,
-                                mode,
-                                Some(item),
-                                1,
-                                1,
-                                &params,
-                                &eff_tunnels,
-                                &local_ctx,
-                                builder,
-                            )?;
+                            )
                         } else {
-                            self.run_builtin(
-                                node,
-                                mode,
-                                &eff_tunnels,
-                                &local_ctx,
-                                builder,
-                            )?;
-                        }
+                            (None, Some(active.precedence))
+                        };
+                    if let Some((tmpl, next_active)) = self
+                        .find_template_filtered(
+                            &item, mode, &local_ctx, rank, prec,
+                        )?
+                    {
+                        let (pos, size) = local_ctx.focus_size();
+                        self.run_template(
+                            tmpl,
+                            Some(next_active),
+                            mode,
+                            Some(item),
+                            pos,
+                            size,
+                            &params,
+                            &eff_tunnels,
+                            &local_ctx,
+                            builder,
+                        )?;
+                    } else {
+                        self.builtin_item(
+                            &item,
+                            mode,
+                            &eff_tunnels,
+                            &local_ctx,
+                            builder,
+                        )?;
                     }
                 }
                 Instruction::CallTemplate {
@@ -2085,18 +2315,16 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     let eff_tunnels =
                         merge_params(tunnel_params, &new_tunnels);
                     let item = local_ctx.context_item().cloned();
-                    let active = ActiveTemplate {
-                        precedence: tmpl.precedence,
-                        priority: tmpl.priority.unwrap_or(0.0),
-                        order: tmpl.order,
-                    };
+                    let active =
+                        self.active_templates.last().copied().flatten();
+                    let (pos, size) = local_ctx.focus_size();
                     self.run_template(
                         tmpl,
                         active,
                         mode,
                         item,
-                        1,
-                        1,
+                        pos,
+                        size,
                         &params,
                         &eff_tunnels,
                         &local_ctx,
@@ -2116,13 +2344,16 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         let fctx = local_ctx
                             .with_focus(item.clone(), idx + 1, size)
                             .with_current_item(item);
-                        self.exec_body(
+                        self.active_templates.push(None);
+                        let result = self.exec_body(
                             body,
                             &fctx,
                             mode,
                             tunnel_params,
                             builder,
-                        )?;
+                        );
+                        self.active_templates.pop();
+                        result?;
                     }
                 }
                 Instruction::ForEachGroup {
@@ -2165,6 +2396,9 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     }
                 }
                 Instruction::Number {
+                    select,
+                    start_at,
+                    grouping,
                     value,
                     count,
                     from,
@@ -2174,17 +2408,64 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                 } => {
                     let ictx =
                         local_ctx.clone().with_static(static_ctx.clone());
-                    let nums = compute_numbers(
+                    let selected;
+                    let focus = if let Some(expr) = select {
+                        let seq = expr.evaluate_with_host(&ictx, self.host)?;
+                        let Some(item @ Item::Node(_)) =
+                            seq.first().filter(|_| seq.len() == 1)
+                        else {
+                            return Err(Error::new(
+                                ErrorCode::Xtte1000,
+                                "number select requires one node",
+                            ));
+                        };
+                        selected = ictx.with_focus(item.clone(), 1, 1);
+                        &selected
+                    } else {
+                        &ictx
+                    };
+                    let mut nums = compute_numbers(
                         value.as_ref(),
                         count.as_ref(),
                         from.as_ref(),
                         *level,
-                        &ictx,
+                        focus,
                         self.host,
                     )?;
+                    if let Some(avt) = start_at {
+                        let starts = super::compile::parse_starts(
+                            &avt.evaluate_with_host(&ictx, self.host)?,
+                            ErrorCode::Xtde0030,
+                        )?;
+                        for (idx, n) in nums.iter_mut().enumerate() {
+                            let offset =
+                                starts[idx.min(starts.len() - 1)] as i128 - 1;
+                            *n = u64::try_from(*n as i128 + offset).map_err(
+                                |_| {
+                                    Error::new(
+                                        ErrorCode::Xtde0980,
+                                        "number out of range",
+                                    )
+                                },
+                            )?;
+                        }
+                    }
+                    let group = if let Some((size, sep)) = grouping {
+                        let size =
+                            size.evaluate_with_host(&ictx, self.host)?;
+                        let sep = sep.evaluate_with_host(&ictx, self.host)?;
+                        size.trim()
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|&n| n > 0)
+                            .zip(sep.chars().next())
+                    } else {
+                        None
+                    };
                     let fmt_str =
                         format.evaluate_with_host(&ictx, self.host)?;
-                    builder.emit_text(&format_numbers(&nums, &fmt_str))?;
+                    builder
+                        .emit_text(&format_numbers(&nums, &fmt_str, group))?;
                 }
                 Instruction::If { test, body, static_ctx } => {
                     let ictx =
@@ -2414,6 +2695,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     let qname = build_dynamic_qname(
                         &raw_name,
                         ns_opt.as_deref(),
+                        false,
                         static_ctx,
                     )?;
                     builder.open_element(qname)?;
@@ -2455,6 +2737,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     let qname = build_dynamic_qname(
                         &raw_name,
                         ns_opt.as_deref(),
+                        true,
                         static_ctx,
                     )?;
                     let val = if let Some(sel) = select {
@@ -2503,7 +2786,16 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     } else {
                         self.eval_body_text(body, &local_ctx)?
                     };
-                    builder.emit_pi(&target, &data)?;
+                    let target = target.trim();
+                    if !crate::xpath::eval::ncname(target)
+                        || target.eq_ignore_ascii_case("xml")
+                    {
+                        return Err(Error::new(
+                            ErrorCode::Xtde0890,
+                            "invalid processing instruction target",
+                        ));
+                    }
+                    builder.emit_pi(target, &data)?;
                 }
                 Instruction::SequenceBody(body) => {
                     self.exec_body(
@@ -2718,6 +3010,33 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     let ictx =
                         local_ctx.clone().with_static(static_ctx.clone());
                     let uri = href.evaluate_with_host(&ictx, self.host)?;
+                    if local_ctx.output_uri.is_none() {
+                        return Err(Error::new(
+                            ErrorCode::Xtde1480,
+                            "result-document in temporary output state",
+                        ));
+                    }
+                    let resolve = |s: &str| {
+                        crate::xpath::eval::resolve_ref(
+                            s,
+                            self.host.output_base,
+                        )
+                        .unwrap_or_else(|_| s.to_string())
+                    };
+                    let absolute = resolve(&uri);
+                    let duplicate = || {
+                        Error::new(ErrorCode::Xtde1490, "duplicate result URI")
+                    };
+                    if self
+                        .secondary
+                        .iter()
+                        .any(|(key, _)| resolve(key) == absolute)
+                    {
+                        return Err(duplicate());
+                    }
+                    let mut output_ctx = local_ctx.clone();
+                    output_ctx.output_uri =
+                        Some(Some(Rc::from(absolute.as_str())));
                     let mut sec_doc = Document::new(self.source.strings());
                     let doc_node = sec_doc.document_node();
                     let rem =
@@ -2737,11 +3056,18 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     };
                     self.exec_body(
                         body,
-                        &local_ctx,
+                        &output_ctx,
                         mode,
                         tunnel_params,
                         &mut sec_builder,
                     )?;
+                    if self
+                        .secondary
+                        .iter()
+                        .any(|(key, _)| resolve(key) == absolute)
+                    {
+                        return Err(duplicate());
+                    }
                     builder.node_count = builder
                         .node_count
                         .saturating_add(sec_builder.node_count);
@@ -2956,7 +3282,23 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                 Item::Node(Node::Namespace(ns)) => {
                     builder.emit_namespace(ns.prefix(), ns.uri())?;
                 }
-                _ => {}
+                Item::Array(array) => {
+                    for member in array.members() {
+                        self.emit_items(
+                            member,
+                            ctx,
+                            mode,
+                            tunnel_params,
+                            builder,
+                        )?;
+                    }
+                }
+                Item::Map(_) | Item::Function(_) => {
+                    return Err(Error::new(
+                        ErrorCode::Xtde0450,
+                        "function item in complex content",
+                    ));
+                }
             }
         }
         Ok(())
@@ -3233,6 +3575,9 @@ fn strip_document<'g>(
     rules: &[SpaceRule],
 ) -> Result<Document<'g>> {
     let mut dst = Document::new(source.strings());
+    if let Some(url) = source.url() {
+        dst.set_url(url);
+    }
     let view = TreeView::new(source);
     let doc_node = source.document_node();
     for child in source.children(doc_node) {
@@ -4172,9 +4517,10 @@ fn check_namespace(prefix: &str, uri: &str) -> Result<()> {
             format!("invalid namespace prefix {prefix:?}"),
         ));
     }
-    if uri == "http://www.w3.org/2000/xmlns/"
-        || (prefix == "xml") != (uri == XML_NS)
-    {
+    if uri == "http://www.w3.org/2000/xmlns/" || uri.matches('#').count() > 1 {
+        return Err(Error::new(ErrorCode::Xtde0905, "invalid namespace URI"));
+    }
+    if (prefix == "xml") != (uri == XML_NS) {
         return Err(Error::new(
             ErrorCode::Xtde0925,
             "the xml and xmlns namespaces are reserved",
@@ -4271,6 +4617,9 @@ fn eval_var_value<'d, 'g>(
     source: &'d Document<'g>,
     host: &XsltHost<'_, 'd, 'g>,
 ) -> Result<Sequence> {
+    let mut temp = ctx.clone();
+    temp.output_uri = None;
+    let ctx = &mut temp;
     match value {
         VarValue::Required(code) => {
             Err(Error::new(*code, "missing required parameter"))
@@ -4481,11 +4830,12 @@ fn sort_groups<'g>(
         let gseq: Sequence = members.iter().cloned().collect();
         let mut keys = Vec::with_capacity(sorts.len());
         for sk in sorts {
-            let sctx = ctx
+            let mut sctx = ctx
                 .with_focus(first.clone(), idx + 1, size)
                 .with_current_item(first.clone())
                 .with_current_group(gseq.clone(), k.clone())
                 .with_static(sk.static_ctx.clone());
+            sctx.output_uri = None;
             let seq = sk.select.evaluate_with_host(&sctx, host)?;
             if sk.numeric {
                 let n = seq
@@ -4523,16 +4873,23 @@ fn compute_numbers<'g>(
         let seq = vexpr.evaluate_with_host(ctx, host)?;
         let mut out = Vec::with_capacity(seq.len());
         for item in seq.iter() {
-            let f = ctx.item_f64(item)?;
-            if f.is_finite() && f >= 0.0 {
-                out.push(f as u64);
+            let invalid =
+                || Error::new(ErrorCode::Xtde0980, "invalid xsl:number value");
+            let f = ctx.item_f64(item).map_err(|_| invalid())?;
+            if !f.is_finite() || f < -0.5 || f >= u64::MAX as f64 {
+                return Err(invalid());
             }
+            let n = f as u64;
+            out.push(n + u64::from(f - n as f64 >= 0.5));
         }
         return Ok(out);
     }
     let Some(Item::Node(node @ Node::Dom { doc, id })) = ctx.context_item()
     else {
-        return Ok(Vec::new());
+        return Err(Error::new(
+            ErrorCode::Xtte0990,
+            "numbering requires a context node",
+        ));
     };
     let view = ctx.view(*doc)?;
     let matches_count = |n: &Node| -> Result<bool> {
@@ -4614,10 +4971,15 @@ fn compute_numbers<'g>(
             Ok(nums)
         }
         NumberLevel::Any => {
-            let mut all = Vec::new();
+            let mut all = vec![Node::dom(*doc, view.document_node())];
             collect_key_nodes(view.document_node(), &view, &mut all);
             let mut count_val = 0u64;
             for n in all {
+                if &n != node
+                    && matches!(&n, Node::Dom { id, .. } if view.kind(*id)==Some(XdmNodeKind::Attribute))
+                {
+                    continue;
+                }
                 if matches_from(&n)? {
                     count_val = 0;
                 }
@@ -4637,10 +4999,11 @@ fn compute_numbers<'g>(
     }
 }
 
-fn format_numbers(nums: &[u64], format: &str) -> String {
-    if nums.is_empty() {
-        return String::new();
-    }
+fn format_numbers(
+    nums: &[u64],
+    format: &str,
+    group: Option<(usize, char)>,
+) -> String {
     let mut prefix = String::new();
     let mut tokens: Vec<&str> = Vec::new();
     let mut seps: Vec<String> = Vec::new();
@@ -4671,12 +5034,10 @@ fn format_numbers(nums: &[u64], format: &str) -> String {
         }
         seps.push(sep);
     }
-    let suffix = if seps.len() > tokens.len() || tokens.is_empty() {
-        String::new()
-    } else if i == bytes.len() && !seps.last().is_some_and(|s| s.is_empty()) {
-        seps.pop().unwrap_or_default()
+    let suffix = if tokens.is_empty() {
+        prefix.clone()
     } else {
-        String::new()
+        seps.pop().unwrap_or_default()
     };
     let default_sep = seps.last().map_or(".", |s| s.as_str());
     let mut out = prefix;
@@ -4687,7 +5048,7 @@ fn format_numbers(nums: &[u64], format: &str) -> String {
         }
         let tok =
             tokens.get(idx).or_else(|| tokens.last()).copied().unwrap_or("1");
-        out.push_str(&format_one(n, tok));
+        out.push_str(&format_one(n, tok, group));
     }
     out.push_str(&suffix);
     out
@@ -4697,16 +5058,34 @@ fn is_fmt_token_char(c: char) -> bool {
     c.is_alphanumeric()
 }
 
-fn format_one(n: u64, token: &str) -> String {
+fn format_one(n: u64, token: &str, group: Option<(usize, char)>) -> String {
     match token {
         "a" => to_alpha(n, b'a'),
         "A" => to_alpha(n, b'A'),
         "i" => to_roman(n).to_lowercase(),
         "I" => to_roman(n),
-        t if t.bytes().all(|b| b.is_ascii_digit()) => {
-            format!("{n:0width$}", width = t.len())
+        _ => {
+            use crate::xpath::regex::zero_digit;
+            let zero =
+                token.chars().next().and_then(zero_digit).filter(|&z| {
+                    token.chars().all(|c| zero_digit(c) == Some(z))
+                });
+            let width = if zero.is_some() { token.chars().count() } else { 1 };
+            let raw = format!("{n:0width$}");
+            let mut out = String::new();
+            for (i, b) in raw.bytes().enumerate() {
+                if let Some((size, sep)) = group {
+                    if i > 0 && (raw.len() - i) % size == 0 {
+                        out.push(sep);
+                    }
+                }
+                out.push(
+                    char::from_u32(zero.unwrap_or(48) + u32::from(b - b'0'))
+                        .unwrap(),
+                );
+            }
+            out
         }
-        _ => n.to_string(),
     }
 }
 
@@ -4725,6 +5104,9 @@ fn to_alpha(mut n: u64, base: u8) -> String {
 }
 
 fn to_roman(mut n: u64) -> String {
+    if n > 3999 {
+        return n.to_string();
+    }
     if n == 0 {
         return "0".into();
     }
@@ -4785,9 +5167,10 @@ fn sort_items<'g>(
     for (idx, item) in items.iter().cloned().enumerate() {
         let mut keys = Vec::with_capacity(sorts.len());
         for sk in sorts {
-            let sctx = ctx
+            let mut sctx = ctx
                 .with_focus(item.clone(), idx + 1, size)
                 .with_static(sk.static_ctx.clone());
+            sctx.output_uri = None;
             let seq = sk.select.evaluate_with_host(&sctx, host)?;
             if sk.numeric {
                 let n = seq
@@ -4845,6 +5228,7 @@ fn cmp_sort_f64(a: f64, b: f64) -> Ordering {
 fn build_dynamic_qname(
     raw: &str,
     ns_override: Option<&str>,
+    attribute: bool,
     sc: &StaticContext,
 ) -> Result<OwnedName> {
     let raw = raw.trim();
@@ -4852,6 +5236,20 @@ fn build_dynamic_qname(
         Some((p, l)) => (Some(p), l),
         None => (None, raw),
     };
+    if !crate::xpath::eval::ncname(local)
+        || prefix.is_some_and(|p| !crate::xpath::eval::ncname(p))
+    {
+        return Err(Error::new(
+            if attribute { ErrorCode::Xtde0850 } else { ErrorCode::Xtde0820 },
+            format!("invalid computed QName {raw:?}"),
+        ));
+    }
+    if attribute && raw == "xmlns" && ns_override.is_none() {
+        return Err(Error::new(
+            ErrorCode::Xtde0855,
+            "reserved attribute name",
+        ));
+    }
     let uri: Box<str> = match ns_override {
         Some(u) => u.into(),
         None => match prefix {
@@ -4859,7 +5257,11 @@ fn build_dynamic_qname(
                 .namespace_uri(p)
                 .ok_or_else(|| {
                     Error::new(
-                        ErrorCode::Xpst0081,
+                        if attribute {
+                            ErrorCode::Xtde0860
+                        } else {
+                            ErrorCode::Xtde0830
+                        },
                         format!("unbound prefix '{p}'"),
                     )
                 })?
@@ -4867,6 +5269,13 @@ fn build_dynamic_qname(
             None => "".into(),
         },
     };
+    if uri.as_ref() == "http://www.w3.org/2000/xmlns/" {
+        return Err(Error::new(
+            if attribute { ErrorCode::Xtde0865 } else { ErrorCode::Xtde0835 },
+            "reserved namespace URI",
+        ));
+    }
+    let prefix = prefix.filter(|p| !uri.is_empty() && *p != "xmlns");
     let mut q = OwnedName::new(&uri, local);
     if let Some(p) = prefix {
         q = q.with_prefix(p);

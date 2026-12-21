@@ -28,6 +28,8 @@
 
 mod analyze;
 mod cast;
+#[cfg(feature = "xslt")]
+pub(crate) use cast::ncname;
 mod collation;
 mod collections;
 mod functions;
@@ -45,7 +47,7 @@ mod uri;
 #[cfg(feature = "xslt")]
 pub(crate) use functions::available as function_available;
 #[cfg(feature = "xslt")]
-pub(crate) use uri::resolve_ref;
+pub(crate) use uri::{base_uri, resolve_ref};
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -449,6 +451,9 @@ const DEFAULT_MAX_SEQUENCE_LEN: usize = 1_000_000;
 
 #[derive(Clone)]
 pub struct DynamicContext<'d, 'g> {
+    // None denotes temporary output. A final result may lack a URI.
+    #[cfg(feature = "xslt")]
+    pub(crate) output_uri: Option<Option<Rc<str>>>,
     #[cfg(all(feature = "std", not(target_os = "unknown")))]
     now: std::time::SystemTime,
     docs: DocSet<'d, 'g>,
@@ -485,6 +490,8 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
             docs,
             context_item: None,
             current_item: None,
+            #[cfg(feature = "xslt")]
+            output_uri: None,
             current_group: None,
             current_grouping_key: None,
             position: 0,
@@ -523,6 +530,8 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
             docs,
             context_item: Some(Item::Node(root_doc.clone())),
             current_item: Some(Item::Node(root_doc)),
+            #[cfg(feature = "xslt")]
+            output_uri: None,
             current_group: None,
             current_grouping_key: None,
             position: 1,
@@ -895,6 +904,11 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
         let mut c = self.clone();
         c.call_depth = next;
         Ok(c)
+    }
+
+    #[cfg(feature = "xslt")]
+    pub(crate) fn focus_size(&self) -> (usize, usize) {
+        (self.position, self.size)
     }
 
     pub(crate) fn with_focus(
@@ -1844,7 +1858,7 @@ fn eval_step<'g>(
     }
 }
 
-fn apply_predicates<'g>(
+pub(crate) fn apply_predicates<'g>(
     mut seq: Sequence,
     predicates: &[Expr],
     _reverse: bool,
@@ -3139,14 +3153,14 @@ fn eval_resolved_call<'g>(
             })?;
             Ok(Sequence::one(item.clone()))
         }
-        ("current-group", []) => {
-            Ok(ctx.current_group.clone().unwrap_or_default())
+        ("current-group", []) => ctx.current_group.clone().ok_or_else(|| {
+            Error::new(ErrorCode::Xtde1061, "no current group")
+        }),
+        ("current-grouping-key", []) => {
+            ctx.current_grouping_key.clone().map(Sequence::from).ok_or_else(
+                || Error::new(ErrorCode::Xtde1071, "no current grouping key"),
+            )
         }
-        ("current-grouping-key", []) => Ok(ctx
-            .current_grouping_key
-            .clone()
-            .map(Sequence::from)
-            .unwrap_or_default()),
         ("distinct-values", [arg]) => {
             let atoms = ctx.docs.atomize_sequence(arg, ctx.atomization)?;
             let mut out: Vec<Atomic> = Vec::new();

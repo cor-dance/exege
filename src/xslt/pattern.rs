@@ -23,7 +23,7 @@ use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::xdm::{Node, TreeView, XdmNodeKind};
+use crate::xdm::{Item, Node, Sequence, TreeView, XdmNodeKind};
 use crate::xpath::eval::match_node_test;
 use crate::xpath::{
     Axis, BinaryOp, DynamicContext, Expr, HostFunctions, NameTest, NodeTest,
@@ -50,6 +50,7 @@ struct PatternBranch {
     /// For `.` and `.[P]` (XSLT 4.0 predicate patterns): the
     /// predicates, each tested with the item as the only one in focus.
     item: Option<Vec<Expr>>,
+    selection: Option<alloc::boxed::Box<Expr>>,
 }
 
 /// A compiled XSLT 4.0 match pattern.
@@ -142,6 +143,26 @@ impl Pattern {
         self.matched_priority_inner(node, ctx, static_ctx, None)
     }
 
+    pub(crate) fn match_item<'g>(
+        &self,
+        item: &Item,
+        ctx: &DynamicContext<'_, 'g>,
+        sc: &StaticContext,
+        host: &dyn HostFunctions<'g>,
+    ) -> Result<Option<f64>> {
+        if let Item::Node(node) = item {
+            return self.matched_priority_with_host(node, ctx, sc, host);
+        }
+        for branch in &self.branches {
+            if let Some(preds) = &branch.item {
+                if predicate_pattern(item, preds, ctx, sc, Some(host))? {
+                    return Ok(Some(branch.default_priority));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     pub(crate) fn matched_priority_with_host<'g>(
         &self,
         node: &Node,
@@ -211,12 +232,65 @@ fn flatten_union<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     }
 }
 
+// Grouped steps and set operators can use XPath selection directly.
+// Only the head of a path can be a variable or a document lookup.
+fn selectable(expr: &Expr, head: bool) -> bool {
+    match expr {
+        Expr::Root | Expr::VarRef(_) => head,
+        Expr::FunctionCall { name, args } => {
+            head && matches!(
+                name.local(),
+                "id" | "key" | "doc" | "root" | "element-with-id"
+            ) && args
+                .iter()
+                .all(|arg| matches!(arg, Expr::Literal(_) | Expr::VarRef(_)))
+        }
+        Expr::Step(s) => matches!(
+            s.axis,
+            Axis::Child
+                | Axis::Attribute
+                | Axis::Namespace
+                | Axis::SelfAxis
+                | Axis::Descendant
+                | Axis::DescendantOrSelf
+        ),
+        Expr::Binary {
+            op: BinaryOp::Union | BinaryOp::Intersect | BinaryOp::Except,
+            left,
+            right,
+        } => selectable(left, head) && selectable(right, head),
+        Expr::Filter { base, .. } => selectable(base, head),
+        Expr::Path { base, step } => {
+            selectable(base, head) && selectable(step, false)
+        }
+        _ => false,
+    }
+}
+
+fn predicate_pattern<'g>(
+    item: &Item,
+    preds: &[Expr],
+    ctx: &DynamicContext<'_, 'g>,
+    sc: &StaticContext,
+    host: Option<&dyn HostFunctions<'g>>,
+) -> Result<bool> {
+    let filtered = crate::xpath::eval::apply_predicates(
+        Sequence::one(item.clone()),
+        preds,
+        false,
+        &ctx.clone().with_static(sc.clone()),
+        host,
+    )?;
+    Ok(!filtered.is_empty())
+}
+
 fn compile_branch(expr: &Expr) -> Result<PatternBranch> {
     if matches!(expr, Expr::Root) {
         return Ok(PatternBranch {
             rooted: true,
             steps: Vec::new(),
             default_priority: -0.5,
+            selection: None,
             item: None,
         });
     }
@@ -235,12 +309,24 @@ fn compile_branch(expr: &Expr) -> Result<PatternBranch> {
             rooted: false,
             steps: Vec::new(),
             default_priority: if preds.is_empty() { -1.0 } else { 1.0 },
+            selection: None,
             item: Some(preds),
         });
     }
     let mut rooted = false;
     let mut raw_steps: Vec<(&Step, bool)> = Vec::new();
-    collect_path_steps(expr, &mut rooted, &mut raw_steps)?;
+    if let Err(err) = collect_path_steps(expr, &mut rooted, &mut raw_steps) {
+        if !selectable(expr, true) {
+            return Err(err);
+        }
+        return Ok(PatternBranch {
+            rooted: false,
+            steps: Vec::new(),
+            default_priority: 0.5,
+            item: None,
+            selection: Some(alloc::boxed::Box::new(expr.clone())),
+        });
+    }
     if raw_steps.is_empty() {
         return Err(Error::new(
             ErrorCode::Xtse0340,
@@ -257,7 +343,13 @@ fn compile_branch(expr: &Expr) -> Result<PatternBranch> {
         })
         .collect();
     let default_priority = compute_default_priority(rooted, &steps);
-    Ok(PatternBranch { rooted, steps, default_priority, item: None })
+    Ok(PatternBranch {
+        rooted,
+        steps,
+        default_priority,
+        selection: None,
+        item: None,
+    })
 }
 
 fn collect_path_steps<'a>(
@@ -374,26 +466,32 @@ fn branch_matches<'g>(
     host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<bool> {
     if let Some(preds) = &branch.item {
-        let fctx =
-            ctx.with_focus(node.clone().into(), 1, 1).with_static(sc.clone());
-        for pred in preds {
-            let res = match host {
-                Some(h) => pred.evaluate_with_host(&fctx, h)?,
-                None => pred.evaluate(&fctx)?,
+        return predicate_pattern(
+            &Item::Node(node.clone()),
+            preds,
+            ctx,
+            sc,
+            host,
+        );
+    }
+    if let Some(expr) = &branch.selection {
+        let base = ctx
+            .clone()
+            .with_static(sc.clone())
+            .with_current_item(node.clone().into());
+        let mut origin = Some(node.clone());
+        while let Some(candidate) = origin {
+            let focus = base.with_focus(candidate.clone().into(), 1, 1);
+            let selected = match host {
+                Some(h) => expr.evaluate_with_host(&focus, h)?,
+                None => expr.evaluate(&focus)?,
             };
-            let keep = match res.first() {
-                Some(crate::xdm::Item::Atomic(a))
-                    if res.len() == 1 && a.atomic_type().is_numeric() =>
-                {
-                    a.to_f64()? == 1.0
-                }
-                _ => res.effective_boolean_value()?,
-            };
-            if !keep {
-                return Ok(false);
+            if selected.iter().any(|item| item.as_node() == Some(node)) {
+                return Ok(true);
             }
+            origin = parent_of(&candidate, view);
         }
-        return Ok(true);
+        return Ok(false);
     }
     if branch.steps.is_empty() {
         return Ok(branch.rooted
@@ -539,6 +637,16 @@ fn predicates_match<'g>(
         },
         _ => vec![node.clone()],
     };
+    if step.predicates.len() > 1 {
+        let filtered = crate::xpath::eval::apply_predicates(
+            peers.into_iter().map(crate::xdm::Item::Node).collect(),
+            &step.predicates,
+            false,
+            &ctx.clone().with_static(sc.clone()),
+            host,
+        )?;
+        return Ok(filtered.iter().any(|i| i.as_node() == Some(node)));
+    }
     let size = peers.len();
     let pos = peers.iter().position(|n| n == node).map_or(1, |i| i + 1);
     let mut base_ctx = ctx.with_focus(node.clone().into(), pos, size);
