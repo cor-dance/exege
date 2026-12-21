@@ -1368,7 +1368,11 @@ impl Atomic {
                     && a.seconds == b.seconds
                     && a.fraction == b.fraction
             }
-            (Atomic::DateTime(a), Atomic::DateTime(b)) => a == b,
+            (Atomic::DateTime(a), Atomic::DateTime(b)) => {
+                a.kind == b.kind
+                    && a.tz_minutes.is_some() == b.tz_minutes.is_some()
+                    && datetime_to_utc_nanos(a) == datetime_to_utc_nanos(b)
+            }
             (Atomic::Base64Binary(a), Atomic::Base64Binary(b)) => a == b,
             (Atomic::HexBinary(a), Atomic::HexBinary(b)) => a == b,
             (Atomic::QName(a), Atomic::QName(b)) => {
@@ -1622,9 +1626,9 @@ fn parse_date_part(s: &str) -> Result<(i64, u8, u8)> {
             format!("invalid date digits: {s:?}"),
         ));
     }
-    let y: i64 = ys.parse().map_err(|_| {
-        Error::new(ErrorCode::Forg0001, format!("invalid year: {ys:?}"))
-    })?;
+    let y: i64 = ys
+        .parse()
+        .map_err(|_| Error::new(ErrorCode::Fodt0001, "year overflow"))?;
     let m: u8 = ms.parse().map_err(|_| {
         Error::new(ErrorCode::Forg0001, format!("invalid month: {ms:?}"))
     })?;
@@ -1753,7 +1757,7 @@ pub(crate) fn days_from_civil(y: i64, m: u8, d: u8) -> i128 {
 }
 
 /// Converts days since 1970-01-01 back to Gregorian `(y, m, d)`.
-fn civil_from_days(z: i128) -> Result<(i64, u8, u8)> {
+pub(crate) fn civil_from_days(z: i128) -> Result<(i64, u8, u8)> {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -1774,12 +1778,22 @@ fn checked_year(year: i128) -> Result<i64> {
 
 /// Converts an [`exi::DateTime`] to UTC nanoseconds since Unix epoch.
 pub(crate) fn datetime_to_utc_nanos(dt: &DateTime) -> i128 {
-    let days = if dt.kind == DateTimeKind::Time {
-        0i128
-    } else {
-        days_from_civil(dt.year, dt.month.max(1), dt.day.max(1))
+    // F&O 4.0 fn:compare fills absent Gregorian fields from
+    // 1972-01-01T00:00:00. Ignore unused fields in typed EXI values.
+    use DateTimeKind::*;
+    let days = match dt.kind {
+        Time => 0,
+        Date | DateTime => days_from_civil(dt.year, dt.month, dt.day),
+        GYear => days_from_civil(dt.year, 1, 1),
+        GYearMonth => days_from_civil(dt.year, dt.month, 1),
+        GMonth => days_from_civil(1972, dt.month, 1),
+        GMonthDay => days_from_civil(1972, dt.month, dt.day),
+        GDay => days_from_civil(1972, 1, dt.day),
     };
     let tz_secs = (dt.tz_minutes.unwrap_or(0) as i128) * 60;
+    if !matches!(dt.kind, Time | DateTime) {
+        return (days * 86_400 - tz_secs) * 1_000_000_000;
+    }
     let secs = days * 86_400
         + (dt.hour as i128) * 3_600
         + (dt.minute as i128) * 60

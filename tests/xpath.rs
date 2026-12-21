@@ -901,3 +901,133 @@ fn mixed_numeric_sort() {
         ErrorCode::Xpty0004
     );
 }
+
+#[test]
+fn gregorian_ordering() {
+    let strings = pool();
+    let doc = Document::parse_xml(&strings, b"<r y='1999'/>").unwrap();
+    for (ty, early, late) in [
+        ("gYear", "-0002", "-0001"),
+        ("gYearMonth", "1999-12", "2000-01"),
+        ("gMonth", "--01", "--12"),
+        ("gMonthDay", "--02-29", "--03-01"),
+        ("gDay", "---02+14:00", "---01-12:00"),
+    ] {
+        let a = format!("xs:{ty}('{early}')");
+        let b = format!("xs:{ty}('{late}')");
+        for expr in [
+            format!("{a} lt {b}"),
+            format!("{b} > {a}"),
+            format!("compare({b}, {a}) eq 1"),
+            format!("sort(({b}, {a}))[1] eq {a}"),
+            format!("max(({a}, {b})) eq {b}"),
+        ] {
+            assert_eq!(eval_str(&expr, &doc), "true", "{expr}");
+        }
+    }
+    for expr in [
+        "xs:gYear('2004') lt xs:gYear('2005')",
+        "compare(xs:gYear('-0002'), xs:gYear('-0001'), \
+         'http://www.w3.org/2005/xpath-functions/collation/html-ascii-case-insensitive') eq -1",
+        "xs:gYear('2004+01:00') lt xs:gYear('2004Z')",
+        "xs:gDay('---02+12:00') eq xs:gDay('---01-12:00')",
+        "compare(xs:gYear('2004'), xs:gYear('2004Z')) eq 0",
+        "xs:gMonthDay(xs:date('2024-02-29')) eq xs:gMonthDay('--02-29')",
+        "count(distinct-values((xs:gYear('2000'), xs:gYear('2000Z')))) eq 1",
+        "index-of((xs:gDay('---02+12:00')), xs:gDay('---01-12:00')) eq 1",
+        "/r/@y < xs:gYear('2000')",
+        "xs:gYear('2000') > /r/@y",
+    ] {
+        assert_eq!(eval_str(expr, &doc), "true", "{expr}");
+    }
+    for expr in [
+        "xs:gYear('2004') lt xs:gYearMonth('2004-01')",
+        "compare(xs:gYear('2004'), xs:date('2004-01-01'))",
+        "/r/@y lt xs:gYear('2000')",
+    ] {
+        assert_eq!(
+            evaluate(expr, &doc).unwrap_err().code(),
+            ErrorCode::Xpty0004,
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn gregorian_pictures() {
+    let strings = pool();
+    let doc = Document::parse_xml(&strings, b"<r/>").unwrap();
+    for (date, picture, expected) in [
+        ("2021-01-01", "[W]-[F01]", "53-05"),
+        ("2018-12-31", "[W]", "1"),
+        ("2006-01-30", "[w]", "5"),
+        ("1004-02-01", "[Yi,3-3]", "iv "),
+        ("2024-02-29", "[FNn] [D1o] [MN,3-3]", "Thursday 29th FEB"),
+        ("2005-12-04", "[w]", "1"),
+        ("1004-02-01", "[MI] [Yi,4-4]", "II miv "),
+        ("2020-04-27", "[DA]", "AA"),
+        (
+            "2001-01-01+05:30",
+            "[Z0] [z00~00] [Z٠٠:٠٠]",
+            "+5:30 GMT+05~30 +٠٥:٣٠",
+        ),
+        ("2001-01-01-04:00", "[ZZ] [Z999] [z0]", "Q -400 GMT-4"),
+        ("2001-01-01Z", "[Z0t] [ZZ]", "Z Z"),
+        ("2001-01-01", "[ZZ]", "J"),
+    ] {
+        let expr = format!(
+            "format-date(xs:date('{date}'), '{picture}', (), 'ISO', ())"
+        );
+        assert_eq!(eval_str(&expr, &doc), expected, "{expr}");
+    }
+    let expr = "format-date(xs:date('2020-01-01'), '[M]', (), 'Q{}BOGUS', ())";
+    assert_eq!(evaluate(expr, &doc).unwrap_err().code(), ErrorCode::Fofd1340);
+}
+
+#[test]
+fn gregorian_overflow() {
+    let strings = pool();
+    let doc = Document::parse_xml(&strings, b"<r/>").unwrap();
+    for expr in [
+        "xs:gYear('18446744073709551616')",
+        "xs:gYearMonth('18446744073709551616-01')",
+        "xs:date('18446744073709551616-01-01')",
+        "adjust-date-to-timezone(xs:date('9223372036854775807-12-31-12:00'),xs:dayTimeDuration('PT12H'))",
+    ] {
+        assert_eq!(
+            evaluate(expr, &doc).unwrap_err().code(),
+            ErrorCode::Fodt0001,
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn gregorian_map_keys() {
+    let strings = pool();
+    let doc = Document::parse_xml(&strings, b"<r/>").unwrap();
+    for expr in [
+        "map{xs:time('17:00:00Z'):1, xs:time('12:00:00-05:00'):2}",
+        "map{xs:gDay('---01-12:00'):1, xs:gDay('---02+12:00'):2}",
+        "map{xs:gYear('2000Z'):1, xs:gYear('2000+00:00'):2}",
+    ] {
+        assert_eq!(
+            evaluate(expr, &doc).unwrap_err().code().as_str(),
+            "XQDY0137"
+        );
+    }
+    assert_eq!(
+        eval_str(
+            "map:size(map{xs:gYear('2000'):1, xs:gYear('2000Z'):2})",
+            &doc
+        ),
+        "2"
+    );
+    assert_eq!(
+        eval_str(
+            "map:get(map{xs:time('12:00:00-05:00'):1}, xs:time('17:00:00Z'))",
+            &doc
+        ),
+        "1"
+    );
+}

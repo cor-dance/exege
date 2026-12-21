@@ -1069,7 +1069,14 @@ fn eval_expr<'g>(
                 let k_seq = eval_expr(k_expr, ctx, host)?;
                 let key = single_atomic(&k_seq, ctx)?;
                 let val = eval_expr(v_expr, ctx, host)?;
+                let size = m.len();
                 m.insert(key, val);
+                if m.len() == size {
+                    return Err(Error::new(
+                        ErrorCode::Xqdy0137,
+                        "duplicate map key",
+                    ));
+                }
             }
             Ok(Sequence::from(Item::from(m)))
         }
@@ -2324,6 +2331,18 @@ fn eval_value_cmp<'g>(
     Ok(Sequence::from(Atomic::boolean(ok)))
 }
 
+// Sequence functions use the implicit timezone for equality. Map keys
+// retain the distinction between an explicit and an absent timezone.
+fn equal_values(a: &Atomic, b: &Atomic) -> bool {
+    match (a, b) {
+        (Atomic::DateTime(x), Atomic::DateTime(y)) => {
+            x.kind == y.kind
+                && datetime_to_utc_nanos(x) == datetime_to_utc_nanos(y)
+        }
+        _ => a.same_key(b),
+    }
+}
+
 fn atomic_comparison(
     op: BinaryOp,
     a: &Atomic,
@@ -2343,20 +2362,7 @@ fn atomic_comparison(
             ));
         }
     }
-    if !equality
-        && matches!(
-            a,
-            Atomic::QName(_)
-                | Atomic::DateTime(exi::DateTime {
-                    kind: DateTimeKind::GDay
-                        | DateTimeKind::GMonth
-                        | DateTimeKind::GMonthDay
-                        | DateTimeKind::GYear
-                        | DateTimeKind::GYearMonth,
-                    ..
-                })
-        )
-    {
+    if !equality && matches!(a, Atomic::QName(_)) {
         return Err(Error::new(ErrorCode::Xpty0004, "type has no ordering"));
     }
     Ok(compare_atomic(a, b, general)?.map_or(ne, |ord| matches_cmp(op, ord)))
@@ -2448,6 +2454,12 @@ fn compare_atomic(
         }
         (Base64Binary(x), Base64Binary(y)) | (HexBinary(x), HexBinary(y)) => {
             Ok(Some(x.cmp(y)))
+        }
+        (UntypedAtomic(s), DateTime(dt)) if general => {
+            compare_atomic(&DateTime(parse_date_time(dt.kind, s)?), b, false)
+        }
+        (DateTime(dt), UntypedAtomic(s)) if general => {
+            compare_atomic(a, &DateTime(parse_date_time(dt.kind, s)?), false)
         }
         (DateTime(da), DateTime(db)) if da.kind == db.kind => {
             let na = datetime_to_utc_nanos(da);
@@ -2863,8 +2875,7 @@ fn eval_resolved_call<'g>(
         ),
         (
             "contains" | "starts-with" | "ends-with" | "substring-before"
-            | "substring-after" | "compare" | "contains-token" | "deep-equal"
-            | "index-of",
+            | "substring-after" | "contains-token" | "deep-equal" | "index-of",
             [_, _, collation],
         )
         | (
@@ -3077,7 +3088,7 @@ fn eval_resolved_call<'g>(
             let atoms = ctx.docs.atomize_sequence(arg, ctx.atomization)?;
             let mut out: Vec<Atomic> = Vec::new();
             for a in atoms {
-                if !out.iter().any(|existing| existing.same_key(&a)) {
+                if !out.iter().any(|existing| equal_values(existing, &a)) {
                     out.push(a);
                 }
             }
@@ -3088,7 +3099,7 @@ fn eval_resolved_call<'g>(
             let mut out = Sequence::empty();
             for (idx, item) in seq.iter().enumerate() {
                 let atoms = ctx.docs.atomize_item(item, ctx.atomization)?;
-                if atoms.iter().any(|a| a.same_key(&target)) {
+                if atoms.iter().any(|a| equal_values(a, &target)) {
                     out.push(Item::from(Atomic::integer((idx + 1) as i64)));
                 }
             }
@@ -3171,13 +3182,28 @@ fn eval_resolved_call<'g>(
                 .map(|c| Item::from(Atomic::integer(c as u32 as i64)))
                 .collect())
         }
-        ("compare", [a, b]) => {
+        ("compare", [a, b] | [a, b, _]) => {
+            let collation = match vals.get(2) {
+                Some(uri) if !uri.is_empty() => {
+                    collation::Collation::resolve(&opt_string(uri, ctx)?)?
+                }
+                _ => collation::Collation::Codepoint,
+            };
             if a.is_empty() || b.is_empty() {
                 return Ok(Sequence::empty());
             }
-            let sa = ctx.item_string(a.first().unwrap())?;
-            let sb = ctx.item_string(b.first().unwrap())?;
-            let ord = match sa.cmp(&sb) {
+            let a = single_atomic(a, ctx)?;
+            let b = single_atomic(b, ctx)?;
+            let order = if matches!(a, Atomic::DateTime(_))
+                || matches!(b, Atomic::DateTime(_))
+            {
+                compare_atomic(&a, &b, false)?.ok_or_else(|| {
+                    Error::new(ErrorCode::Xpty0004, "unordered values")
+                })?
+            } else {
+                collation.compare(&a.to_xpath_string(), &b.to_xpath_string())
+            };
+            let ord = match order {
                 Ordering::Less => -1,
                 Ordering::Equal => 0,
                 Ordering::Greater => 1,
@@ -3773,8 +3799,7 @@ fn sort_keys<T>(keyed: &mut [(Vec<Atomic>, T)]) -> Result<()> {
             let ty = match key.atomic_type() {
                 UntypedAtomic | AnyUri => String,
                 Integer => Decimal,
-                QName | Duration | GYear | GMonth | GDay | GYearMonth
-                | GMonthDay => {
+                QName | Duration => {
                     return Err(Error::new(
                         ErrorCode::Xpty0004,
                         "unordered sort key",
@@ -3854,7 +3879,7 @@ fn deep_equal_item(
     ctx: &DynamicContext<'_, '_>,
 ) -> Result<bool> {
     match (a, b) {
-        (Item::Atomic(x), Item::Atomic(y)) => Ok(x.same_key(y)),
+        (Item::Atomic(x), Item::Atomic(y)) => Ok(equal_values(x, y)),
         (Item::Map(m1), Item::Map(m2)) => {
             if m1.len() != m2.len() {
                 return Ok(false);

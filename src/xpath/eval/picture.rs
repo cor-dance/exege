@@ -174,25 +174,25 @@ pub(super) fn integer(
             raw.into()
         };
     if modifier.starts_with('o') {
-        let suffix = if raw.ends_with("11")
-            || raw.ends_with("12")
-            || raw.ends_with("13")
-        {
-            "th"
-        } else {
-            match raw.as_bytes().last() {
-                Some(b'1') => "st",
-                Some(b'2') => "nd",
-                Some(b'3') => "rd",
-                _ => "th",
-            }
-        };
-        out.push_str(suffix);
+        out.push_str(ordinal_suffix(raw));
     }
     if text.starts_with('-') {
         out.insert(0, '-');
     }
     Ok(Sequence::from(Atomic::string(&out)))
+}
+
+fn ordinal_suffix(raw: &str) -> &'static str {
+    if raw.ends_with("11") || raw.ends_with("12") || raw.ends_with("13") {
+        "th"
+    } else {
+        match raw.as_bytes().last() {
+            Some(b'1') => "st",
+            Some(b'2') => "nd",
+            Some(b'3') => "rd",
+            _ => "th",
+        }
+    }
 }
 
 fn width(text: &str) -> Result<Option<usize>> {
@@ -210,6 +210,82 @@ fn width(text: &str) -> Result<Option<usize>> {
         ));
     }
     Ok(Some(n))
+}
+
+// Week one starts on the Monday of the first Thursday. ISO week
+// years can start in December. Month numbering restarts in the new
+// month, with any days before week one counted in the previous month.
+fn iso_component(dt: &exi::DateTime, key: char) -> Result<u64> {
+    use crate::xdm::atomic::{civil_from_days, days_from_civil};
+    let day = days_from_civil(dt.year, dt.month, dt.day);
+    let weekday = (day + 3).rem_euclid(7) + 1;
+    if key == 'F' {
+        return Ok(weekday as u64);
+    }
+    let thursday = day + 4 - weekday;
+    let (year, month, _) = civil_from_days(thursday)?;
+    let start = if key == 'W' {
+        days_from_civil(year, 1, 1)
+    } else {
+        days_from_civil(year, month, 1)
+            .min(days_from_civil(dt.year, dt.month, 1))
+    };
+    Ok(((thursday - start) / 7 + 1) as u64)
+}
+
+fn zone_picture(
+    offset: Option<i16>,
+    key: char,
+    token: &str,
+) -> Result<String> {
+    let Some(offset) = offset else {
+        return Ok(if token == "Z" { "J" } else { "" }.into());
+    };
+    let hours = offset.unsigned_abs() / 60;
+    let minutes = offset.unsigned_abs() % 60;
+    if token == "Z" && minutes == 0 && hours <= 12 {
+        let letters =
+            if offset < 0 { b"ZNOPQRSTUVWXY" } else { b"ZABCDEFGHIKLM" };
+        return Ok(char::from(letters[hours as usize]).to_string());
+    }
+    if offset == 0 && token.ends_with('t') {
+        return Ok("Z".into());
+    }
+    let token = match token.strip_suffix('t').unwrap_or(token) {
+        "" | "Z" | "N" | "n" | "Nn" => "01:01",
+        t => t,
+    };
+    let digits = Digits::parse(token, false).map_err(|_| date_error())?;
+    let width = match digits.total {
+        1 | 2 => digits.total,
+        3 | 4 => digits.total - 2,
+        _ => return Err(date_error()),
+    };
+    let sep = match digits.separators.as_slice() {
+        [] if digits.total <= 2 && minutes == 0 => None,
+        [] if digits.total <= 2 => Some(":".to_string()),
+        [] => Some(String::new()),
+        [(pos, c)] if *pos == width => Some(c.to_string()),
+        _ => return Err(date_error()),
+    };
+    let prefix = if key == 'z' { "GMT" } else { "" };
+    let sign = if offset < 0 { '-' } else { '+' };
+    let mut text = format!("{prefix}{sign}{hours:0width$}");
+    if let Some(sep) = sep {
+        text.push_str(&sep);
+        text.push_str(&format!("{minutes:02}"));
+    }
+    let zero = digits.zero.unwrap_or(48);
+    Ok(text
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_digit() {
+                char::from_u32(zero + ch as u32 - 48).unwrap()
+            } else {
+                ch
+            }
+        })
+        .collect())
 }
 
 fn component(dt: &exi::DateTime, marker: &str) -> Result<String> {
@@ -237,6 +313,8 @@ fn component(dt: &exi::DateTime, marker: &str) -> Result<String> {
             "missing date/time component",
         ));
     }
+    let ordinal = token.ends_with('o');
+    let token = token.strip_suffix('o').unwrap_or(token);
     let value = match key {
         'Y' => dt.year.unsigned_abs(),
         'M' => dt.month.into(),
@@ -259,24 +337,73 @@ fn component(dt: &exi::DateTime, marker: &str) -> Result<String> {
                 _ => label.into(),
             });
         }
-        'Z' | 'z' => {
-            let Some(offset) = dt.tz_minutes else {
-                return Ok(String::new());
-            };
-            let prefix = if key == 'z' { "GMT" } else { "" };
-            let sign = if offset < 0 { '-' } else { '+' };
-            return Ok(format!(
-                "{prefix}{sign}{:02}:{:02}",
-                offset.unsigned_abs() / 60,
-                offset.unsigned_abs() % 60
-            ));
-        }
+        'Z' | 'z' => return zone_picture(dt.tz_minutes, key, token),
+        'F' | 'w' | 'W' => iso_component(dt, key)?,
         'f' => 0,
         _ => return Err(date_error()),
     };
+    if matches!(token, "N" | "n" | "Nn") && matches!(key, 'F' | 'M') {
+        let names: &[&str] = if key == 'F' {
+            &[
+                "Monday",
+                "Tuesday",
+                "Wednesday",
+                "Thursday",
+                "Friday",
+                "Saturday",
+                "Sunday",
+            ]
+        } else {
+            &[
+                "January",
+                "February",
+                "March",
+                "April",
+                "May",
+                "June",
+                "July",
+                "August",
+                "September",
+                "October",
+                "November",
+                "December",
+            ]
+        };
+        let mut text = names
+            .get(value.wrapping_sub(1) as usize)
+            .ok_or_else(date_error)?
+            .to_string();
+        if let Some(width) = max {
+            if text.len() > width {
+                text.truncate(width.min(3));
+            }
+        }
+        match token {
+            "N" => text.make_ascii_uppercase(),
+            "n" => text.make_ascii_lowercase(),
+            _ => (),
+        }
+        return Ok(format!("{text:<min$}"));
+    }
+    if matches!(token, "i" | "I" | "a" | "A") {
+        let value = match max {
+            Some(n) if key == 'Y' && n < 20 => value % 10u64.pow(n as u32),
+            _ => value,
+        };
+        let roman = matches!(token, "i" | "I");
+        let mut text = if value == 0 || (roman && value > 3999) {
+            value.to_string()
+        } else {
+            letters(value, roman)
+        };
+        if matches!(token, "a" | "i") {
+            text.make_ascii_lowercase();
+        }
+        return Ok(format!("{text:<min$}"));
+    }
     let token = match (key, token) {
         ('m' | 's', "") => "01",
-        (_, "" | "i") => "1",
+        (_, "") => "1",
         _ => token,
     };
     let frac = key == 'f';
@@ -300,7 +427,11 @@ fn component(dt: &exi::DateTime, marker: &str) -> Result<String> {
     if key == 'Y' && text.len() > max {
         text.drain(..text.len() - max);
     }
-    Ok(d.render(&text, frac))
+    let mut out = d.render(&text, frac);
+    if ordinal {
+        out.push_str(ordinal_suffix(&text));
+    }
+    Ok(out)
 }
 
 pub(super) fn date(
@@ -334,6 +465,40 @@ pub(super) fn date(
     }
     let picture = opt_string(&args[1], ctx)?;
     let mut out = String::new();
+    if let Some(lang) = args.get(2).filter(|s| !s.is_empty()) {
+        let language = opt_string(lang, ctx)?;
+        if !language.split('-').next().unwrap_or("").eq_ignore_ascii_case("en")
+        {
+            out.push_str("[Language: en]");
+        }
+    }
+    if let Some(calendar) = args.get(3).filter(|v| !v.is_empty()) {
+        let calendar = opt_string(calendar, ctx)?;
+        let name = calendar.strip_prefix("Q{}").unwrap_or(&calendar);
+        match name {
+            "AD" | "ISO" => (),
+            "AH" | "AME" | "AM" | "AP" | "AS" | "BE" | "CB" | "CE" | "CL"
+            | "CS" | "EE" | "FE" | "JE" | "KE" | "KY" | "ME" | "MS" | "NS"
+            | "OS" | "RS" | "SE" | "SH" | "SS" | "TE" | "VE" | "VS" => {
+                out.push_str("[Calendar: AD]")
+            }
+            _ => {
+                if let Some((uri, local)) =
+                    name.strip_prefix("Q{").and_then(|s| s.split_once('}'))
+                {
+                    if uri.is_empty() || !cast::ncname(local) {
+                        return Err(date_error());
+                    }
+                } else {
+                    cast::qname(name, None, ctx).map_err(|_| date_error())?;
+                    if !name.contains(':') {
+                        return Err(date_error());
+                    }
+                }
+                out.push_str("[Calendar: AD]");
+            }
+        }
+    }
     let mut rest = picture.as_str();
     while let Some(pos) = rest.find(['[', ']']) {
         out.push_str(&rest[..pos]);

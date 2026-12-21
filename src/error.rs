@@ -61,6 +61,8 @@ pub enum ErrorCode {
     Foty0014,
     /// `err:XPTY0004`: general type error.
     Xpty0004,
+    /// `err:XQDY0137`: duplicate key in a map constructor.
+    Xqdy0137,
     /// `err:FOAR0001`: division by zero.
     Foar0001,
     /// `err:FOAR0002`: numeric overflow or underflow.
@@ -296,6 +298,7 @@ impl ErrorCode {
             "FOTY0013" => ErrorCode::Foty0013,
             "FOTY0014" => ErrorCode::Foty0014,
             "XPTY0004" => ErrorCode::Xpty0004,
+            "XQDY0137" => ErrorCode::Xqdy0137,
             "FOAR0001" => ErrorCode::Foar0001,
             "FOAR0002" => ErrorCode::Foar0002,
             "FODC0002" => ErrorCode::Fodc0002,
@@ -420,6 +423,7 @@ impl ErrorCode {
             ErrorCode::Foty0013 => "FOTY0013",
             ErrorCode::Foty0014 => "FOTY0014",
             ErrorCode::Xpty0004 => "XPTY0004",
+            ErrorCode::Xqdy0137 => "XQDY0137",
             ErrorCode::Foar0001 => "FOAR0001",
             ErrorCode::Foar0002 => "FOAR0002",
             ErrorCode::Fodc0002 => "FODC0002",

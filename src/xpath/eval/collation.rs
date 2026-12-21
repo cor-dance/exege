@@ -436,17 +436,6 @@ pub(super) fn call(
 ) -> Option<Result<Sequence>> {
     let text = |i: usize| opt_string(&vals[i], ctx);
     Some((|| match local {
-        "compare" => {
-            if vals[0].is_empty() || vals[1].is_empty() {
-                return Ok(Sequence::empty());
-            }
-            let n = match collation.compare(&text(0)?, &text(1)?) {
-                Ordering::Less => -1,
-                Ordering::Equal => 0,
-                Ordering::Greater => 1,
-            };
-            Ok(Sequence::from(Atomic::integer(n)))
-        }
         "collation-key" => {
             let key = collation.key(&text(0)?);
             Ok(Sequence::from(Atomic::Base64Binary(key.into())))
