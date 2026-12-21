@@ -2897,7 +2897,9 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         )?;
                     } else if src_doc.kind(*id) == exi::dom::NodeKind::Document
                     {
-                        for c in src_doc.children(*id) {
+                        for c in src_doc
+                            .children(ctx.view(*doc)?.child_container(*id))
+                        {
                             builder.import_subtree(src_doc, c)?;
                         }
                     } else {
@@ -4125,10 +4127,11 @@ fn check_namespace(prefix: &str, uri: &str) -> Result<()> {
 fn is_empty_item(item: &Item, ctx: &DynamicContext<'_, '_>) -> bool {
     match item {
         Item::Node(Node::Dom { doc, id }) => {
-            let Some(d) = ctx.docs().get_doc(*doc) else { return false };
+            let Some(view) = ctx.docs().get(*doc) else { return false };
+            let d = view.document();
             match d.kind(*id) {
                 exi::dom::NodeKind::Element | exi::dom::NodeKind::Document => {
-                    d.children(*id).next().is_none()
+                    d.children(view.child_container(*id)).next().is_none()
                 }
                 _ => d.content(*id).is_empty(),
             }

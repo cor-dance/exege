@@ -1249,3 +1249,16 @@ fn temporary_nodes_are_atomized_for_atomic_variables() {
         r#"<out n="42" empty-string="true"><doc>20 22</doc></out>"#
     );
 }
+
+#[cfg(feature = "xml")]
+#[test]
+fn copy_fragment_keeps_top_level_text() {
+    let strings = pool();
+    let style = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    <xsl:template match="/"><out><xsl:copy-of select="parse-xml-fragment('&lt;a/&gt;text&lt;b/&gt;')"/></out></xsl:template>
+    </xsl:stylesheet>"#;
+    let doc = Document::parse_xml(&strings, style).unwrap();
+    let src = Document::parse_xml(&strings, b"<r/>").unwrap();
+    let result = Stylesheet::compile(&doc).unwrap().transform(&src).unwrap();
+    assert_eq!(result.to_xml().unwrap(), "<out><a/>text<b/></out>");
+}

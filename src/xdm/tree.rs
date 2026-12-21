@@ -109,6 +109,7 @@ pub enum AtomizationMode {
 pub struct TreeView<'d, 'g> {
     doc: &'d Document<'g>,
     doc_id: DocId,
+    fragment: bool,
 }
 
 impl<'d, 'g> TreeView<'d, 'g> {
@@ -124,7 +125,7 @@ impl<'d, 'g> TreeView<'d, 'g> {
     /// # Ok::<(), exi::Error>(())
     /// ```
     pub fn new(doc: &'d Document<'g>) -> Self {
-        TreeView { doc, doc_id: DocId(0) }
+        TreeView::with_doc_id(doc, DocId(0))
     }
 
     /// Wraps `doc` with an explicit [`DocId`].
@@ -139,7 +140,7 @@ impl<'d, 'g> TreeView<'d, 'g> {
     /// # Ok::<(), exi::Error>(())
     /// ```
     pub fn with_doc_id(doc: &'d Document<'g>, doc_id: DocId) -> Self {
-        TreeView { doc, doc_id }
+        TreeView { doc, doc_id, fragment: false }
     }
 
     /// Returns the underlying [`exi::dom::Document`].
@@ -374,7 +375,20 @@ impl<'d, 'g> TreeView<'d, 'g> {
     /// # Ok::<(), exi::Error>(())
     /// ```
     pub fn parent(&self, id: NodeId) -> Option<NodeId> {
-        self.doc.parent(id)
+        let parent = self.doc.parent(id)?;
+        if self.fragment && Some(parent) == self.doc.root() {
+            return Some(self.document_node());
+        }
+        Some(parent)
+    }
+
+    // The EXI DOM requires a single root. Hide the fragment container
+    // from XDM navigation while keeping the real document node.
+    pub(crate) fn child_container(&self, id: NodeId) -> NodeId {
+        if self.fragment && id == self.document_node() {
+            return self.doc.root().unwrap_or(id);
+        }
+        id
     }
 
     /// Returns the XDM children of a document or element node.
@@ -412,7 +426,7 @@ impl<'d, 'g> TreeView<'d, 'g> {
         let mut out = Vec::new();
         let mut in_text_run = false;
         let mut run_canon: Option<NodeId> = None;
-        for child in self.doc.children(id) {
+        for child in self.doc.children(self.child_container(id)) {
             match self.doc.kind(child) {
                 NodeKind::Text => {
                     if !in_text_run {
@@ -515,7 +529,7 @@ impl<'d, 'g> TreeView<'d, 'g> {
                     }
                 }
             }
-            cur = self.doc.parent(el);
+            cur = self.parent(el);
         }
         if !seen.contains(&Some("xml")) {
             out.push(NamespaceNode::new(self.doc_id, id, Some("xml"), XML_NS));
@@ -823,7 +837,7 @@ impl<'d, 'g> TreeView<'d, 'g> {
                 Ordering::Equal
             }
             (false, false) => {
-                for child in self.doc.children(parent) {
+                for child in self.doc.children(self.child_container(parent)) {
                     if child == step_a {
                         return Ordering::Less;
                     }
@@ -893,7 +907,7 @@ impl<'d, 'g> TreeView<'d, 'g> {
         let mut cur = Some(id);
         while let Some(n) = cur {
             chain.push(n);
-            cur = self.doc.parent(n);
+            cur = self.parent(n);
         }
         chain
     }
@@ -915,10 +929,10 @@ impl<'d, 'g> TreeView<'d, 'g> {
     /// ```
     pub fn ancestors(&self, id: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();
-        let mut cur = self.doc.parent(id);
+        let mut cur = self.parent(id);
         while let Some(p) = cur {
             out.push(p);
-            cur = self.doc.parent(p);
+            cur = self.parent(p);
         }
         out
     }
@@ -980,7 +994,7 @@ impl<'d, 'g> TreeView<'d, 'g> {
         if self.doc.kind(id) == NodeKind::Attribute {
             return Vec::new();
         }
-        let Some(parent) = self.doc.parent(id) else {
+        let Some(parent) = self.parent(id) else {
             return Vec::new();
         };
         let target = self.canonical_text(id).unwrap_or(id);
@@ -1014,7 +1028,7 @@ impl<'d, 'g> TreeView<'d, 'g> {
         if self.doc.kind(id) == NodeKind::Attribute {
             return Vec::new();
         }
-        let Some(parent) = self.doc.parent(id) else {
+        let Some(parent) = self.parent(id) else {
             return Vec::new();
         };
         let target = self.canonical_text(id).unwrap_or(id);
@@ -1087,8 +1101,13 @@ struct Created<'g> {
     first: OnceCell<Box<Chunk<'g>>>,
 }
 
+struct CreatedDoc<'g> {
+    doc: Document<'g>,
+    fragment: bool,
+}
+
 struct Chunk<'g> {
-    docs: Vec<OnceCell<Document<'g>>>,
+    docs: Vec<OnceCell<CreatedDoc<'g>>>,
     next: OnceCell<Box<Chunk<'g>>>,
 }
 
@@ -1105,7 +1124,7 @@ impl<'g> Created<'g> {
         &self,
         mut index: usize,
         grow: bool,
-    ) -> Option<&OnceCell<Document<'g>>> {
+    ) -> Option<&OnceCell<CreatedDoc<'g>>> {
         let mut size = FIRST_CHUNK;
         let mut slot = &self.first;
         loop {
@@ -1217,7 +1236,9 @@ impl<'d, 'g> DocSet<'d, 'g> {
     /// ```
     pub fn get_doc(&self, id: DocId) -> Option<&Document<'g>> {
         match id.0.checked_sub(CREATED_BASE) {
-            Some(index) => self.created.cell(index as usize, false)?.get(),
+            Some(index) => {
+                Some(&self.created.cell(index as usize, false)?.get()?.doc)
+            }
             None => self.docs.get(id.0 as usize).map(DocEntry::as_doc),
         }
     }
@@ -1298,10 +1319,19 @@ impl<'d, 'g> DocSet<'d, 'g> {
     /// # Ok::<(), exi::Error>(())
     /// ```
     pub fn add_created(&self, doc: Document<'g>) -> DocId {
+        self.store_created(doc, false)
+    }
+
+    #[cfg(feature = "xml")]
+    pub(crate) fn add_fragment(&self, doc: Document<'g>) -> DocId {
+        self.store_created(doc, true)
+    }
+
+    fn store_created(&self, doc: Document<'g>, fragment: bool) -> DocId {
         let index = self.created.len.get();
         self.created.len.set(index + 1);
         let cell = self.created.cell(index, true).unwrap();
-        let _ = cell.set(doc);
+        let _ = cell.set(CreatedDoc { doc, fragment });
         DocId(CREATED_BASE + index as u32)
     }
 
@@ -1319,6 +1349,14 @@ impl<'d, 'g> DocSet<'d, 'g> {
     /// # Ok::<(), exi::Error>(())
     /// ```
     pub fn get(&self, id: DocId) -> Option<TreeView<'_, 'g>> {
+        if let Some(index) = id.0.checked_sub(CREATED_BASE) {
+            let entry = self.created.cell(index as usize, false)?.get()?;
+            return Some(TreeView {
+                doc: &entry.doc,
+                doc_id: id,
+                fragment: entry.fragment,
+            });
+        }
         self.get_doc(id).map(|doc| TreeView::with_doc_id(doc, id))
     }
 

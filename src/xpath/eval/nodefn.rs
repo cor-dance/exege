@@ -26,9 +26,12 @@ pub(super) fn available(local: &str, n: usize) -> bool {
             n == 1
         }
         #[cfg(feature = "xml")]
-        "parse-xml" => n == 1,
-        "has-children" | "generate-id" | "path" | "node-name" => n <= 1,
-        "lang" => matches!(n, 1 | 2),
+        "parse-xml" | "parse-xml-fragment" => n == 1,
+        "nilled" | "has-children" | "generate-id" | "path" | "node-name" => {
+            n <= 1
+        }
+        "lang" | "id" | "idref" | "element-with-id" => matches!(n, 1 | 2),
+        "resolve-QName" => n == 2,
         "namespace-uri-for-prefix" => n == 2,
         "default-collation" => n == 0,
         _ => false,
@@ -47,10 +50,22 @@ pub(super) fn call(
         ("innermost" | "outermost", [nodes]) => {
             nested(nodes, local == "innermost", ctx)
         }
+        ("id" | "idref" | "element-with-id", _) => ids(local, vals, ctx),
+        ("resolve-QName", [name, el]) => resolve_qname(name, el, ctx),
         ("unordered", [seq]) => Ok(seq.clone()),
         ("default-collation", []) => {
             Ok(Sequence::from(Atomic::string(CODEPOINT)))
         }
+        ("nilled", _) => node_arg(vals, 0, ctx).and_then(|n| {
+            if let Some(Node::Dom { doc, id }) = n {
+                if ctx.view(doc)?.kind(id) == Some(XdmNodeKind::Element) {
+                    // Untyped elements have no schema nilled
+                    // annotation.
+                    return Ok(Sequence::from(Atomic::boolean(false)));
+                }
+            }
+            Ok(Sequence::empty())
+        }),
         ("has-children", _) => node_arg(vals, 0, ctx).and_then(|n| {
             let yes = match n {
                 Some(Node::Dom { doc, id }) => {
@@ -93,7 +108,9 @@ pub(super) fn call(
             Ok(Sequence::from(Atomic::boolean(found)))
         }),
         #[cfg(feature = "xml")]
-        ("parse-xml", [text]) => parse_xml(text, ctx),
+        ("parse-xml" | "parse-xml-fragment", [text]) => {
+            parse_xml(text, ctx, local == "parse-xml-fragment")
+        }
         ("in-scope-prefixes", [el]) => {
             element(el, ctx).and_then(|(doc, id)| {
                 Ok(ctx
@@ -383,11 +400,20 @@ fn node_name(
 fn parse_xml(
     text: &Sequence,
     ctx: &DynamicContext<'_, '_>,
+    fragment: bool,
 ) -> Result<Sequence> {
     if text.is_empty() {
         return Ok(Sequence::empty());
     }
-    let text = single_atomic(text, ctx)?.to_xpath_string();
+    let text = string_arg(text, ctx)?;
+    let text = if fragment {
+        let body = fragment_body(&text).ok_or_else(|| {
+            Error::new(ErrorCode::Fodc0006, "invalid XML text declaration")
+        })?;
+        format!("<fragment>{body}</fragment>")
+    } else {
+        text
+    };
     let strings = ctx.docs.strings().ok_or_else(|| {
         Error::new(ErrorCode::Fodc0006, "no string pool for new documents")
     })?;
@@ -395,6 +421,130 @@ fn parse_xml(
         Error::new(ErrorCode::Fodc0006, format!("not well-formed XML: {e}"))
     })?;
     let node = doc.document_node();
-    let id = ctx.docs.add_created(doc);
+    let id = if fragment {
+        ctx.docs.add_fragment(doc)
+    } else {
+        ctx.docs.add_created(doc)
+    };
     Ok(Sequence::from(Node::dom(id, node)))
+}
+
+// XML 1.0 §4.3.1. An external parsed entity may have a text
+// declaration. Its encoding is required and standalone is forbidden.
+#[cfg(feature = "xml")]
+fn fragment_body(text: &str) -> Option<&str> {
+    fn field<'a>(s: &'a str, key: &str) -> Option<(&'a str, &'a str)> {
+        let s = s
+            .strip_prefix(key)?
+            .trim_start_matches([' ', '\t', '\r', '\n'])
+            .strip_prefix('=')?
+            .trim_start_matches([' ', '\t', '\r', '\n']);
+        let quote = s.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+        s[1..].split_once(quote)
+    }
+    let space = [' ', '\t', '\r', '\n'];
+    let Some(decl) =
+        text.strip_prefix("<?xml").filter(|s| s.starts_with(space))
+    else {
+        return Some(text);
+    };
+    let mut rest = decl.trim_start_matches(space);
+    if rest.starts_with("version") {
+        let (version, tail) = field(rest, "version")?;
+        if !matches!(version, "1.0" | "1.1") || !tail.starts_with(space) {
+            return None;
+        }
+        rest = tail.trim_start_matches(space);
+    }
+    let (encoding, tail) = field(rest, "encoding")?;
+    if !encoding.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !encoding.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+        })
+    {
+        return None;
+    }
+    tail.trim_start_matches(space).strip_prefix("?>")
+}
+
+fn resolve_qname(
+    name: &Sequence,
+    el: &Sequence,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Sequence> {
+    let (doc, id) = element(el, ctx)?;
+    if name.is_empty() {
+        return Ok(Sequence::empty());
+    }
+    let raw = string_arg(name, ctx)?;
+    let name = raw.trim_matches([' ', '\t', '\r', '\n']);
+    let prefix = name.split_once(':').map(|(p, _)| p);
+    let view = ctx.view(doc)?;
+    let namespaces = view.namespace_nodes(id);
+    let uri =
+        namespaces.iter().find(|ns| ns.prefix() == prefix).map(|ns| ns.uri());
+    if let (Some(prefix), None) = (prefix, uri) {
+        if !cast::ncname(prefix) || !cast::ncname(&name[prefix.len() + 1..]) {
+            return Err(Error::new(ErrorCode::Foca0002, "invalid QName"));
+        }
+        return Err(Error::new(ErrorCode::Fons0004, "unbound prefix"));
+    }
+    cast::qname(name, Some(uri.unwrap_or("")), ctx).map(Sequence::from)
+}
+
+fn ids(
+    local: &str,
+    vals: &[Sequence],
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Sequence> {
+    let node = node_arg(vals, 1, ctx)?
+        .ok_or_else(|| Error::new(ErrorCode::Xpty0004, "expected node"))?;
+    let doc = node.doc_id();
+    let view = ctx.view(doc)?;
+    let mut root = match node {
+        Node::Dom { id, .. } => id,
+        Node::Namespace(ns) => ns.parent(),
+    };
+    while let Some(p) = view.parent(root) {
+        root = p;
+    }
+    if view.kind(root) != Some(XdmNodeKind::Document) {
+        return Err(Error::new(ErrorCode::Fodc0001, "expected document root"));
+    }
+    let mut wanted = BTreeSet::new();
+    for atom in ctx.docs.atomize_sequence(&vals[0], ctx.atomization)? {
+        let raw = match atom {
+            Atomic::String(s)
+            | Atomic::UntypedAtomic(s)
+            | Atomic::AnyUri(s) => s,
+            _ => {
+                return Err(Error::new(
+                    ErrorCode::Xpty0004,
+                    "expected a string ID",
+                ));
+            }
+        };
+        for key in raw.split_ascii_whitespace().filter(|s| cast::ncname(s)) {
+            wanted.insert(key.to_string());
+        }
+    }
+    // Untyped documents expose xml:id, but no schema IDREF annotations.
+    let mut out = Sequence::empty();
+    if local == "idref" || wanted.is_empty() {
+        return Ok(out);
+    }
+    for id in view.descendants(root) {
+        if view.kind(id) == Some(XdmNodeKind::Element) {
+            if let Some(value) = view.document().attribute(id, (XML_NS, "id"))
+            {
+                if wanted.remove(value.trim()) {
+                    out.push(Item::from(Node::dom(doc, id)));
+                    if wanted.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
 }

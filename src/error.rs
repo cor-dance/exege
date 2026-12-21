@@ -39,6 +39,8 @@ pub enum ErrorCode {
     Forg0002,
     /// `err:FONS0005`: base URI not defined in the static context.
     Fons0005,
+    /// `err:FONS0004`: no namespace bound to prefix.
+    Fons0004,
     /// `err:FOER0000`: unidentified error raised by `fn:error()`.
     Foer0000,
     /// `err:FORG0003`: `fn:zero-or-one` called with more than one item.
@@ -69,6 +71,8 @@ pub enum ErrorCode {
     Foar0002,
     /// `err:FODC0002`: error retrieving document via `fn:doc()`.
     Fodc0002,
+    /// `err:FODC0001`: root is not a document node.
+    Fodc0001,
     /// `err:FODC0005`: invalid URI for fn:doc.
     Fodc0005,
     /// `err:FODT0001`: overflow or underflow in date/time arithmetic.
@@ -148,6 +152,8 @@ pub enum ErrorCode {
     Foca0005,
     /// `err:FOCH0002`: unsupported collation.
     Foch0002,
+    /// `err:FOCH0003`: unsupported Unicode normalization form.
+    Foch0003,
     /// `err:FOCH0001`: invalid XML character.
     Foch0001,
     /// `err:XPST0003`: static syntax error.
@@ -288,6 +294,7 @@ impl ErrorCode {
             "FORG0001" => ErrorCode::Forg0001,
             "FORG0002" => ErrorCode::Forg0002,
             "FONS0005" => ErrorCode::Fons0005,
+            "FONS0004" => ErrorCode::Fons0004,
             "FORG0003" => ErrorCode::Forg0003,
             "FORG0004" => ErrorCode::Forg0004,
             "FORG0005" => ErrorCode::Forg0005,
@@ -302,6 +309,7 @@ impl ErrorCode {
             "FOAR0001" => ErrorCode::Foar0001,
             "FOAR0002" => ErrorCode::Foar0002,
             "FODC0002" => ErrorCode::Fodc0002,
+            "FODC0001" => ErrorCode::Fodc0001,
             "FODC0005" => ErrorCode::Fodc0005,
             "FODT0001" => ErrorCode::Fodt0001,
             "FODT0002" => ErrorCode::Fodt0002,
@@ -341,6 +349,7 @@ impl ErrorCode {
             "FOCA0002" => ErrorCode::Foca0002,
             "FOCA0005" => ErrorCode::Foca0005,
             "FOCH0002" => ErrorCode::Foch0002,
+            "FOCH0003" => ErrorCode::Foch0003,
             "FOCH0001" => ErrorCode::Foch0001,
             "XPST0003" => ErrorCode::Xpst0003,
             "XPST0008" => ErrorCode::Xpst0008,
@@ -413,6 +422,7 @@ impl ErrorCode {
             ErrorCode::Forg0001 => "FORG0001",
             ErrorCode::Forg0002 => "FORG0002",
             ErrorCode::Fons0005 => "FONS0005",
+            ErrorCode::Fons0004 => "FONS0004",
             ErrorCode::Forg0003 => "FORG0003",
             ErrorCode::Forg0004 => "FORG0004",
             ErrorCode::Forg0005 => "FORG0005",
@@ -427,6 +437,7 @@ impl ErrorCode {
             ErrorCode::Foar0001 => "FOAR0001",
             ErrorCode::Foar0002 => "FOAR0002",
             ErrorCode::Fodc0002 => "FODC0002",
+            ErrorCode::Fodc0001 => "FODC0001",
             ErrorCode::Fodc0005 => "FODC0005",
             ErrorCode::Fodt0001 => "FODT0001",
             ErrorCode::Fodt0002 => "FODT0002",
@@ -466,6 +477,7 @@ impl ErrorCode {
             ErrorCode::Foca0002 => "FOCA0002",
             ErrorCode::Foca0005 => "FOCA0005",
             ErrorCode::Foch0002 => "FOCH0002",
+            ErrorCode::Foch0003 => "FOCH0003",
             ErrorCode::Foch0001 => "FOCH0001",
             ErrorCode::Xpst0003 => "XPST0003",
             ErrorCode::Xpst0008 => "XPST0008",

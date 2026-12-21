@@ -82,6 +82,10 @@ pub(crate) fn available(uri: &str, local: &str, n: usize) -> bool {
         FN_NS => match local {
             #[cfg(all(feature = "std", not(target_os = "unknown")))]
             "current-date" | "current-dateTime" | "current-time" => n == 0,
+            "default-language" | "available-environment-variables" => n == 0,
+            "environment-variable" => n == 1,
+            "collection" | "uri-collection" => n <= 1,
+            "normalize-unicode" => matches!(n, 1 | 2),
             "error" => n <= 3,
             "random-number-generator" => n <= 1,
             "position" | "last" | "true" | "false" | "implicit-timezone" => {
@@ -199,4 +203,36 @@ pub(super) fn escape(local: &str, s: &str) -> Atomic {
         }
     }
     Atomic::string(&out)
+}
+
+pub(super) fn normalize_unicode(
+    vals: &[Sequence],
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Sequence> {
+    use unicode_normalization::UnicodeNormalization;
+    let input = if vals[0].is_empty() {
+        String::new()
+    } else {
+        string_arg(&vals[0], ctx)?
+    };
+    let form = match vals.get(1) {
+        Some(arg) => {
+            normalize_space(&string_arg(arg, ctx)?).to_ascii_uppercase()
+        }
+        None => "NFC".into(),
+    };
+    let text: String = match form.as_str() {
+        "" => input,
+        "NFC" => input.nfc().collect(),
+        "NFD" => input.nfd().collect(),
+        "NFKC" => input.nfkc().collect(),
+        "NFKD" => input.nfkd().collect(),
+        _ => {
+            return Err(Error::new(
+                ErrorCode::Foch0003,
+                "unsupported normalization form",
+            ));
+        }
+    };
+    Ok(Sequence::from(Atomic::string(&text)))
 }

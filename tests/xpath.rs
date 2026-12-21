@@ -1031,3 +1031,128 @@ fn gregorian_map_keys() {
         "1"
     );
 }
+
+#[test]
+fn named_functions_and_context_defaults() {
+    let strings = pool();
+    let doc = Document::parse_xml(&strings, b"<r a='1'/>").unwrap();
+    for expr in ["filter#1", "unparsed-text#3", "nilled#2", "xs:numeric#2"] {
+        assert_eq!(
+            evaluate(expr, &doc).unwrap_err().code(),
+            ErrorCode::Xpst0017,
+            "{expr}"
+        );
+    }
+    for (expr, expected) in [
+        ("nilled(/r)", "false"),
+        ("empty(nilled(/r/@a))", "true"),
+        ("empty(nilled())", "true"),
+        ("default-language()", "en"),
+        ("empty(available-environment-variables())", "true"),
+        ("empty(environment-variable('PATH'))", "true"),
+        ("xs:numeric('2.5') instance of xs:double", "true"),
+        ("xs:numeric(3) instance of xs:integer", "true"),
+        ("true() cast as xs:numeric", "1"),
+        ("exists(function-lookup(xs:QName('fn:nilled'),1))", "true"),
+    ] {
+        assert_eq!(eval_str(expr, &doc), expected, "{expr}");
+    }
+}
+
+#[test]
+fn filter_predicate_contract() {
+    let strings = pool();
+    let doc = Document::parse_xml(&strings, b"<r/>").unwrap();
+    assert_eq!(
+        eval_str("filter((10,20,30),function($v,$p){$p = 2})", &doc),
+        "20"
+    );
+    assert_eq!(
+        eval_str(
+            "filter(1 to 3,function($i){if ($i eq 2) then () else true()})",
+            &doc
+        ),
+        "1,3"
+    );
+    for expr in [
+        "filter(1,string#1)",
+        "filter(1,function($i){0})",
+        "filter(1,function($i){(true(),false())})",
+    ] {
+        assert_eq!(
+            evaluate(expr, &doc).unwrap_err().code(),
+            ErrorCode::Xpty0004,
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn unicode_ids_and_qualified_names() {
+    let strings = pool();
+    let doc = Document::parse_xml(&strings, br#"<r xmlns:p="urn:p"><a xml:id="first"/><b xml:id="second" id="other"/></r>"#).unwrap();
+    for (expr, expected) in [
+        ("normalize-unicode('Å')", "Å"),
+        ("normalize-unicode('Å','nfd')", "A\u{30a}"),
+        ("normalize-unicode('①','NFKC')", "1"),
+        ("normalize-unicode('①','')", "①"),
+        ("id('second first second') ! name()", "a,b"),
+        ("empty(id('other'))", "true"),
+        ("name(element-with-id('second',/r/a))", "b"),
+        ("empty(idref('first'))", "true"),
+        ("namespace-uri-from-QName(resolve-QName('p:a', /r/a))", "urn:p"),
+        ("xs:IDREFS('first second')", "first,second"),
+        ("xs:NMTOKENS('p:abc 12')", "p:abc,12"),
+    ] {
+        assert_eq!(eval_str(expr, &doc), expected, "{expr}");
+    }
+    for (expr, code) in [
+        ("normalize-unicode('abc','xyz')", "FOCH0003"),
+        ("normalize-unicode(1)", "XPTY0004"),
+        ("resolve-QName('bad:x',/r)", "FONS0004"),
+        ("resolve-QName('1:a',/r)", "FOCA0002"),
+        ("xs:IDREFS('')", "FORG0001"),
+        ("collection()", "FODC0002"),
+    ] {
+        assert_eq!(
+            evaluate(expr, &doc).unwrap_err().code().as_str(),
+            code,
+            "{expr}"
+        );
+    }
+}
+
+#[cfg(feature = "xml")]
+#[test]
+fn xml_fragment_document_axes() {
+    let strings = pool();
+    let doc = Document::parse_xml(&strings, b"<r/>").unwrap();
+    for (expr, expected) in [
+        ("count(parse-xml-fragment('a<x/>b<y/>')/node())", "4"),
+        ("parse-xml-fragment('<x/><y/>')/* ! name()", "x,y"),
+        (
+            "parse-xml-fragment('<x/>')/x/.. instance of document-node()",
+            "true",
+        ),
+        ("count(parse-xml-fragment('<x><y/></x>')//y/ancestor::*)", "1"),
+        ("string(parse-xml-fragment(' a<b>b</b>c '))", " abc "),
+        ("empty(parse-xml-fragment('')/node())", "true"),
+        ("serialize(parse-xml-fragment('<x/>abc<y/>'))", "<x/>abc<y/>"),
+        ("string(parse-xml-fragment('<?xml encoding=\"UTF-8\"?>ok'))", "ok"),
+    ] {
+        assert_eq!(eval_str(expr, &doc), expected, "{expr}");
+    }
+    for text in [
+        "<x>",
+        "<?xml version=\"1.0\"?>",
+        "<?xml encoding=\"UTF-8\" standalone=\"no\"?>",
+        "</fragment><fragment>",
+    ] {
+        let expr = format!("parse-xml-fragment('{text}')");
+        assert_eq!(
+            evaluate(&expr, &doc).unwrap_err().code(),
+            ErrorCode::Fodc0006,
+            "{expr}"
+        );
+    }
+}

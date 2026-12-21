@@ -257,12 +257,13 @@ pub(super) fn convert(
             };
             Atomic::Decimal(DecimalValue::parse(&s)?)
         }
-        "double" | "float" => {
+        "numeric" if atom.atomic_type().is_numeric() => atom,
+        "numeric" | "double" | "float" => {
             let f = match atom {
                 Atomic::Boolean(b) => u8::from(b) as f64,
                 _ => atom.to_f64()?,
             };
-            if local == "double" {
+            if local != "float" {
                 Atomic::double(f)
             } else {
                 Atomic::float(f as f32)
@@ -306,6 +307,10 @@ pub(super) fn constructor(local: &str) -> bool {
                 | "nonNegativeInteger"
                 | "nonPositiveInteger"
                 | "decimal"
+                | "numeric"
+                | "IDREFS"
+                | "NMTOKENS"
+                | "ENTITIES"
                 | "double"
                 | "float"
                 | "boolean"

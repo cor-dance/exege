@@ -48,6 +48,7 @@ pub(crate) use functions::available as function_available;
 pub(crate) use uri::resolve_ref;
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
@@ -464,6 +465,7 @@ pub struct DynamicContext<'d, 'g> {
     max_call_depth: usize,
     max_sequence_len: usize,
     regex_groups: Vec<Option<Box<str>>>,
+    environment: Option<Rc<BTreeMap<String, String>>>,
     text: Option<Rc<dyn TextResolver + 'd>>,
 }
 
@@ -494,6 +496,7 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
             max_sequence_len: DEFAULT_MAX_SEQUENCE_LEN,
             regex_groups: Vec::new(),
+            environment: None,
             text: None,
         }
     }
@@ -531,6 +534,7 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
             max_sequence_len: DEFAULT_MAX_SEQUENCE_LEN,
             regex_groups: Vec::new(),
+            environment: None,
             text: None,
         }
     }
@@ -718,6 +722,28 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
     /// ```
     pub fn with_max_call_depth(mut self, max: usize) -> Self {
         self.max_call_depth = max;
+        self
+    }
+
+    /// Exposes a name and value to the XPath environment functions.
+    /// The default environment is empty, even with `std`.
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, DocSet, Sequence};
+    /// use exege::xpath::{DynamicContext, parse};
+    /// let ctx = DynamicContext::new(DocSet::new())
+    ///     .with_environment_variable("LANG", "en");
+    /// let lang = parse("environment-variable('LANG')")?.evaluate(&ctx)?;
+    /// assert_eq!(lang, Sequence::from(Atomic::string("en")));
+    /// # Ok::<(), exege::Error>(())
+    /// ```
+    pub fn with_environment_variable(
+        mut self,
+        name: &str,
+        value: &str,
+    ) -> Self {
+        Rc::make_mut(self.environment.get_or_insert_with(Rc::default))
+            .insert(name.into(), value.into());
         self
     }
 
@@ -1201,6 +1227,16 @@ fn eval_expr<'g>(
         }
         Expr::NamedFunctionRef { name, arity } => {
             let qn = ctx.static_ctx.resolve_function_name(name)?;
+            let q = qn.as_name();
+            // Host functions are resolved by the host on invocation.
+            if (host.is_none() || matches!(q.uri(), XS_NS | MAP_NS | ARRAY_NS))
+                && !functions::available(q.uri(), q.local_name(), *arity)
+            {
+                return Err(Error::new(
+                    ErrorCode::Xpst0017,
+                    format!("unknown function {}#{}", q.local_name(), arity),
+                ));
+            }
             Ok(functions::named(qn, *arity, ctx))
         }
         Expr::InlineFunction { params, ret, body } => {
@@ -2841,6 +2877,33 @@ fn eval_resolved_call<'g>(
                 .unwrap_or_default();
             Ok(Sequence::from(Atomic::string(&normalize_space(&s))))
         }
+        ("default-language", []) => Ok(Sequence::from(Atomic::string("en"))),
+        ("available-environment-variables", []) => Ok(ctx
+            .environment
+            .iter()
+            .flat_map(|env| env.keys())
+            .map(|key| Item::from(Atomic::string(key)))
+            .collect()),
+        ("environment-variable", [key]) => {
+            let name = string_arg(key, ctx)?;
+            Ok(ctx
+                .environment
+                .as_ref()
+                .and_then(|env| env.get(&name))
+                .map(|value| Sequence::from(Atomic::string(value)))
+                .unwrap_or_default())
+        }
+        ("normalize-unicode", [_] | [_, _]) => {
+            functions::normalize_unicode(vals, ctx)
+        }
+        ("collection" | "uri-collection", [] | [_]) => {
+            if let Some(uri) = vals.first().filter(|arg| !arg.is_empty()) {
+                string_arg(uri, ctx)?;
+            }
+            host.and_then(|h| h.call(qn, vals, ctx)).unwrap_or_else(|| {
+                Err(Error::new(ErrorCode::Fodc0002, "collection unavailable"))
+            })
+        }
         ("function-lookup", [name, arity]) => {
             functions::lookup(name, arity, ctx)
         }
@@ -3264,16 +3327,37 @@ fn eval_resolved_call<'g>(
         }
         ("filter", [seq, pred]) => {
             let fitem = single_item(pred)?;
+            let arity = item_function_arity(fitem)?;
+            if arity > 2 {
+                return Err(Error::new(
+                    ErrorCode::Xpty0004,
+                    "filter predicate takes at most two arguments",
+                ));
+            }
             let mut out = Sequence::empty();
-            for item in seq.iter() {
-                let res = eval_call_item(
-                    fitem,
-                    &[Sequence::one(item.clone())],
-                    ctx,
-                    host,
-                )?;
-                if res.effective_boolean_value()? {
-                    out.push(item.clone());
+            for (index, item) in seq.iter().enumerate() {
+                let args = [
+                    Sequence::one(item.clone()),
+                    Sequence::from(Atomic::integer(index as i64 + 1)),
+                ];
+                let res = eval_call_item(fitem, &args[..arity], ctx, host)?;
+                if res.is_empty() {
+                    continue;
+                }
+                match single_atomic(&res, ctx)? {
+                    Atomic::Boolean(true) => out.push(item.clone()),
+                    Atomic::Boolean(false) => (),
+                    Atomic::UntypedAtomic(s) => {
+                        if parse_bool(&s)? {
+                            out.push(item.clone());
+                        }
+                    }
+                    _ => {
+                        return Err(Error::new(
+                            ErrorCode::Xpty0004,
+                            "filter predicate must return xs:boolean?",
+                        ));
+                    }
                 }
             }
             Ok(out)
@@ -4032,6 +4116,26 @@ fn eval_xs_cast(
     if vals[0].is_empty() {
         return Ok(Sequence::empty());
     }
+    if matches!(local, "IDREFS" | "NMTOKENS" | "ENTITIES") {
+        let text = string_arg(&vals[0], ctx)?;
+        let member = match local {
+            "IDREFS" => "IDREF",
+            "NMTOKENS" => "NMTOKEN",
+            _ => "ENTITY",
+        };
+        let mut seq = Sequence::empty();
+        for word in text.split_ascii_whitespace() {
+            seq.push(Item::from(cast::convert(
+                Atomic::string(word),
+                member,
+                ctx,
+            )?));
+        }
+        if seq.is_empty() {
+            return Err(Error::new(ErrorCode::Forg0001, "empty list value"));
+        }
+        return Ok(seq);
+    }
     let atom = single_atomic(&vals[0], ctx)?;
     cast::convert(atom, local, ctx).map(Sequence::from)
 }
@@ -4267,6 +4371,15 @@ fn eval_temporal_arith(
             numeric::arith(BinaryOp::Div, &units(a)?, &units(b)?).map(Some)
         }
         _ => Ok(None),
+    }
+}
+
+fn string_arg(seq: &Sequence, ctx: &DynamicContext<'_, '_>) -> Result<String> {
+    match single_atomic(seq, ctx)? {
+        Atomic::String(s) | Atomic::UntypedAtomic(s) | Atomic::AnyUri(s) => {
+            Ok(s.into())
+        }
+        _ => Err(Error::new(ErrorCode::Xpty0004, "expected a string")),
     }
 }
 

@@ -302,10 +302,16 @@ fn check(
             };
             let Some(parts) = seq
                 .iter()
-                .map(|item| item.as_atomic().map(Atomic::to_xpath_string))
+                .map(|item| match item {
+                    Item::Atomic(a) => Some(a.to_xpath_string()),
+                    Item::Node(node) => {
+                        ctx.docs().get(node.doc_id())?.node_string_value(node)
+                    }
+                    _ => None,
+                })
                 .collect::<Option<Vec<_>>>()
             else {
-                return Skip("non-atomic string value".into());
+                return Skip("unsupported string value".into());
             };
             let value = parts.join(" ");
             let normalize = doc
@@ -536,6 +542,7 @@ fn catalog_cases() {
     <test-case><dependency type="spec" value="XQ31"/><test>1</test></test-case>
     <test-case><environment ref="j"/><test>json-to-xml('[1]')/j:array</test>
     <result><assert-xml><![CDATA[<array xmlns="http://www.w3.org/2005/xpath-functions"><number>1</number></array>]]></assert-xml></result></test-case>
+    <test-case><test>json-to-xml('[1]')/*/*</test><result><assert-string-value>1</assert-string-value></result></test-case>
     <test-case><environment ref="missing"/><test>1</test></test-case>
     </test-set>"#;
     let doc = Document::parse_xml(&strings, xml).unwrap();
@@ -548,7 +555,7 @@ fn catalog_cases() {
     assert!(
         matches!(
             results.as_slice(),
-            [Pass, Pass, Fail(_), Skip(_), Pass, Skip(_)]
+            [Pass, Pass, Fail(_), Skip(_), Pass, Pass, Skip(_)]
         ),
         "{results:?}"
     );

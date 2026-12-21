@@ -18,6 +18,7 @@ include = [
 crate-type = ["rlib"]
 
 [dependencies]
+unicode-normalization = { version = "0.1.26", default-features = false }
 exi = { version = "0.1.0", path = "../exi", default-features = false, features = ["dom"] }
 
 [dev-dependencies]
