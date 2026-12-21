@@ -451,3 +451,24 @@ fn function_items_and_owned_docs() {
     assert_eq!(set.get_doc(id).unwrap().root(), Some(root));
     assert!(set.get_doc(DocId(99)).is_none());
 }
+
+#[test]
+fn sequence_clones_share_until_written() {
+    let item = |n| Item::from(Atomic::integer(n));
+    let original = Sequence::from_items([item(1), item(2)]);
+    let mut copy = original.clone();
+    assert!(core::ptr::eq(original.get(0).unwrap(), copy.get(0).unwrap()));
+    copy.push(item(3));
+    assert_eq!(copy, Sequence::from_items([item(1), item(2), item(3)]));
+    assert_eq!(original.len(), 2);
+
+    let twice = original.clone().concat(original.clone());
+    assert_eq!(
+        twice,
+        Sequence::from_items([item(1), item(2), item(1), item(2)])
+    );
+    let prefixed = Sequence::one(item(0)).concat(original.clone());
+    assert_eq!(prefixed, Sequence::from_items([item(0), item(1), item(2)]));
+    assert!(original.clone().into_iter().eq([item(1), item(2)]));
+    assert!(original.into_iter().eq([item(1), item(2)]));
+}

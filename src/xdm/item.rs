@@ -800,10 +800,13 @@ enum Repr {
     #[default]
     Empty,
     One(Item),
-    Many(Vec<Item>),
+    Many(Rc<Vec<Item>>),
 }
 
 /// An ordered, flat sequence of zero or more XDM 4.0 [`Item`]s.
+///
+/// Clones share multi-item storage until a write. Empty sequences
+/// and singletons stay inline.
 ///
 /// ```
 /// use exege::xdm::{Atomic, Item, Sequence};
@@ -928,10 +931,10 @@ impl Sequence {
         match core::mem::take(&mut self.repr) {
             Repr::Empty => self.repr = Repr::One(item),
             Repr::One(first) => {
-                self.repr = Repr::Many(alloc::vec![first, item]);
+                self.repr = Repr::Many(Rc::new(alloc::vec![first, item]));
             }
             Repr::Many(mut v) => {
-                v.push(item);
+                Rc::make_mut(&mut v).push(item);
                 self.repr = Repr::Many(v);
             }
         }
@@ -955,11 +958,15 @@ impl Sequence {
             Repr::Many(mut items) => match self.repr {
                 Repr::Empty => Sequence { repr: Repr::Many(items) },
                 Repr::One(first) => {
-                    items.insert(0, first);
+                    Rc::make_mut(&mut items).insert(0, first);
                     Sequence { repr: Repr::Many(items) }
                 }
                 Repr::Many(mut v) => {
-                    v.append(&mut items);
+                    let dst = Rc::make_mut(&mut v);
+                    match Rc::try_unwrap(items) {
+                        Ok(items) => dst.extend(items),
+                        Err(shared) => dst.extend_from_slice(&shared),
+                    }
                     Sequence { repr: Repr::Many(v) }
                 }
             },
@@ -1066,7 +1073,7 @@ impl IntoIterator for Sequence {
         match self.repr {
             Repr::Empty => Vec::new().into_iter(),
             Repr::One(item) => alloc::vec![item].into_iter(),
-            Repr::Many(v) => v.into_iter(),
+            Repr::Many(v) => Rc::unwrap_or_clone(v).into_iter(),
         }
     }
 }
