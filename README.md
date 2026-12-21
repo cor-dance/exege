@@ -105,6 +105,18 @@ cargo build --lib --no-default-features            # no_std + alloc crate
 cargo doc --all-features --no-deps                 # documentation
 ```
 
+## XPath benchmarks
+
+Run `cargo bench --bench xpath` for all cases or pass words to select
+a subset, for example `cargo bench --bench xpath -- union 2048`.
+
+The harness parses the documents and expressions once and checks each
+result count before timing evaluation. It warms up each case and reports
+the median of ten samples of at least 100 ms each. Spread is the percentage
+by which the slowest sample exceeds the fastest. Each run replaces
+`target/bench/xpath.csv`. Save a copy before changing revisions and use
+the same Rust toolchain, `exi` checkout and machine for both runs.
+
 ## W3C XPath tests
 
 The opt-in runner reads the W3C FOTS 3.1 catalog. To run one test set
