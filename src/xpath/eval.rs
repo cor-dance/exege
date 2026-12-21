@@ -2447,6 +2447,75 @@ fn eval_quantified<'g>(
     Ok(every)
 }
 
+fn resolve_axis_name(
+    sc: &StaticContext,
+    axis: Axis,
+    q: &QNameRef,
+) -> Result<OwnedName> {
+    if axis == Axis::Attribute {
+        sc.resolve_attr_name(q)
+    } else {
+        sc.resolve_element_name(q)
+    }
+}
+
+// A simple name step needs no per-item focus. Global names belong
+// to a string pool, so refresh the ID on document changes.
+fn named_path(
+    base_seq: &Sequence,
+    axis: Axis,
+    q: &QNameRef,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Sequence> {
+    let name = resolve_axis_name(&ctx.static_ctx, axis, q)?;
+    let mut nodes = Vec::new();
+    let mut last_doc = None;
+    let mut wanted = None;
+    for item in base_seq.iter() {
+        let Item::Node(node) = item else {
+            return Err(Error::new(
+                ErrorCode::Xpty0019,
+                "path step input contains a non-node item",
+            ));
+        };
+        let Node::Dom { doc, id } = node else { continue };
+        let view = ctx.view(*doc)?;
+        let d = view.document();
+        if !matches!(
+            view.kind(*id),
+            Some(XdmNodeKind::Element | XdmNodeKind::Document)
+        ) {
+            continue;
+        }
+        if axis == Axis::Attribute {
+            if let Some(attr) = d.attribute_node(*id, name.as_name()) {
+                nodes.push(Node::dom(*doc, attr));
+            }
+            continue;
+        }
+        if last_doc != Some(*doc) {
+            let n = name.as_name();
+            wanted = view.lookup_name(n.uri(), n.local_name());
+            last_doc = Some(*doc);
+        }
+        if let Some(gid) = wanted {
+            let first = d.first_element_child(view.child_container(*id));
+            for child in
+                core::iter::successors(first, |&n| d.next_element_sibling(n))
+            {
+                if view.global_name(child) == Some(gid) {
+                    nodes.push(Node::dom(*doc, child));
+                }
+            }
+        }
+    }
+
+    if base_seq.len() > 1 {
+        sort_and_dedup_nodes(&mut nodes, ctx);
+    }
+    Ok(nodes.into_iter().map(Item::Node).collect())
+}
+
 fn eval_path<'g>(
     base: &Expr,
     step: &Expr,
@@ -2459,6 +2528,16 @@ fn eval_path<'g>(
     }
     let base_seq = eval_expr(base, ctx, host)?;
     let len = base_seq.len();
+    if let Expr::Step(Step {
+        axis: axis @ (Axis::Child | Axis::Attribute),
+        test: NodeTest::Name(NameTest::Name(q)),
+        predicates,
+    }) = step
+    {
+        if predicates.is_empty() {
+            return named_path(&base_seq, *axis, q, ctx);
+        }
+    }
     // A single axis step already yields unique nodes in document
     // order, except that namespace bindings use declaration order.
     if let (Some(item @ Item::Node(_)), Expr::Step(axis)) =
@@ -2517,13 +2596,76 @@ fn eval_step<'g>(
         return Err(Error::new(ErrorCode::Xpty0020, "axis requires a node"));
     };
     let view = ctx.view(node.doc_id())?;
-    let mut candidates = axis_nodes(step.axis, node, &view);
-    if step.axis.is_reverse() {
-        candidates.reverse();
-    }
-    candidates.retain(|n| {
-        match_node_test(step.axis, &step.test, n, &view, &ctx.static_ctx)
-    });
+    let sc = &ctx.static_ctx;
+    let wanted = match (&step.test, step.axis) {
+        (NodeTest::Name(NameTest::Name(q)), axis)
+            if axis != Axis::Namespace =>
+        {
+            let name = resolve_axis_name(sc, axis, q)?;
+            let n = name.as_name();
+            let Some(gid) = view.lookup_name(n.uri(), n.local_name()) else {
+                return Ok(Sequence::empty());
+            };
+            Some(gid)
+        }
+        _ => None,
+    };
+    let matches = |n: &Node| {
+        if let Some(gid) = wanted {
+            let kind = if step.axis == Axis::Attribute {
+                XdmNodeKind::Attribute
+            } else {
+                XdmNodeKind::Element
+            };
+            return n.as_dom().is_some_and(|(_, id)| {
+                view.kind(id) == Some(kind)
+                    && view.global_name(id) == Some(gid)
+            });
+        }
+        match_node_test(step.axis, &step.test, n, &view, sc)
+    };
+    let candidates = match (step.axis, node, &step.test) {
+        (
+            axis @ (Axis::FollowingSibling | Axis::PrecedingSibling),
+            Node::Dom { id, .. },
+            NodeTest::Name(_),
+        ) => {
+            if view.parent(*id).is_none()
+                || view.kind(*id) == Some(XdmNodeKind::Attribute)
+            {
+                return Ok(Sequence::empty());
+            }
+            let doc = view.document();
+            let next = |&id: &NodeId| {
+                if axis == Axis::FollowingSibling {
+                    doc.next_element_sibling(id)
+                } else {
+                    doc.prev_element_sibling(id)
+                }
+            };
+            let limit = match step.predicates.first() {
+                Some(Expr::Literal(Atomic::Integer(n)))
+                    if n.as_i64() == Some(1) =>
+                {
+                    1
+                }
+                _ => usize::MAX,
+            };
+            core::iter::successors(next(id), next)
+                .map(|id| Node::dom(view.doc_id(), id))
+                .filter(matches)
+                .take(limit)
+                .collect()
+        }
+        _ => {
+            let mut candidates = axis_nodes(step.axis, node, &view);
+            candidates.retain(matches);
+            if step.axis.is_reverse() {
+                candidates.reverse();
+            }
+            candidates
+        }
+    };
     let seq: Sequence = candidates.into_iter().map(Item::Node).collect();
     let filtered = apply_predicates(
         seq,
@@ -2802,12 +2944,7 @@ fn match_name_test(
     match nt {
         NameTest::Wildcard => true,
         NameTest::Name(q) => {
-            let resolved = if axis == Axis::Attribute {
-                sc.resolve_attr_name(q)
-            } else {
-                sc.resolve_element_name(q)
-            };
-            let Ok(name) = resolved else {
+            let Ok(name) = resolve_axis_name(sc, axis, q) else {
                 return false;
             };
             let n = name.as_name();

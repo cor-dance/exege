@@ -1737,3 +1737,47 @@ fn node_sets_merge_overlaps_in_document_order() {
     assert_eq!(eval_str("() except /r/n", &doc), "");
     assert_eq!(eval_str("(/r/n[4], /r/n[1], /r/n[4])/self::*", &doc), "1,4");
 }
+
+#[test]
+fn named_steps_and_nearest_element_siblings() {
+    let strings = pool();
+    let doc = Document::parse_xml(&strings,
+        br#"<r xmlns:p="urn:p"><p:a id="1" p:id="A"/>text<!--x--><b/><p:a id="2" p:id="B"/><p:a id="3"/></r>"#).unwrap();
+    assert_eq!(eval_str("/r/*/@Q{urn:p}id", &doc), "A,B");
+    assert_eq!(eval_str("/r/*/@id", &doc), "1,2,3");
+    assert_eq!(eval_str("descendant::Q{urn:p}a/@id", &doc), "1,2,3");
+    assert_eq!(eval_str("/r/b/preceding-sibling::*[1]/@id", &doc), "1");
+    assert_eq!(
+        eval_str("/r/b/following-sibling::Q{urn:p}a[1]/@id", &doc),
+        "2"
+    );
+    assert_eq!(eval_str("/r/b/following-sibling::*[1][@id='3']", &doc), "");
+    assert_eq!(
+        eval_str("/r/b/following-sibling::*[@id='3'][1]/@id", &doc),
+        "3"
+    );
+    assert_eq!(eval_str("/r/b/preceding-sibling::node()[1]", &doc), "x");
+    assert_eq!(eval_str("/r/*/@id/following-sibling::*[1]", &doc), "");
+    assert_eq!(eval_str("/r/*/missing", &doc), "");
+}
+
+#[test]
+fn names_are_local_to_each_document_pool() {
+    use exege::xdm::{Item, Node, Sequence};
+    let (a, b) = (pool(), pool());
+    let one = Document::parse_xml(&a, b"<r><name/></r>").unwrap();
+    let two = Document::parse_xml(&b, b"<r><other/><name/></r>").unwrap();
+    let mut docs = DocSet::new();
+    let roots = [&one, &two]
+        .into_iter()
+        .map(|doc| Item::Node(Node::dom(docs.add(doc), doc.root().unwrap())))
+        .collect::<Sequence>();
+    let mut ctx = DynamicContext::new(docs);
+    ctx.bind_var(exi::OwnedName::new("", "roots"), roots);
+    let names =
+        parse("$roots/name ! local-name()").unwrap().evaluate(&ctx).unwrap();
+    assert_eq!(names.len(), 2);
+    assert!(
+        names.iter().all(|i| i.as_atomic() == Some(&Atomic::string("name")))
+    );
+}
