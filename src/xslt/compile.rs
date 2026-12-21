@@ -23,7 +23,8 @@ use exi::dom::{Document, NodeId};
 
 use crate::xdm::{TreeView, XdmNodeKind};
 use crate::xpath::{
-    BinaryOp, DecimalFormat, Expr, NameTest, QNameRef, StaticContext, parse,
+    BinaryOp, DecimalFormat, DynamicContext, Expr, HostFunctions, NameTest,
+    QNameRef, StaticContext, parse,
 };
 use crate::xslt::avt::ValueTemplate;
 use crate::xslt::pattern::Pattern;
@@ -73,6 +74,46 @@ pub struct SortKey {
     pub descending: bool,
     pub numeric: bool,
     pub static_ctx: StaticContext,
+}
+
+/// A compiled `<xsl:accumulator>`.
+#[derive(Clone, Debug)]
+pub struct Accumulator {
+    pub name: OwnedName,
+    pub initial: Expr,
+    pub rules: Vec<AccumulatorRule>,
+    pub static_ctx: StaticContext,
+}
+
+/// A compiled `<xsl:accumulator-rule>`.
+#[derive(Clone, Debug)]
+pub struct AccumulatorRule {
+    pub pattern: Pattern,
+    /// Fires when the node is left (`phase="end"`), not entered.
+    pub end: bool,
+    pub value: Vec<Instruction>,
+    pub static_ctx: StaticContext,
+}
+
+/// A compiled `<xsl:merge-source>`.
+#[derive(Clone, Debug)]
+pub struct MergeSource {
+    pub name: Option<Box<str>>,
+    pub for_each_item: Option<Expr>,
+    pub for_each_source: Option<Expr>,
+    pub select: Expr,
+    /// Whether to sort the input first; otherwise it must be sorted.
+    pub sort: bool,
+    pub keys: Vec<MergeKey>,
+    pub static_ctx: StaticContext,
+}
+
+/// A compiled `<xsl:merge-key>`.
+#[derive(Clone, Debug)]
+pub struct MergeKey {
+    pub value: Vec<Instruction>,
+    pub descending: bool,
+    pub numeric: bool,
 }
 
 /// A variable or parameter initializer.
@@ -320,6 +361,15 @@ pub enum Instruction {
     },
     SequenceBody(Vec<Instruction>),
     OnEmpty(Vec<Instruction>),
+    /// `xsl:merge`: the action once for each group of items with equal
+    /// keys, taken from every source in key order.
+    Merge {
+        sources: Vec<MergeSource>,
+        action: Vec<Instruction>,
+    },
+    /// `xsl:on-non-empty`: output in its place only when the other
+    /// instructions of its sequence constructor give something.
+    OnNonEmpty(Vec<Instruction>),
     Sequence {
         select: Expr,
         static_ctx: StaticContext,
@@ -1118,6 +1168,7 @@ pub struct Stylesheet {
     pub(crate) space_rules: Vec<SpaceRule>,
     pub(crate) attribute_sets: Vec<AttributeSetDecl>,
     pub(crate) output: OutputProperties,
+    pub(crate) accumulators: Vec<Accumulator>,
 }
 
 struct ModuleCompiler<'r, 'g> {
@@ -1136,10 +1187,13 @@ struct ModuleCompiler<'r, 'g> {
     space_rules: Vec<SpaceRule>,
     attribute_sets: Vec<AttributeSetDecl>,
     output: OutputProperties,
+    accumulators: Vec<Accumulator>,
     /// Every module's `xsl:decimal-format` declarations so far.
     decimal_formats: Vec<NamedFormat>,
     /// Every module's `xsl:namespace-alias` declarations so far.
     aliases: Vec<Alias>,
+    /// Static parameters and variables so far, for `use-when`.
+    statics: Vec<(OwnedName, crate::xdm::Sequence)>,
 }
 
 /// A namespace alias: the stylesheet URI, and the result prefix and URI
@@ -1227,6 +1281,7 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
             decimal_formats: Rc::from(self.decimal_formats.clone()),
             aliases: Rc::from(self.aliases.clone()),
             in_iterate: false,
+            statics: Rc::from(self.statics.clone()),
             base_uri: doc.url().or(base_uri).map(Rc::from),
         };
         if root_name.uri() != XSL_NS {
@@ -1255,8 +1310,13 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                 return Ok(version.into_boxed_str());
             }
         }
+        // Without xsl:use-package, a package is read as a stylesheet.
+        let package = root_name.local_name() == "package";
         if root_name.uri() != XSL_NS
-            || !matches!(root_name.local_name(), "stylesheet" | "transform")
+            || !matches!(
+                root_name.local_name(),
+                "stylesheet" | "transform" | "package"
+            )
         {
             return Err(Error::new(
                 ErrorCode::Xtse0150,
@@ -1266,10 +1326,32 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
         let version = doc.attribute(root, "version").ok_or_else(|| {
             Error::new(ErrorCode::Xtse0010, "missing version attribute")
         })?;
+        check_booleans(root, &view)?;
+        let first_template = self.templates.len();
         let mut root_state = update_state(root, &view, &base_state, true)?;
         for child in view.children(root) {
+            let early =
+                ["decimal-format", "namespace-alias", "param", "variable"]
+                    .iter()
+                    .any(|l| is_xsl_element(child, &view, l));
+            if !early || !use_when(child, &view, &root_state)? {
+                continue;
+            }
             if is_xsl_element(child, &view, "decimal-format") {
                 self.add_decimal_format(child, &view)?;
+            }
+            if (is_xsl_element(child, &view, "param")
+                || is_xsl_element(child, &view, "variable"))
+                && doc
+                    .attribute(child, "static")
+                    .is_some_and(|v| parse_xsl_bool(&v, "static") == Ok(true))
+            {
+                let value = static_value(child, &view, &root_state)?;
+                let raw = doc.attribute(child, "name").unwrap_or_default();
+                let name = resolve_attr_qname(&raw, child, &view)?;
+                self.statics.retain(|(n, _)| *n != name);
+                self.statics.push((name, value));
+                root_state.statics = Rc::from(self.statics.clone());
             }
             if is_xsl_element(child, &view, "namespace-alias") {
                 let alias = namespace_alias(child, &view)?;
@@ -1287,7 +1369,9 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
         let mut my_precedence: Option<usize> = forced_precedence;
 
         for child in view.children(root) {
-            if view.kind(child) != Some(XdmNodeKind::Element) {
+            if view.kind(child) != Some(XdmNodeKind::Element)
+                || !use_when(child, &view, &root_state)?
+            {
                 continue;
             }
             let Some(name) = view.node_name(child) else {
@@ -1350,6 +1434,7 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                 root_state.decimal_formats =
                     Rc::from(self.decimal_formats.clone());
                 root_state.aliases = Rc::from(self.aliases.clone());
+                root_state.statics = Rc::from(self.statics.clone());
                 continue;
             }
 
@@ -1404,6 +1489,7 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                 root_state.decimal_formats =
                     Rc::from(self.decimal_formats.clone());
                 root_state.aliases = Rc::from(self.aliases.clone());
+                root_state.statics = Rc::from(self.statics.clone());
                 continue;
             }
 
@@ -1531,6 +1617,16 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                             parse_xsl_bool(&omit, "omit-xml-declaration")?;
                     }
                 }
+                "accumulator" => {
+                    let acc = compile_accumulator(child, &view, &st, &sc)?;
+                    if self.accumulators.iter().any(|a| a.name == acc.name) {
+                        return Err(Error::new(
+                            ErrorCode::Xtse3350,
+                            "two xsl:accumulator with one name",
+                        ));
+                    }
+                    self.accumulators.push(acc);
+                }
                 "attribute-set" => {
                     let doc = view.document();
                     let raw_name =
@@ -1580,11 +1676,32 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                         });
                     }
                 }
+                // Visibility does not matter without other packages.
+                "expose" => {}
                 other => {
                     return Err(Error::new(
                         ErrorCode::Xtse0010,
                         format!("unsupported top-level xsl:{other}"),
                     ));
+                }
+            }
+        }
+        // In a package, modes must be declared unless
+        // declared-modes="no" (XTSE3085).
+        let declared = doc
+            .attribute(root, "declared-modes")
+            .is_none_or(|v| parse_xsl_bool(&v, "declared-modes") != Ok(false));
+        if package && declared {
+            for t in &self.templates[first_template..] {
+                for m in &t.modes {
+                    if matches!(m, ModeName::Named(_))
+                        && !self.modes.iter().any(|(d, _)| d.matches(m))
+                    {
+                        return Err(Error::new(
+                            ErrorCode::Xtse3085,
+                            "mode is not declared with xsl:mode",
+                        ));
+                    }
                 }
             }
         }
@@ -1672,8 +1789,10 @@ impl Stylesheet {
             space_rules: Vec::new(),
             attribute_sets: Vec::new(),
             output: OutputProperties::default(),
+            accumulators: Vec::new(),
             decimal_formats: Vec::new(),
             aliases: Vec::new(),
+            statics: Vec::new(),
         };
         let version =
             compiler.compile_module(doc, opts.base_uri.as_deref(), None)?;
@@ -1689,6 +1808,7 @@ impl Stylesheet {
             space_rules: compiler.space_rules,
             attribute_sets: compiler.attribute_sets,
             output: compiler.output,
+            accumulators: compiler.accumulators,
         })
     }
 
@@ -1793,6 +1913,8 @@ struct CompileState {
     aliases: Rc<[Alias]>,
     /// Inside the body of `xsl:iterate`.
     in_iterate: bool,
+    /// Static parameters and variables so far, for `use-when`.
+    statics: Rc<[(OwnedName, crate::xdm::Sequence)]>,
     base_uri: Option<Rc<str>>,
 }
 
@@ -2232,6 +2354,9 @@ fn compile_node(
             let Some(name) = view.node_name(node) else {
                 return Ok(None);
             };
+            if !use_when(node, view, state)? {
+                return Ok(None);
+            }
             if name.uri() == XSL_NS {
                 if name.local_name() == "note" {
                     return Ok(None);
@@ -2367,6 +2492,292 @@ fn parse_qname_list(
     Ok(out)
 }
 
+/// The attributes of XSLT 4.0 instructions, besides the standard
+/// ones. Others raise XTSE0090.
+const INSTRUCTION_ATTRIBUTES: &[(&str, &[&str])] = &[
+    ("analyze-string", &["select", "regex", "flags"]),
+    ("apply-imports", &[]),
+    ("apply-templates", &["select", "mode"]),
+    ("array", &["select", "for-each", "use", "composite"]),
+    ("array-member", &["select"]),
+    (
+        "attribute",
+        &["name", "namespace", "select", "separator", "type", "validation"],
+    ),
+    ("break", &["select"]),
+    ("call-template", &["name"]),
+    ("choose", &[]),
+    ("comment", &["select"]),
+    ("context-item", &["as", "use"]),
+    (
+        "copy",
+        &[
+            "select",
+            "copy-namespaces",
+            "inherit-namespaces",
+            "use-attribute-sets",
+            "type",
+            "validation",
+        ],
+    ),
+    (
+        "copy-of",
+        &[
+            "select",
+            "copy-accumulators",
+            "copy-namespaces",
+            "type",
+            "validation",
+        ],
+    ),
+    ("document", &["validation", "type"]),
+    (
+        "element",
+        &[
+            "name",
+            "namespace",
+            "inherit-namespaces",
+            "use-attribute-sets",
+            "type",
+            "validation",
+        ],
+    ),
+    ("fallback", &[]),
+    ("for-each", &["select"]),
+    (
+        "for-each-group",
+        &[
+            "select",
+            "group-by",
+            "group-adjacent",
+            "group-starting-with",
+            "group-ending-with",
+            "split-when",
+            "composite",
+            "collation",
+        ],
+    ),
+    ("fork", &[]),
+    ("if", &["test", "then", "else"]),
+    ("iterate", &["select"]),
+    ("map", &["select", "duplicates"]),
+    ("map-entry", &["key", "select"]),
+    ("merge", &[]),
+    ("message", &["select", "terminate", "error-code"]),
+    ("namespace", &["name", "select"]),
+    ("next-iteration", &[]),
+    ("next-match", &[]),
+    (
+        "number",
+        &[
+            "value",
+            "select",
+            "level",
+            "count",
+            "from",
+            "format",
+            "lang",
+            "letter-value",
+            "ordinal",
+            "start-at",
+            "grouping-separator",
+            "grouping-size",
+        ],
+    ),
+    ("on-completion", &["select"]),
+    ("on-empty", &["select"]),
+    ("on-non-empty", &["select"]),
+    ("perform-sort", &["select"]),
+    ("processing-instruction", &["name", "select"]),
+    ("sequence", &["select", "as"]),
+    (
+        "source-document",
+        &["href", "streamable", "use-accumulators", "validation", "type"],
+    ),
+    ("text", &["select", "separator", "disable-output-escaping"]),
+    ("try", &["select", "rollback-output"]),
+    ("value-of", &["select", "separator", "disable-output-escaping"]),
+    ("variable", &["name", "select", "as", "static", "visibility"]),
+    ("where-populated", &[]),
+];
+
+/// The XSLT instructions this compiler supports, for
+/// `fn:element-available`.
+pub(crate) const XSLT_INSTRUCTIONS: &[&str] = &[
+    "analyze-string",
+    "apply-imports",
+    "apply-templates",
+    "array",
+    "array-member",
+    "attribute",
+    "break",
+    "call-template",
+    "choose",
+    "comment",
+    "copy",
+    "copy-of",
+    "document",
+    "element",
+    "fallback",
+    "for-each",
+    "for-each-group",
+    "fork",
+    "if",
+    "iterate",
+    "map",
+    "map-entry",
+    "merge",
+    "message",
+    "namespace",
+    "next-iteration",
+    "next-match",
+    "number",
+    "on-empty",
+    "on-non-empty",
+    "perform-sort",
+    "processing-instruction",
+    "result-document",
+    "select",
+    "sequence",
+    "source-document",
+    "text",
+    "try",
+    "value-of",
+    "variable",
+    "where-populated",
+];
+
+/// The functions `use-when` may call while the stylesheet is compiled.
+struct StaticHost;
+
+impl<'g> HostFunctions<'g> for StaticHost {
+    fn call(
+        &self,
+        name: &OwnedName,
+        args: &[crate::xdm::Sequence],
+        ctx: &DynamicContext<'_, 'g>,
+    ) -> Option<Result<crate::xdm::Sequence>> {
+        crate::xslt::eval::static_call(name, args, ctx, &[])
+    }
+}
+
+/// Whether `el` is compiled: its `use-when` (`xsl:use-when` on a
+/// literal result element) is true, evaluated with the element's
+/// namespaces and no context item (XSLT 4.0 §3.13.1). Stylesheet
+/// functions and static parameters are not available to it yet.
+fn use_when(
+    el: NodeId,
+    view: &TreeView<'_, '_>,
+    state: &CompileState,
+) -> Result<bool> {
+    let doc = view.document();
+    let raw = match view.node_name(el) {
+        Some(q) if q.uri() == XSL_NS => doc.attribute(el, "use-when"),
+        Some(_) => doc.attribute(el, (XSL_NS, "use-when")),
+        None => None,
+    };
+    let Some(raw) = raw else { return Ok(true) };
+    static_eval(&raw, el, view, state)?.effective_boolean_value()
+}
+
+/// Evaluates `raw` at compile time, as `use-when` and static
+/// parameters are: the element's namespaces, the static parameters so
+/// far, and no context item.
+fn static_eval(
+    raw: &str,
+    el: NodeId,
+    view: &TreeView<'_, '_>,
+    state: &CompileState,
+) -> Result<crate::xdm::Sequence> {
+    let sc = build_static_context(el, view, state);
+    let mut ctx = DynamicContext::new(
+        crate::xdm::DocSet::new().with_strings(view.document().strings()),
+    )
+    .with_static(sc);
+    for (name, value) in state.statics.iter() {
+        ctx.bind_var(name.clone(), value.clone());
+    }
+    parse(raw)?.evaluate_with_host(&ctx, &StaticHost)
+}
+
+/// The value of a static `xsl:param` or `xsl:variable`: its `select`,
+/// or the empty string without one.
+fn static_value(
+    el: NodeId,
+    view: &TreeView<'_, '_>,
+    state: &CompileState,
+) -> Result<crate::xdm::Sequence> {
+    match view.document().attribute(el, "select") {
+        Some(raw) => static_eval(&raw, el, view, state),
+        None => Ok(crate::xdm::Sequence::from(crate::xdm::Atomic::string(""))),
+    }
+}
+
+/// Whether `el` is in forwards-compatible mode: the nearest `version`
+/// (`xsl:version` on a literal result element) is above 4.0, and
+/// unknown attributes are then ignored.
+fn forwards_compatible(el: NodeId, view: &TreeView<'_, '_>) -> bool {
+    let doc = view.document();
+    let mut cur = Some(el);
+    while let Some(n) = cur {
+        let version = match view.node_name(n) {
+            Some(q) if q.uri() == XSL_NS => doc.attribute(n, "version"),
+            Some(_) => doc.attribute(n, (XSL_NS, "version")),
+            None => None,
+        };
+        if let Some(v) = version {
+            return v.trim().parse::<f64>().is_ok_and(|v| v > 4.0);
+        }
+        cur = view.parent(n);
+    }
+    false
+}
+
+/// Checks the yes/no attributes of every XSLT element under `el`
+/// (XTSE0020). Value templates and forwards-compatible parts are left
+/// alone.
+fn check_booleans(el: NodeId, view: &TreeView<'_, '_>) -> Result<()> {
+    const BOOLEANS: &[&str] = &[
+        "composite",
+        "copy-namespaces",
+        "disable-output-escaping",
+        "inherit-namespaces",
+        "override",
+        "override-extension-function",
+        "required",
+        "sort-before-merge",
+        "stable",
+        "static",
+        "streamable",
+        "tunnel",
+    ];
+    let mut pending = vec![el];
+    while let Some(n) = pending.pop() {
+        for c in view.children(n) {
+            if view.kind(c) == Some(XdmNodeKind::Element) {
+                pending.push(c);
+            }
+        }
+        if !view.node_name(n).is_some_and(|q| q.uri() == XSL_NS)
+            || forwards_compatible(n, view)
+        {
+            continue;
+        }
+        for attr in view.attributes(n) {
+            let Some(name) = view.node_name(attr) else { continue };
+            if !name.uri().is_empty() || !BOOLEANS.contains(&name.local_name())
+            {
+                continue;
+            }
+            let value = view.string_value(attr);
+            if !value.contains('{') {
+                parse_xsl_bool(&value, name.local_name())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_attributes(
     el: NodeId,
     view: &TreeView<'_, '_>,
@@ -2406,6 +2817,196 @@ fn check_attributes(
         ));
     }
     Ok(())
+}
+
+/// Reads `xsl:accumulator`: a name, `initial-value`, and one or more
+/// `xsl:accumulator-rule`.
+fn compile_accumulator(
+    el: NodeId,
+    view: &TreeView<'_, '_>,
+    state: &CompileState,
+    sc: &StaticContext,
+) -> Result<Accumulator> {
+    let doc = view.document();
+    let missing = |what: &str| {
+        Error::new(
+            ErrorCode::Xtse0010,
+            format!("xsl:accumulator missing '{what}'"),
+        )
+    };
+    let raw = doc.attribute(el, "name").ok_or_else(|| missing("name"))?;
+    let name = resolve_attr_qname(&raw, el, view)?;
+    let initial = doc
+        .attribute(el, "initial-value")
+        .ok_or_else(|| missing("initial-value"))?;
+    let mut rules = Vec::new();
+    for child in view.children(el) {
+        if view.kind(child) != Some(XdmNodeKind::Element) {
+            continue;
+        }
+        if !is_xsl_element(child, view, "accumulator-rule") {
+            return Err(Error::new(
+                ErrorCode::Xtse0010,
+                "xsl:accumulator holds only xsl:accumulator-rule",
+            ));
+        }
+        let rst = update_state(child, view, state, true)?;
+        let rsc = build_static_context(child, view, &rst);
+        let pattern =
+            doc.attribute(child, "match").ok_or_else(|| missing("match"))?;
+        let end = match doc.attribute(child, "phase").as_deref().map(str::trim)
+        {
+            None | Some("start") => false,
+            Some("end") => true,
+            Some(other) => {
+                return Err(Error::new(
+                    ErrorCode::Xtse0020,
+                    format!("invalid phase {other:?}"),
+                ));
+            }
+        };
+        rules.push(AccumulatorRule {
+            pattern: Pattern::parse(&pattern)?,
+            end,
+            value: compile_branch(child, "select", view, &rst, &rsc)?,
+            static_ctx: rsc,
+        });
+    }
+    if rules.is_empty() {
+        return Err(missing("xsl:accumulator-rule"));
+    }
+    Ok(Accumulator {
+        name,
+        initial: parse(&initial)?,
+        rules,
+        static_ctx: sc.clone(),
+    })
+}
+
+/// Reads `xsl:merge`: one or more `xsl:merge-source`, each with one or
+/// more `xsl:merge-key`, then `xsl:merge-action`. The sources' keys
+/// must agree in number (XTSE2200).
+fn compile_merge(
+    el: NodeId,
+    view: &TreeView<'_, '_>,
+    state: &CompileState,
+) -> Result<Instruction> {
+    let doc = view.document();
+    let misplaced = |what: &str| {
+        Error::new(
+            ErrorCode::Xtse0010,
+            format!("misplaced {what} in xsl:merge"),
+        )
+    };
+    let mut sources: Vec<MergeSource> = Vec::new();
+    let mut action = None;
+    for child in view.children(el) {
+        match view.kind(child) {
+            Some(XdmNodeKind::Element) => {}
+            Some(XdmNodeKind::Text)
+                if view.string_value(child).trim().is_empty() =>
+            {
+                continue;
+            }
+            Some(XdmNodeKind::Text) => return Err(misplaced("text")),
+            _ => continue,
+        }
+        let st = update_state(child, view, state, true)?;
+        let sc = build_static_context(child, view, &st);
+        if is_xsl_element(child, view, "merge-source") {
+            if action.is_some() {
+                return Err(misplaced("xsl:merge-source"));
+            }
+            let expr = |name: &str| -> Result<Option<Expr>> {
+                doc.attribute(child, name).map(|s| parse(&s)).transpose()
+            };
+            let (for_each_item, for_each_source) =
+                (expr("for-each-item")?, expr("for-each-source")?);
+            if for_each_item.is_some() && for_each_source.is_some() {
+                return Err(Error::new(
+                    ErrorCode::Xtse3195,
+                    "both for-each-item and for-each-source",
+                ));
+            }
+            let name: Option<Box<str>> =
+                doc.attribute(child, "name").map(|n| n.trim().into());
+            if name.is_some() && sources.iter().any(|s| s.name == name) {
+                return Err(Error::new(
+                    ErrorCode::Xtse3190,
+                    "two xsl:merge-source with one name",
+                ));
+            }
+            let mut keys = Vec::new();
+            for k in view.children(child) {
+                if view.kind(k) != Some(XdmNodeKind::Element) {
+                    continue;
+                }
+                if !is_xsl_element(k, view, "merge-key") {
+                    return Err(misplaced("element in xsl:merge-source"));
+                }
+                let kst = update_state(k, view, &st, true)?;
+                let ksc = build_static_context(k, view, &kst);
+                let attr = |n: &str| {
+                    doc.attribute(k, n).map(|v| v.trim().to_string())
+                };
+                keys.push(MergeKey {
+                    value: compile_branch(k, "select", view, &kst, &ksc)
+                        .map_err(|e| {
+                            Error::new(
+                                ErrorCode::Xtse3200,
+                                e.detail().to_string(),
+                            )
+                        })?,
+                    descending: attr("order").as_deref() == Some("descending"),
+                    numeric: attr("data-type").as_deref() == Some("number"),
+                });
+            }
+            if keys.is_empty() {
+                return Err(misplaced(
+                    "xsl:merge-source without xsl:merge-key",
+                ));
+            }
+            sources.push(MergeSource {
+                name,
+                for_each_item,
+                for_each_source,
+                select: expr("select")?.ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Xtse0010,
+                        "xsl:merge-source missing 'select'",
+                    )
+                })?,
+                sort: matches!(
+                    doc.attribute(child, "sort-before-merge")
+                        .as_deref()
+                        .map(str::trim),
+                    Some("yes" | "true" | "1")
+                ),
+                keys,
+                static_ctx: sc,
+            });
+        } else if is_xsl_element(child, view, "merge-action") {
+            if action.is_some() || sources.is_empty() {
+                return Err(misplaced("xsl:merge-action"));
+            }
+            action = Some(compile_body(child, view, &st)?);
+        } else if is_xsl_element(child, view, "fallback") {
+            continue;
+        } else {
+            return Err(misplaced("element"));
+        }
+    }
+    let Some(action) = action else {
+        return Err(misplaced("xsl:merge without xsl:merge-action"));
+    };
+    let n = sources[0].keys.len();
+    if sources.iter().any(|s| s.keys.len() != n) {
+        return Err(Error::new(
+            ErrorCode::Xtse2200,
+            "merge sources have different numbers of keys",
+        ));
+    }
+    Ok(Instruction::Merge { sources, action })
 }
 
 /// Reads `xsl:namespace-alias`. `#default` names the default
@@ -2481,6 +3082,13 @@ fn compile_xsl_instr(
     parent_state: &CompileState,
 ) -> Result<Option<Instruction>> {
     let doc = view.document();
+    if let Some((_, allowed)) =
+        INSTRUCTION_ATTRIBUTES.iter().find(|(name, _)| *name == local)
+    {
+        if !forwards_compatible(el, view) {
+            check_attributes(el, view, allowed)?;
+        }
+    }
     let state = update_state(el, view, parent_state, true)?;
     let sc = build_static_context(el, view, &state);
 
@@ -2836,6 +3444,10 @@ fn compile_xsl_instr(
             };
             Instruction::OnEmpty(body)
         }
+        "merge" => compile_merge(el, view, &state)?,
+        "on-non-empty" => Instruction::OnNonEmpty(compile_branch(
+            el, "select", view, &state, &sc,
+        )?),
         "sequence" => match doc.attribute(el, "select") {
             Some(raw) => {
                 Instruction::Sequence { select: parse(&raw)?, static_ctx: sc }

@@ -36,8 +36,9 @@ use crate::xpath::{
 };
 use crate::xslt::XSL_NS;
 use crate::xslt::compile::{
-    DocumentResolver, GroupSpec, Instruction, ModeName, NumberLevel,
-    OnNoMatch, ParamDecl, SortKey, SpaceRule, Stylesheet, Template, VarValue,
+    DocumentResolver, GroupSpec, Instruction, MergeSource, ModeName,
+    NumberLevel, OnNoMatch, ParamDecl, SortKey, SpaceRule, Stylesheet,
+    Template, VarValue,
 };
 use crate::xslt::pattern::Pattern;
 use crate::{Error, ErrorCode, Result};
@@ -741,25 +742,27 @@ impl<'g> HostFunctions<'g> for XsltHost<'_, '_, 'g> {
                 _ => {}
             }
         }
-        if name.as_name().is(FN_NS, "function-available")
-            && matches!(args.len(), 1 | 2)
-        {
-            return Some(self.function_available(args, ctx));
+        if name.as_name().is(FN_NS, "current-merge-group") && args.len() <= 1 {
+            return Some(current_merge_group(args, ctx, self));
         }
-        if name.as_name().is(FN_NS, "system-property") && args.len() == 1 {
-            return Some(system_property(&args[0], ctx));
-        }
-        if name.as_name().is(FN_NS, "available-system-properties")
-            && args.is_empty()
+        if (name.as_name().is(FN_NS, "accumulator-before")
+            || name.as_name().is(FN_NS, "accumulator-after"))
+            && args.len() == 1
         {
-            return Some(Ok(SYSTEM_PROPERTIES
-                .iter()
-                .map(|(local, _)| {
-                    Item::from(Atomic::qname(
-                        OwnedName::new(XSL_NS, local).with_prefix("xsl"),
-                    ))
-                })
-                .collect()));
+            let after = name.as_name().local_name() == "accumulator-after";
+            return Some(accumulator_value(&args[0], after, ctx, self));
+        }
+        if name.as_name().is(FN_NS, "current-merge-key") && args.is_empty() {
+            return Some(merge_var("key", ctx, self).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Xtde3510,
+                    "current-merge-key() outside xsl:merge-action",
+                )
+            }));
+        }
+        if let Some(res) = static_call(name, args, ctx, &self.sheet.functions)
+        {
+            return Some(res);
         }
         // `fn:key($name, $values)`
         if name.as_name().is(FN_NS, "key") && args.len() == 2 {
@@ -934,61 +937,120 @@ const XSLT_FUNCTIONS: &[(&str, &[usize])] = &[
     ("snapshot", &[0, 1]),
     ("unparsed-entity-uri", &[1, 2]),
     ("unparsed-entity-public-id", &[1, 2]),
+    ("current-merge-group", &[0, 1]),
+    ("current-merge-key", &[0]),
+    ("accumulator-before", &[1]),
+    ("accumulator-after", &[1]),
 ];
 
-impl XsltHost<'_, '_, '_> {
-    /// `fn:function-available`: stylesheet functions, the functions of
-    /// XSLT and the built-in ones. A name that is not an EQName, or
-    /// whose prefix is not bound, raises XTDE1400.
-    fn function_available(
-        &self,
-        args: &[Sequence],
-        ctx: &DynamicContext<'_, '_>,
-    ) -> Result<Sequence> {
-        let bad = || Error::new(ErrorCode::Xtde1400, "invalid function name");
-        let raw = match args[0].first().filter(|_| args[0].len() == 1) {
-            Some(item) => ctx.item_string(item)?,
-            None => return Err(bad()),
-        };
-        let raw = raw.trim();
-        let (uri, local) = if let Some(rest) = raw.strip_prefix("Q{") {
-            rest.split_once('}').ok_or_else(bad)?
-        } else if let Some((prefix, local)) = raw.split_once(':') {
-            let uri =
-                ctx.static_context().namespace_uri(prefix).ok_or_else(bad)?;
-            (uri, local)
-        } else {
-            (FN_NS, raw)
-        };
-        let name_char =
-            |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
-        if local.is_empty()
-            || local.starts_with(|c: char| c.is_ascii_digit() || c == '-')
-            || !local.chars().all(name_char)
-        {
-            return Err(bad());
-        }
-        let arity = match args.get(1).and_then(|a| a.first()) {
-            Some(Item::Atomic(a)) => Some(a.to_f64()? as usize),
-            _ => None,
-        };
-        let fits = |n: usize| arity.is_none_or(|a| a == n);
-        let user =
-            self.sheet.functions.iter().any(|f| {
-                f.name.as_name().is(uri, local) && fits(f.params.len())
-            });
-        let xslt = uri == FN_NS
-            && XSLT_FUNCTIONS
-                .iter()
-                .any(|(l, ns)| *l == local && ns.iter().any(|&n| fits(n)));
-        let builtin = match arity {
-            Some(n) => crate::xpath::eval::function_available(uri, local, n),
-            None => (0..=16).any(|n| {
-                crate::xpath::eval::function_available(uri, local, n)
-            }),
-        };
-        Ok(Sequence::from(Atomic::boolean(user || xslt || builtin)))
+/// The XSLT functions that need no transformation, so that `use-when`
+/// can call them while the stylesheet is compiled: `system-property`,
+/// `available-system-properties`, `function-available` and
+/// `element-available`. `functions` are the stylesheet's own.
+pub(crate) fn static_call(
+    name: &OwnedName,
+    args: &[Sequence],
+    ctx: &DynamicContext<'_, '_>,
+    functions: &[crate::xslt::compile::FunctionDecl],
+) -> Option<Result<Sequence>> {
+    let name = name.as_name();
+    if name.uri() != FN_NS {
+        return None;
     }
+    Some(match (name.local_name(), args.len()) {
+        ("function-available", 1 | 2) => {
+            function_available(args, ctx, functions)
+        }
+        ("element-available", 1) => element_available(&args[0], ctx),
+        ("system-property", 1) => system_property(&args[0], ctx),
+        ("available-system-properties", 0) => Ok(SYSTEM_PROPERTIES
+            .iter()
+            .map(|(local, _)| {
+                Item::from(Atomic::qname(
+                    OwnedName::new(XSL_NS, local).with_prefix("xsl"),
+                ))
+            })
+            .collect()),
+        _ => return None,
+    })
+}
+
+/// `fn:element-available`: whether an XSLT instruction is supported. A
+/// name that is not a QName raises XTDE1440.
+fn element_available(
+    arg: &Sequence,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Sequence> {
+    let bad = || Error::new(ErrorCode::Xtde1440, "invalid element name");
+    let raw = match arg.first().filter(|_| arg.len() == 1) {
+        Some(item) => ctx.item_string(item)?,
+        None => return Err(bad()),
+    };
+    let raw = raw.trim();
+    let (uri, local) = if let Some(rest) = raw.strip_prefix("Q{") {
+        rest.split_once('}').ok_or_else(bad)?
+    } else if let Some((prefix, local)) = raw.split_once(':') {
+        (ctx.static_context().namespace_uri(prefix).ok_or_else(bad)?, local)
+    } else {
+        (ctx.static_context().default_element_namespace(), raw)
+    };
+    if local.is_empty() || local.contains([':', ' ']) {
+        return Err(bad());
+    }
+    let ok = uri == XSL_NS
+        && crate::xslt::compile::XSLT_INSTRUCTIONS.contains(&local);
+    Ok(Sequence::from(Atomic::boolean(ok)))
+}
+
+/// `fn:function-available`: stylesheet functions, the functions of
+/// XSLT and the built-in ones. A name that is not an EQName, or whose
+/// prefix is not bound, raises XTDE1400.
+fn function_available(
+    args: &[Sequence],
+    ctx: &DynamicContext<'_, '_>,
+    functions: &[crate::xslt::compile::FunctionDecl],
+) -> Result<Sequence> {
+    let bad = || Error::new(ErrorCode::Xtde1400, "invalid function name");
+    let raw = match args[0].first().filter(|_| args[0].len() == 1) {
+        Some(item) => ctx.item_string(item)?,
+        None => return Err(bad()),
+    };
+    let raw = raw.trim();
+    let (uri, local) = if let Some(rest) = raw.strip_prefix("Q{") {
+        rest.split_once('}').ok_or_else(bad)?
+    } else if let Some((prefix, local)) = raw.split_once(':') {
+        let uri =
+            ctx.static_context().namespace_uri(prefix).ok_or_else(bad)?;
+        (uri, local)
+    } else {
+        (FN_NS, raw)
+    };
+    let name_char =
+        |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
+    if local.is_empty()
+        || local.starts_with(|c: char| c.is_ascii_digit() || c == '-')
+        || !local.chars().all(name_char)
+    {
+        return Err(bad());
+    }
+    let arity = match args.get(1).and_then(|a| a.first()) {
+        Some(Item::Atomic(a)) => Some(a.to_f64()? as usize),
+        _ => None,
+    };
+    let fits = |n: usize| arity.is_none_or(|a| a == n);
+    let user = functions
+        .iter()
+        .any(|f| f.name.as_name().is(uri, local) && fits(f.params.len()));
+    let xslt = uri == FN_NS
+        && XSLT_FUNCTIONS
+            .iter()
+            .any(|(l, ns)| *l == local && ns.iter().any(|&n| fits(n)));
+    let builtin = match arity {
+        Some(n) => crate::xpath::eval::function_available(uri, local, n),
+        None => (0..=16)
+            .any(|n| crate::xpath::eval::function_available(uri, local, n)),
+    };
+    Ok(Sequence::from(Atomic::boolean(user || xslt || builtin)))
 }
 
 fn parse_qname_in_sc(raw: &str, sc: &StaticContext) -> Result<OwnedName> {
@@ -1690,6 +1752,15 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
         tunnel_params: &[(OwnedName, Sequence)],
         builder: &mut ResultBuilder<'_, 'g>,
     ) -> Result<()> {
+        if body.iter().any(|i| matches!(i, Instruction::OnNonEmpty(_))) {
+            return self.exec_on_non_empty(
+                body,
+                ctx,
+                mode,
+                tunnel_params,
+                builder,
+            );
+        }
         let mut local_ctx = ctx.clone();
         let initial_count = builder.node_count;
         let mut empty = None;
@@ -1698,6 +1769,23 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                 break;
             }
             match instr {
+                // Handled by exec_on_non_empty.
+                Instruction::OnNonEmpty(_) => {}
+                Instruction::Merge { sources, action } => {
+                    let groups = merge_groups(sources, &local_ctx, self.host)?;
+                    let n = groups.len();
+                    for (i, group) in groups.into_iter().enumerate() {
+                        let gctx =
+                            merge_context(&local_ctx, sources, group, i, n);
+                        self.exec_body(
+                            action,
+                            &gctx,
+                            mode,
+                            tunnel_params,
+                            builder,
+                        )?;
+                    }
+                }
                 Instruction::OnEmpty(fallback) => {
                     if *empty
                         .get_or_insert(builder.node_count == initial_count)
@@ -2828,6 +2916,117 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
         Ok(())
     }
 
+    /// A sequence constructor with `xsl:on-non-empty`: builds the other
+    /// instructions apart, noting what each one made, then copies that
+    /// back in order. `xsl:on-non-empty` runs in its place when
+    /// anything was made, and `xsl:on-empty` when nothing was.
+    fn exec_on_non_empty(
+        &mut self,
+        body: &[Instruction],
+        ctx: &DynamicContext<'d, 'g>,
+        mode: &ModeName,
+        tunnel_params: &[(OwnedName, Sequence)],
+        builder: &mut ResultBuilder<'_, 'g>,
+    ) -> Result<()> {
+        enum Part<'i, 'd, 'g> {
+            Made(usize, usize),
+            Later(&'i [Instruction], Box<DynamicContext<'d, 'g>>, bool),
+        }
+        let mut staged = Document::new(self.source.strings());
+        let root = staged.new_element("_exege_on_non_empty")?;
+        staged.set_root(root)?;
+        let mut parts = Vec::new();
+        let mut local_ctx = ctx.clone();
+        {
+            let mut staged_builder = ResultBuilder {
+                dst: &mut staged,
+                stack: vec![Frame {
+                    id: root,
+                    is_doc: false,
+                    last_atomic: false,
+                    has_child: false,
+                }],
+                simple_content: false,
+                sequence_root: false,
+                node_count: 0,
+                max_nodes: builder
+                    .max_nodes
+                    .saturating_sub(builder.node_count),
+            };
+            for instr in body {
+                match instr {
+                    Instruction::OnNonEmpty(b) => {
+                        parts.push(Part::Later(
+                            b,
+                            Box::new(local_ctx.clone()),
+                            true,
+                        ));
+                    }
+                    Instruction::OnEmpty(b) => {
+                        parts.push(Part::Later(
+                            b,
+                            Box::new(local_ctx.clone()),
+                            false,
+                        ));
+                    }
+                    Instruction::Variable { name, value, static_ctx } => {
+                        let mut vctx =
+                            local_ctx.clone().with_static(static_ctx.clone());
+                        let val = eval_var_value(
+                            self.sheet,
+                            value,
+                            &mut vctx,
+                            self.source,
+                            self.host,
+                        )?;
+                        local_ctx = vctx;
+                        local_ctx.bind_var(name.clone(), val);
+                    }
+                    _ => {
+                        let before = staged_builder.dst.children(root).count();
+                        self.exec_body(
+                            core::slice::from_ref(instr),
+                            &local_ctx,
+                            mode,
+                            tunnel_params,
+                            &mut staged_builder,
+                        )?;
+                        let after = staged_builder.dst.children(root).count();
+                        parts.push(Part::Made(before, after));
+                    }
+                }
+            }
+        }
+        let view = TreeView::new(&staged);
+        let attrs = view.attributes(root);
+        let children: Vec<NodeId> = staged.children(root).collect();
+        let made = !attrs.is_empty() || !children.is_empty();
+        for attr in attrs {
+            if let Some(name) = view.node_name(attr) {
+                builder.emit_attribute(
+                    name.to_owned(),
+                    exi::OwnedValue::Str(
+                        staged.content(attr).into_boxed_str(),
+                    ),
+                )?;
+            }
+        }
+        for part in parts {
+            match part {
+                Part::Made(from, to) => {
+                    for &c in &children[from..to] {
+                        builder.import_subtree(&staged, c)?;
+                    }
+                }
+                Part::Later(b, c, when_made) if when_made == made => {
+                    self.exec_body(b, &c, mode, tunnel_params, builder)?;
+                }
+                Part::Later(..) => {}
+            }
+        }
+        Ok(())
+    }
+
     /// `xsl:where-populated`: builds the body apart, then keeps the
     /// nodes that are not empty. Documents and elements without
     /// children, and other nodes with an empty string value, are empty.
@@ -3145,9 +3344,21 @@ fn eval_seq_body<'d, 'g>(
         let id = doc.new_text(text);
         Item::Node(Node::dom(ctx.docs().add_created(doc), id))
     };
+    if body.iter().any(|i| matches!(i, Instruction::OnNonEmpty(_))) {
+        return seq_on_non_empty(body, ctx, host);
+    }
     let mut empty = None;
     for instr in body {
         match instr {
+            Instruction::OnNonEmpty(_) => {}
+            Instruction::Merge { sources, action } => {
+                let groups = merge_groups(sources, ctx, host)?;
+                let n = groups.len();
+                for (i, group) in groups.into_iter().enumerate() {
+                    let mut gctx = merge_context(ctx, sources, group, i, n);
+                    out = out.concat(eval_seq_body(action, &mut gctx, host)?);
+                }
+            }
             Instruction::Variable { name, value, static_ctx } => {
                 let mut vctx = ctx.clone().with_static(static_ctx.clone());
                 let val = eval_var_value(
@@ -3434,6 +3645,434 @@ fn eval_seq_body<'d, 'g>(
         }
     }
     Ok(out)
+}
+
+/// [`Engine::exec_on_non_empty`] for a sequence: the items of the
+/// other instructions in order, with `xsl:on-non-empty` in its place
+/// when there are any, and `xsl:on-empty` when there are none.
+fn seq_on_non_empty<'d, 'g>(
+    body: &[Instruction],
+    ctx: &mut DynamicContext<'d, 'g>,
+    host: &XsltHost<'_, 'd, 'g>,
+) -> Result<Sequence> {
+    // Each instruction's items, or an xsl:on-non-empty (true) or
+    // xsl:on-empty (false) body to run later.
+    type Part<'i> = (Sequence, Option<(&'i [Instruction], bool)>);
+    let mut parts: Vec<Part<'_>> = Vec::new();
+    for instr in body {
+        match instr {
+            Instruction::OnNonEmpty(b) => {
+                parts.push((Sequence::empty(), Some((b, true))));
+            }
+            Instruction::OnEmpty(b) => {
+                parts.push((Sequence::empty(), Some((b, false))));
+            }
+            Instruction::Variable { .. } => {
+                eval_seq_body(core::slice::from_ref(instr), ctx, host)?;
+            }
+            _ => parts.push((
+                eval_seq_body(
+                    core::slice::from_ref(instr),
+                    &mut ctx.clone(),
+                    host,
+                )?,
+                None,
+            )),
+        }
+    }
+    let made = parts.iter().any(|(s, _)| !s.is_empty());
+    let mut out = Sequence::empty();
+    for (seq, later) in parts {
+        out = match later {
+            Some((b, when_made)) if when_made == made => {
+                out.concat(eval_seq_body(b, &mut ctx.clone(), host)?)
+            }
+            Some(_) => out,
+            None => out.concat(seq),
+        };
+    }
+    Ok(out)
+}
+
+/// `fn:accumulator-before` and `fn:accumulator-after` (XSLT 4.0 §18.2).
+/// Without streaming, the value is found by walking the context node's
+/// document in order from its start, firing at each node the best
+/// matching rule for the phase, chosen as template rules are. Nothing
+/// is cached, so each call walks the document again. An attribute or
+/// namespace node has its element's value on entry.
+fn accumulator_value<'g>(
+    name: &Sequence,
+    after: bool,
+    ctx: &DynamicContext<'_, 'g>,
+    host: &XsltHost<'_, '_, 'g>,
+) -> Result<Sequence> {
+    let raw = join_seq(name, "", ctx)?;
+    let raw = raw.trim();
+    let unknown =
+        || Error::new(ErrorCode::Xtde3340, format!("no accumulator {raw:?}"));
+    let (uri, local) = if let Some(rest) = raw.strip_prefix("Q{") {
+        rest.split_once('}').ok_or_else(unknown)?
+    } else if let Some((prefix, local)) = raw.split_once(':') {
+        let uri =
+            ctx.static_context().namespace_uri(prefix).ok_or_else(unknown)?;
+        (uri, local)
+    } else {
+        ("", raw)
+    };
+    let acc = host
+        .sheet
+        .accumulators
+        .iter()
+        .find(|a| a.name.as_name().is(uri, local))
+        .ok_or_else(unknown)?;
+    let (doc, target) = match ctx.context_item() {
+        Some(Item::Node(Node::Dom { doc, id })) => (*doc, *id),
+        Some(Item::Node(Node::Namespace(ns))) => (ns.doc_id(), ns.parent()),
+        Some(_) => {
+            return Err(Error::new(
+                ErrorCode::Xtte3360,
+                "accumulator value of an item that is not a node",
+            ));
+        }
+        None => {
+            return Err(Error::new(
+                ErrorCode::Xpdy0002,
+                "context item is absent",
+            ));
+        }
+    };
+    let view = ctx.view(doc)?;
+    let (target, after) = match view.kind(target) {
+        Some(XdmNodeKind::Attribute | XdmNodeKind::Namespace) => {
+            (view.parent(target).unwrap_or(target), false)
+        }
+        _ => (target, after),
+    };
+    let actx = ctx.without_focus().with_static(acc.static_ctx.clone());
+    let mut value = acc.initial.evaluate_with_host(&actx, host)?;
+    let walk = Walk { acc, doc, target, after, ctx, host };
+    Ok(walk.visit(view.document_node(), &view, &mut value)?.unwrap_or(value))
+}
+
+/// One walk of a document for [`accumulator_value`].
+struct Walk<'a, 'c, 'd, 'g, 'h> {
+    acc: &'a crate::xslt::compile::Accumulator,
+    doc: DocId,
+    target: NodeId,
+    after: bool,
+    ctx: &'c DynamicContext<'d, 'g>,
+    host: &'h XsltHost<'h, 'd, 'g>,
+}
+
+impl<'g> Walk<'_, '_, '_, 'g, '_> {
+    /// Visits `n` and its descendants; `Some` once the target's value
+    /// is known.
+    fn visit(
+        &self,
+        n: NodeId,
+        view: &TreeView<'_, '_>,
+        value: &mut Sequence,
+    ) -> Result<Option<Sequence>> {
+        self.fire(n, false, value)?;
+        if n == self.target && !self.after {
+            return Ok(Some(value.clone()));
+        }
+        for c in view.children(n) {
+            if let Some(v) = self.visit(c, view, value)? {
+                return Ok(Some(v));
+            }
+        }
+        self.fire(n, true, value)?;
+        Ok((n == self.target).then(|| value.clone()))
+    }
+
+    /// Fires the best rule of the phase that matches `n`, if any.
+    fn fire(&self, n: NodeId, end: bool, value: &mut Sequence) -> Result<()> {
+        let node = Node::dom(self.doc, n);
+        let mut best: Option<(f64, &crate::xslt::compile::AccumulatorRule)> =
+            None;
+        for rule in self.acc.rules.iter().filter(|r| r.end == end) {
+            let p = rule.pattern.matched_priority_with_host(
+                &node,
+                self.ctx,
+                &rule.static_ctx,
+                self.host,
+            )?;
+            if let Some(p) = p {
+                if best.is_none_or(|(b, _)| p >= b) {
+                    best = Some((p, rule));
+                }
+            }
+        }
+        if let Some((_, rule)) = best {
+            let mut rctx = self
+                .ctx
+                .with_focus(Item::Node(node), 1, 1)
+                .with_static(rule.static_ctx.clone());
+            rctx.bind_var(OwnedName::new("", "value"), value.clone());
+            *value = eval_seq_body(&rule.value, &mut rctx, self.host)?;
+        }
+        Ok(())
+    }
+}
+
+/// Variables that carry the current merge group and key.
+const MERGE_NS: &str = "urn:exege:xsl-merge";
+
+/// Items with equal merge keys, each with the index of its source.
+struct MergeGroup {
+    items: Vec<(Item, usize)>,
+    keys: Vec<Vec<Atomic>>,
+}
+
+/// Reads every merge source and groups its items by key (XSLT 4.0
+/// §15). Without streaming, the inputs are put in source order and
+/// sorted stably, so equal keys keep source order, then input order.
+/// An input not already in key order raises XTDE2220, unless
+/// `sort-before-merge` is set.
+fn merge_groups<'g>(
+    sources: &[MergeSource],
+    ctx: &DynamicContext<'_, 'g>,
+    host: &XsltHost<'_, '_, 'g>,
+) -> Result<Vec<MergeGroup>> {
+    let mut entries: Vec<(Vec<Vec<Atomic>>, Item, usize)> = Vec::new();
+    let order = |a: &[Vec<Atomic>], b: &[Vec<Atomic>]| -> Result<Ordering> {
+        for (k, (x, y)) in sources[0].keys.iter().zip(a.iter().zip(b)) {
+            let mut o = x.len().cmp(&y.len());
+            for (x, y) in x.iter().zip(y) {
+                match compare_merge_keys(x, y, k.numeric, ctx)? {
+                    Ordering::Equal => {}
+                    other => {
+                        o = other;
+                        break;
+                    }
+                }
+            }
+            let o = if k.descending { o.reverse() } else { o };
+            if o != Ordering::Equal {
+                return Ok(o);
+            }
+        }
+        Ok(Ordering::Equal)
+    };
+    for (si, source) in sources.iter().enumerate() {
+        let sctx = ctx.clone().with_static(source.static_ctx.clone());
+        let anchors: Vec<Option<Item>> =
+            match (&source.for_each_item, &source.for_each_source) {
+                (Some(e), _) => e
+                    .evaluate_with_host(&sctx, host)?
+                    .into_iter()
+                    .map(Some)
+                    .collect(),
+                (_, Some(e)) => {
+                    let mut docs = Vec::new();
+                    for uri in e.evaluate_with_host(&sctx, host)?.iter() {
+                        docs.push(Some(doc_node(
+                            &sctx.item_string(uri)?,
+                            &sctx,
+                            host,
+                        )?));
+                    }
+                    docs
+                }
+                _ => vec![None],
+            };
+        for anchor in anchors {
+            let actx = match anchor {
+                Some(item) => sctx.with_focus(item, 1, 1),
+                None => sctx.clone(),
+            };
+            let items: Vec<Item> = source
+                .select
+                .evaluate_with_host(&actx, host)?
+                .into_iter()
+                .collect();
+            let n = items.len();
+            let start = entries.len();
+            for (i, item) in items.into_iter().enumerate() {
+                let mut kctx = actx.with_focus(item.clone(), i + 1, n);
+                let mut keys = Vec::new();
+                for key in &source.keys {
+                    let seq = eval_seq_body(&key.value, &mut kctx, host)?;
+                    // XSLT 4.0: a key is a sequence, compared item by
+                    // item, the shorter first.
+                    keys.push(
+                        ctx.docs()
+                            .atomize_sequence(&seq, ctx.atomization())?,
+                    );
+                }
+                entries.push((keys, item, si));
+            }
+            if !source.sort {
+                for w in entries[start..].windows(2) {
+                    if order(&w[0].0, &w[1].0)? == Ordering::Greater {
+                        return Err(Error::new(
+                            ErrorCode::Xtde2220,
+                            "merge input is not in key order",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let mut error = None;
+    entries.sort_by(|a, b| {
+        order(&a.0, &b.0).unwrap_or_else(|e| {
+            error.get_or_insert(e);
+            Ordering::Equal
+        })
+    });
+    if let Some(e) = error {
+        return Err(e);
+    }
+    let mut groups: Vec<MergeGroup> = Vec::new();
+    for (keys, item, si) in entries {
+        match groups.last_mut() {
+            Some(g) if order(&g.keys, &keys)? == Ordering::Equal => {
+                g.items.push((item, si));
+            }
+            _ => groups.push(MergeGroup { items: vec![(item, si)], keys }),
+        }
+    }
+    Ok(groups)
+}
+
+/// Compares two merge keys: as numbers with `data-type="number"`,
+/// otherwise with the XPath `eq` and `lt` operators, so each type has
+/// its own order. Keys that cannot be compared raise XTDE2210.
+fn compare_merge_keys(
+    a: &Atomic,
+    b: &Atomic,
+    numeric: bool,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Ordering> {
+    if numeric {
+        let (x, y) = (a.to_f64()?, b.to_f64()?);
+        return Ok(x.partial_cmp(&y).unwrap_or(Ordering::Equal));
+    }
+    let test = |op: crate::xpath::BinaryOp, x: &Atomic, y: &Atomic| {
+        Expr::Binary {
+            op,
+            left: Box::new(Expr::Literal(x.clone())),
+            right: Box::new(Expr::Literal(y.clone())),
+        }
+        .evaluate(ctx)
+        .and_then(|r| r.effective_boolean_value())
+        .map_err(|_| {
+            Error::new(ErrorCode::Xtde2210, "merge keys cannot be compared")
+        })
+    };
+    use crate::xpath::BinaryOp::{ValEq, ValLt};
+    Ok(if test(ValEq, a, b)? {
+        Ordering::Equal
+    } else if test(ValLt, a, b)? {
+        Ordering::Less
+    } else {
+        Ordering::Greater
+    })
+}
+
+/// The context of `xsl:merge-action` for one group: the first item in
+/// focus, and the group, its key and each named source's items bound
+/// for `current-merge-group` and `current-merge-key`.
+fn merge_context<'d, 'g>(
+    ctx: &DynamicContext<'d, 'g>,
+    sources: &[MergeSource],
+    group: MergeGroup,
+    index: usize,
+    count: usize,
+) -> DynamicContext<'d, 'g> {
+    let first = group.items[0].0.clone();
+    let mut gctx = ctx.with_focus(first, index + 1, count);
+    let var = |local: &str| OwnedName::new(MERGE_NS, local);
+    let names: Vec<Item> = sources
+        .iter()
+        .filter_map(|s| s.name.as_deref())
+        .map(|n| Item::from(Atomic::string(n)))
+        .collect();
+    gctx.bind_var(var("names"), Sequence::from_items(names));
+    for (si, source) in sources.iter().enumerate() {
+        if let Some(name) = &source.name {
+            let items = group
+                .items
+                .iter()
+                .filter(|(_, s)| *s == si)
+                .map(|(item, _)| item.clone());
+            gctx.bind_var(
+                var(&format!("source {name}")),
+                Sequence::from_items(items),
+            );
+        }
+    }
+    gctx.bind_var(
+        var("group"),
+        Sequence::from_items(group.items.into_iter().map(|(item, _)| item)),
+    );
+    gctx.bind_var(
+        var("key"),
+        Sequence::from_items(group.keys.into_iter().flatten().map(Item::from)),
+    );
+    gctx
+}
+
+/// A merge variable, or `None` outside `xsl:merge-action`.
+fn merge_var<'g>(
+    local: &str,
+    ctx: &DynamicContext<'_, 'g>,
+    host: &XsltHost<'_, '_, 'g>,
+) -> Option<Sequence> {
+    Expr::VarRef(QNameRef::Braced {
+        uri: MERGE_NS.into(),
+        local: local.into(),
+    })
+    .evaluate_with_host(ctx, host)
+    .ok()
+}
+
+/// `fn:current-merge-group($source?)`.
+fn current_merge_group<'g>(
+    args: &[Sequence],
+    ctx: &DynamicContext<'_, 'g>,
+    host: &XsltHost<'_, '_, 'g>,
+) -> Result<Sequence> {
+    let outside = || {
+        Error::new(
+            ErrorCode::Xtde3480,
+            "current-merge-group() outside xsl:merge-action",
+        )
+    };
+    let Some(name) = args.first() else {
+        return merge_var("group", ctx, host).ok_or_else(outside);
+    };
+    let names = merge_var("names", ctx, host).ok_or_else(outside)?;
+    let name = join_seq(name, "", ctx)?;
+    let known = names
+        .iter()
+        .any(|n| matches!(n, Item::Atomic(a) if a.to_xpath_string() == name));
+    if !known {
+        return Err(Error::new(
+            ErrorCode::Xtde3490,
+            format!("no merge source named {name:?}"),
+        ));
+    }
+    merge_var(&format!("source {name}"), ctx, host).ok_or_else(outside)
+}
+
+/// The document node at `uri`, through `fn:doc` so that the host's
+/// documents come first.
+fn doc_node<'g>(
+    uri: &str,
+    ctx: &DynamicContext<'_, 'g>,
+    host: &XsltHost<'_, '_, 'g>,
+) -> Result<Item> {
+    let call = Expr::FunctionCall {
+        name: QNameRef::Braced { uri: FN_NS.into(), local: "doc".into() },
+        args: vec![Expr::Literal(Atomic::string(uri))],
+    };
+    call.evaluate_with_host(ctx, host)?
+        .first()
+        .cloned()
+        .ok_or_else(|| Error::new(ErrorCode::Fodc0002, "no document"))
 }
 
 /// The document node `xsl:source-document` reads: `fn:doc` of its
