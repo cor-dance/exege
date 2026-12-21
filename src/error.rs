@@ -83,6 +83,24 @@ pub enum ErrorCode {
     Xqst0097,
     /// `err:XQST0098`: two decimal-format properties share a character.
     Xqst0098,
+    /// `err:SEPM0016`: invalid serialization parameter value.
+    Sepm0016,
+    /// `err:SEPM0017`: invalid serialization parameters element.
+    Sepm0017,
+    /// `err:SEPM0018`: a character mapped twice in a character map.
+    Sepm0018,
+    /// `err:SEPM0019`: a serialization parameter given twice.
+    Sepm0019,
+    /// `err:SENR0001`: an item that cannot be serialized.
+    Senr0001,
+    /// `err:SERE0020`: NaN or infinity in JSON output.
+    Sere0020,
+    /// `err:SERE0021`: an item JSON cannot represent.
+    Sere0021,
+    /// `err:SERE0022`: duplicate keys in JSON output.
+    Sere0022,
+    /// `err:SERE0023`: a sequence of more than one item in JSON output.
+    Sere0023,
     /// `err:FOJS0001`: JSON syntax error in `fn:parse-json`.
     Fojs0001,
     /// `err:FOJS0003`: duplicate keys in JSON input.
@@ -215,6 +233,15 @@ impl ErrorCode {
             "FODF1310" => ErrorCode::Fodf1310,
             "XQST0097" => ErrorCode::Xqst0097,
             "XQST0098" => ErrorCode::Xqst0098,
+            "SEPM0016" => ErrorCode::Sepm0016,
+            "SEPM0017" => ErrorCode::Sepm0017,
+            "SEPM0018" => ErrorCode::Sepm0018,
+            "SEPM0019" => ErrorCode::Sepm0019,
+            "SENR0001" => ErrorCode::Senr0001,
+            "SERE0020" => ErrorCode::Sere0020,
+            "SERE0021" => ErrorCode::Sere0021,
+            "SERE0022" => ErrorCode::Sere0022,
+            "SERE0023" => ErrorCode::Sere0023,
             "FOJS0001" => ErrorCode::Fojs0001,
             "FOJS0003" => ErrorCode::Fojs0003,
             "FOJS0004" => ErrorCode::Fojs0004,
@@ -296,6 +323,15 @@ impl ErrorCode {
             ErrorCode::Fodf1310 => "FODF1310",
             ErrorCode::Xqst0097 => "XQST0097",
             ErrorCode::Xqst0098 => "XQST0098",
+            ErrorCode::Sepm0016 => "SEPM0016",
+            ErrorCode::Sepm0017 => "SEPM0017",
+            ErrorCode::Sepm0018 => "SEPM0018",
+            ErrorCode::Sepm0019 => "SEPM0019",
+            ErrorCode::Senr0001 => "SENR0001",
+            ErrorCode::Sere0020 => "SERE0020",
+            ErrorCode::Sere0021 => "SERE0021",
+            ErrorCode::Sere0022 => "SERE0022",
+            ErrorCode::Sere0023 => "SERE0023",
             ErrorCode::Fojs0001 => "FOJS0001",
             ErrorCode::Fojs0003 => "FOJS0003",
             ErrorCode::Fojs0004 => "FOJS0004",

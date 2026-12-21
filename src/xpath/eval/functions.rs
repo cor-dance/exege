@@ -73,7 +73,8 @@ fn available(uri: &str, local: &str, n: usize) -> bool {
         FN_NS
             if nodefn::available(local, n)
                 || collation::available(local, n)
-                || analyze::available(local, n) =>
+                || analyze::available(local, n)
+                || serialize::available(local, n) =>
         {
             true
         }

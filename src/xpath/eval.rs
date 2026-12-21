@@ -39,6 +39,7 @@ mod nodefn;
 mod numeric;
 mod picture;
 mod rng;
+mod serialize;
 mod timezone;
 
 use alloc::boxed::Box;
@@ -2569,6 +2570,9 @@ fn eval_resolved_call<'g>(
         return res;
     }
     if let Some(res) = analyze::call(local, vals, ctx) {
+        return res;
+    }
+    if let Some(res) = serialize::call(local, vals, ctx) {
         return res;
     }
     if local == "random-number-generator" && vals.len() <= 1 {

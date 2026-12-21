@@ -1,0 +1,1156 @@
+// fn:serialize (F&O 4.0 §14.1.6, Serialization 3.1).
+//
+// Parameters come as a map or as an `output:serialization-parameters`
+// element. In a map, keys that are not strings and names this module
+// does not know are ignored; a value of the wrong type raises XPTY0004
+// and a method or character map it cannot use SEPM0016. In an element:
+//
+// | Fault | Error |
+// |---|---|
+// | Not `output:serialization-parameters` | XPTY0004 |
+// | Unknown parameter in the output namespace, or in no namespace | SEPM0017 |
+// | An attribute in no namespace on `serialization-parameters` | SEPM0017 |
+// | An attribute other than `value`, or an invalid value | SEPM0017 |
+// | The same parameter twice | SEPM0019 |
+// | The same character twice in a character map | SEPM0018 |
+//
+// | Method | Output |
+// |---|---|
+// | `xml` (default), `xhtml` | Markup; `xhtml` writes `<br />` |
+// | `html` | Void elements without end tags, raw `script` and `style`, a doctype for version 5, and a content type in `head` |
+// | `text` | String values |
+// | `json` | JSON; nodes are written with `json-node-output-method` |
+// | `adaptive` | XPath-like text for any item |
+//
+// `omit-xml-declaration` defaults to true here, as F&O specifies.
+// `indent` indents element-only content by two spaces. An encoding
+// other than UTF-8 or UTF-16 writes characters beyond it as character
+// references (or `\u` escapes in JSON); the result is still a string.
+// `byte-order-mark`, `escape-uri-attributes`, `media-type`,
+// `normalization-form` and `undeclare-prefixes` are read and ignored.
+use super::*;
+
+const OUTPUT_NS: &str = "http://www.w3.org/2010/xslt-xquery-serialization";
+const XHTML_NS: &str = "http://www.w3.org/1999/xhtml";
+
+/// True if `fn:{local}#{n}` is defined here.
+pub(super) fn available(local: &str, n: usize) -> bool {
+    local == "serialize" && matches!(n, 1 | 2)
+}
+
+pub(super) fn call(
+    local: &str,
+    vals: &[Sequence],
+    ctx: &DynamicContext<'_, '_>,
+) -> Option<Result<Sequence>> {
+    available(local, vals.len()).then(|| {
+        let params = match vals.get(1) {
+            Some(p) => Params::from_arg(p, ctx)?,
+            None => Params::default(),
+        };
+        let text = serialize(&vals[0], &params, ctx)?;
+        Ok(Sequence::from(Atomic::string(&text)))
+    })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Method {
+    Xml,
+    Xhtml,
+    Html,
+    Text,
+    Json,
+    Adaptive,
+}
+
+type QName = (String, String);
+
+#[derive(Clone)]
+struct Params {
+    method: Method,
+    indent: bool,
+    omit_declaration: bool,
+    standalone: Option<bool>,
+    item_separator: Option<String>,
+    cdata: Vec<QName>,
+    suppress: Vec<QName>,
+    char_maps: Vec<(char, String)>,
+    json_nodes: Method,
+    allow_duplicates: bool,
+    doctype_system: Option<String>,
+    doctype_public: Option<String>,
+    version: String,
+    encoding: String,
+    html_version: f64,
+    include_content_type: bool,
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Params {
+            method: Method::Xml,
+            indent: false,
+            omit_declaration: true,
+            standalone: None,
+            item_separator: None,
+            cdata: Vec::new(),
+            suppress: Vec::new(),
+            char_maps: Vec::new(),
+            json_nodes: Method::Xml,
+            allow_duplicates: false,
+            doctype_system: None,
+            doctype_public: None,
+            version: "1.0".into(),
+            encoding: "UTF-8".into(),
+            html_version: 5.0,
+            include_content_type: true,
+        }
+    }
+}
+
+/// How each parameter's value is typed.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Bool,
+    /// `standalone`: a boolean, or empty (`omit`) for none.
+    OptBool,
+    Str,
+    Names,
+    Method,
+    Decimal,
+    CharMap,
+}
+
+fn kind(name: &str) -> Option<Kind> {
+    Some(match name {
+        "allow-duplicate-names"
+        | "byte-order-mark"
+        | "escape-uri-attributes"
+        | "include-content-type"
+        | "indent"
+        | "omit-xml-declaration"
+        | "undeclare-prefixes" => Kind::Bool,
+        "standalone" => Kind::OptBool,
+        "doctype-public" | "doctype-system" | "encoding"
+        | "item-separator" | "media-type" | "normalization-form"
+        | "version" => Kind::Str,
+        "cdata-section-elements" | "suppress-indentation" => Kind::Names,
+        "method" | "json-node-output-method" => Kind::Method,
+        "html-version" => Kind::Decimal,
+        "use-character-maps" => Kind::CharMap,
+        _ => return None,
+    })
+}
+
+enum Val {
+    Bool(Option<bool>),
+    Str(Option<String>),
+    Names(Vec<QName>),
+    Method(Method),
+    Num(f64),
+    Map(Vec<(char, String)>),
+}
+
+fn type_error(name: &str) -> Error {
+    Error::new(
+        ErrorCode::Xpty0004,
+        format!("wrong type for serialization parameter {name}"),
+    )
+}
+
+fn sepm(code: ErrorCode, msg: &str) -> Error {
+    Error::new(code, msg.to_string())
+}
+
+fn method(name: &str) -> Option<Method> {
+    Some(match name.trim() {
+        "xml" => Method::Xml,
+        "xhtml" => Method::Xhtml,
+        "html" => Method::Html,
+        "text" => Method::Text,
+        "json" => Method::Json,
+        "adaptive" => Method::Adaptive,
+        _ => return None,
+    })
+}
+
+fn yes_no(s: &str) -> Option<bool> {
+    match s.trim() {
+        "yes" | "true" | "1" => Some(true),
+        "no" | "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+impl Params {
+    fn from_arg(arg: &Sequence, ctx: &DynamicContext<'_, '_>) -> Result<Self> {
+        match arg.len() {
+            0 => Ok(Params::default()),
+            1 => match arg.first().unwrap() {
+                Item::Map(m) => Params::from_map(m),
+                Item::Node(Node::Dom { doc, id }) => {
+                    Params::from_element(&ctx.view(*doc)?, *id)
+                }
+                _ => Err(type_error("parameters")),
+            },
+            _ => Err(type_error("parameters")),
+        }
+    }
+
+    fn from_map(map: &XdmMap) -> Result<Self> {
+        let mut p = Params::default();
+        for (key, value) in map.entries() {
+            let Atomic::String(name) = key else { continue };
+            let Some(k) = kind(name) else { continue };
+            let val = map_value(name, k, value)?;
+            p.apply(name, val);
+        }
+        Ok(p)
+    }
+
+    fn from_element(view: &TreeView<'_, '_>, id: NodeId) -> Result<Self> {
+        let named = view.node_name(id).filter(|n| {
+            view.kind(id) == Some(XdmNodeKind::Element)
+                && n.uri() == OUTPUT_NS
+                && n.local_name() == "serialization-parameters"
+        });
+        if named.is_none() {
+            return Err(type_error("parameters"));
+        }
+        let invalid = |msg| sepm(ErrorCode::Sepm0017, msg);
+        let plain = |a: &NodeId| {
+            view.node_name(*a).is_some_and(|n| n.uri().is_empty())
+        };
+        if view.attributes(id).iter().any(plain) {
+            return Err(invalid("unexpected attribute"));
+        }
+        let mut p = Params::default();
+        let mut seen: Vec<QName> = Vec::new();
+        for child in view.children(id) {
+            if view.kind(child) != Some(XdmNodeKind::Element) {
+                continue;
+            }
+            let name = view.node_name(child).unwrap();
+            let q = (name.uri().to_string(), name.local_name().to_string());
+            if seen.contains(&q) {
+                return Err(sepm(
+                    ErrorCode::Sepm0019,
+                    "serialization parameter given twice",
+                ));
+            }
+            seen.push(q.clone());
+            if q.0.is_empty() {
+                return Err(invalid(
+                    "serialization parameter in no namespace",
+                ));
+            }
+            if q.0 != OUTPUT_NS {
+                continue;
+            }
+            let k = kind(&q.1).ok_or_else(|| invalid("unknown parameter"))?;
+            let mut value = None;
+            for a in view.attributes(child) {
+                let an = view.node_name(a).unwrap();
+                if !an.uri().is_empty() {
+                    continue;
+                }
+                if an.local_name() != "value" || k == Kind::CharMap {
+                    return Err(invalid("unexpected attribute"));
+                }
+                value = Some(view.string_value(a));
+            }
+            let val = if k == Kind::CharMap {
+                Val::Map(element_char_map(view, child)?)
+            } else {
+                let v = value.ok_or_else(|| invalid("missing value"))?;
+                element_value(view, child, k, &v)
+                    .ok_or_else(|| invalid("invalid parameter value"))?
+            };
+            p.apply(&q.1, val);
+        }
+        Ok(p)
+    }
+
+    fn apply(&mut self, name: &str, val: Val) {
+        match (name, val) {
+            ("method", Val::Method(m)) => self.method = m,
+            ("json-node-output-method", Val::Method(m)) => self.json_nodes = m,
+            ("indent", Val::Bool(Some(b))) => self.indent = b,
+            ("omit-xml-declaration", Val::Bool(Some(b))) => {
+                self.omit_declaration = b
+            }
+            ("allow-duplicate-names", Val::Bool(Some(b))) => {
+                self.allow_duplicates = b
+            }
+            ("include-content-type", Val::Bool(Some(b))) => {
+                self.include_content_type = b
+            }
+            ("standalone", Val::Bool(b)) => self.standalone = b,
+            ("item-separator", Val::Str(s)) => self.item_separator = s,
+            ("doctype-system", Val::Str(s)) => self.doctype_system = s,
+            ("doctype-public", Val::Str(s)) => self.doctype_public = s,
+            ("version", Val::Str(Some(s))) => self.version = s,
+            ("encoding", Val::Str(Some(s))) => self.encoding = s,
+            ("cdata-section-elements", Val::Names(n)) => self.cdata = n,
+            ("suppress-indentation", Val::Names(n)) => self.suppress = n,
+            ("html-version", Val::Num(v)) => self.html_version = v,
+            ("use-character-maps", Val::Map(m)) => self.char_maps = m,
+            _ => {}
+        }
+    }
+
+    /// The largest code point the encoding writes as itself.
+    fn max_char(&self) -> u32 {
+        match self.encoding.to_ascii_lowercase().as_str() {
+            "us-ascii" | "ascii" => 0x7F,
+            "iso-8859-1" | "latin1" | "latin-1" => 0xFF,
+            _ => u32::MAX,
+        }
+    }
+}
+
+/// A parameter's value from a map.
+fn map_value(name: &str, k: Kind, value: &Sequence) -> Result<Val> {
+    let wrong = || type_error(name);
+    let single = || -> Result<Option<Atomic>> {
+        match value.len() {
+            0 => Ok(None),
+            1 => match value.first().unwrap() {
+                Item::Atomic(a) => Ok(Some(a.clone())),
+                _ => Err(wrong()),
+            },
+            _ => Err(wrong()),
+        }
+    };
+    let text = |a: Atomic| match a {
+        Atomic::String(s) | Atomic::UntypedAtomic(s) | Atomic::AnyUri(s) => {
+            Ok(s.to_string())
+        }
+        _ => Err(wrong()),
+    };
+    Ok(match k {
+        Kind::Bool | Kind::OptBool => Val::Bool(match single()? {
+            None if k == Kind::OptBool => None,
+            None => return Err(wrong()),
+            Some(Atomic::Boolean(b)) => Some(b),
+            // Cast as xs:boolean would: `yes` and `no` are not allowed.
+            Some(Atomic::UntypedAtomic(s)) => Some(match s.trim() {
+                "true" | "1" => true,
+                "false" | "0" => false,
+                _ => return Err(wrong()),
+            }),
+            Some(_) => return Err(wrong()),
+        }),
+        Kind::Str => Val::Str(single()?.map(text).transpose()?),
+        Kind::Names => Val::Names(
+            value
+                .iter()
+                .map(|item| match item {
+                    Item::Atomic(Atomic::QName(q)) => Ok((
+                        q.as_name().uri().to_string(),
+                        q.as_name().local_name().to_string(),
+                    )),
+                    _ => Err(wrong()),
+                })
+                .collect::<Result<_>>()?,
+        ),
+        Kind::Method => {
+            let name = match single()?.ok_or_else(wrong)? {
+                Atomic::QName(q) if q.as_name().uri().is_empty() => {
+                    q.as_name().local_name().to_string()
+                }
+                Atomic::QName(_) => String::new(),
+                a => text(a)?,
+            };
+            Val::Method(method(&name).ok_or_else(|| {
+                sepm(ErrorCode::Sepm0016, "unknown serialization method")
+            })?)
+        }
+        Kind::Decimal => match single()? {
+            Some(a) if a.atomic_type().is_numeric() => Val::Num(a.to_f64()?),
+            Some(Atomic::UntypedAtomic(s)) => {
+                Val::Num(s.trim().parse().map_err(|_| wrong())?)
+            }
+            _ => return Err(wrong()),
+        },
+        Kind::CharMap => {
+            let map = match value.first().filter(|_| value.len() == 1) {
+                Some(Item::Map(m)) => m.clone(),
+                _ => return Err(wrong()),
+            };
+            let mut out = Vec::new();
+            for (key, v) in map.entries() {
+                let key = match key {
+                    Atomic::String(s)
+                    | Atomic::UntypedAtomic(s)
+                    | Atomic::AnyUri(s) => s.to_string(),
+                    _ => return Err(wrong()),
+                };
+                let mut chars = key.chars();
+                let (Some(c), None) = (chars.next(), chars.next()) else {
+                    return Err(sepm(
+                        ErrorCode::Sepm0016,
+                        "character map key is not one character",
+                    ));
+                };
+                let value = match v.first().filter(|_| v.len() == 1) {
+                    Some(Item::Atomic(a)) => text(a.clone())?,
+                    _ => return Err(wrong()),
+                };
+                out.push((c, value));
+            }
+            Val::Map(out)
+        }
+    })
+}
+
+/// A parameter's value from its `value` attribute.
+fn element_value(
+    view: &TreeView<'_, '_>,
+    el: NodeId,
+    k: Kind,
+    v: &str,
+) -> Option<Val> {
+    Some(match k {
+        Kind::Bool => Val::Bool(Some(yes_no(v)?)),
+        Kind::OptBool => Val::Bool(match v.trim() {
+            "omit" => None,
+            other => Some(yes_no(other)?),
+        }),
+        Kind::Str => Val::Str(Some(v.to_string())),
+        Kind::Method => Val::Method(method(v)?),
+        Kind::Decimal => Val::Num(v.trim().parse().ok()?),
+        Kind::Names => {
+            let scope = view.namespace_nodes(el);
+            let mut names = Vec::new();
+            for token in v.split_whitespace() {
+                let q = match token.split_once(':') {
+                    Some((prefix, local)) => {
+                        let ns = scope
+                            .iter()
+                            .find(|n| n.prefix() == Some(prefix))?;
+                        (ns.uri().to_string(), local.to_string())
+                    }
+                    None => (String::new(), token.to_string()),
+                };
+                names.push(q);
+            }
+            Val::Names(names)
+        }
+        Kind::CharMap => return None,
+    })
+}
+
+fn element_char_map(
+    view: &TreeView<'_, '_>,
+    el: NodeId,
+) -> Result<Vec<(char, String)>> {
+    let invalid = || sepm(ErrorCode::Sepm0017, "invalid character map");
+    let mut out: Vec<(char, String)> = Vec::new();
+    for child in view.children(el) {
+        if view.kind(child) != Some(XdmNodeKind::Element) {
+            continue;
+        }
+        let name = view.node_name(child).unwrap();
+        if name.uri() != OUTPUT_NS || name.local_name() != "character-map" {
+            return Err(invalid());
+        }
+        let (mut ch, mut to) = (None, None);
+        for a in view.attributes(child) {
+            let an = view.node_name(a).unwrap();
+            match (an.uri(), an.local_name()) {
+                ("", "character") => ch = Some(view.string_value(a)),
+                ("", "map-string") => to = Some(view.string_value(a)),
+                ("", _) => return Err(invalid()),
+                _ => {}
+            }
+        }
+        let (Some(ch), Some(to)) = (ch, to) else { return Err(invalid()) };
+        let mut chars = ch.chars();
+        let (Some(c), None) = (chars.next(), chars.next()) else {
+            return Err(invalid());
+        };
+        if out.iter().any(|(d, _)| *d == c) {
+            return Err(sepm(ErrorCode::Sepm0018, "character mapped twice"));
+        }
+        out.push((c, to));
+    }
+    Ok(out)
+}
+
+/// Serializes `seq` with `p`.
+fn serialize(
+    seq: &Sequence,
+    p: &Params,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<String> {
+    let mut w = Writer { p, ctx, out: String::new(), doctype_done: false };
+    match p.method {
+        Method::Json => {
+            let mut items = seq.iter();
+            match (items.next(), items.next()) {
+                (None, _) => w.out.push_str("null"),
+                (Some(item), None) => w.json(item, 0)?,
+                _ => return Err(sere0023()),
+            }
+        }
+        Method::Adaptive => {
+            let sep = p.item_separator.as_deref().unwrap_or("\n");
+            for (i, item) in seq.iter().enumerate() {
+                if i > 0 {
+                    w.out.push_str(sep);
+                }
+                w.adaptive(item, true)?;
+            }
+        }
+        _ => {
+            if !p.omit_declaration
+                && matches!(p.method, Method::Xml | Method::Xhtml)
+            {
+                w.out.push_str("<?xml version=\"");
+                w.out.push_str(&p.version);
+                w.out.push_str("\" encoding=\"");
+                w.out.push_str(&p.encoding);
+                w.out.push('"');
+                if let Some(s) = p.standalone {
+                    w.out.push_str(if s {
+                        " standalone=\"yes\""
+                    } else {
+                        " standalone=\"no\""
+                    });
+                }
+                w.out.push_str("?>");
+            }
+            w.markup_sequence(seq)?;
+        }
+    }
+    Ok(w.out)
+}
+
+fn sere0023() -> Error {
+    Error::new(
+        ErrorCode::Sere0023,
+        "JSON output needs a single item at each place",
+    )
+}
+
+struct Writer<'p, 'c, 'd, 'g> {
+    p: &'p Params,
+    ctx: &'c DynamicContext<'d, 'g>,
+    out: String,
+    doctype_done: bool,
+}
+
+/// In-scope namespace bindings: prefix (empty for the default) and URI.
+type Scope = Vec<(String, String)>;
+
+const VOID: &[&str] = &[
+    "area", "base", "basefont", "br", "col", "command", "embed", "frame",
+    "hr", "img", "input", "isindex", "keygen", "link", "meta", "param",
+    "source", "track", "wbr",
+];
+
+impl Writer<'_, '_, '_, '_> {
+    /// Writes `c` in text or an attribute value, applying character
+    /// maps and the encoding's limit.
+    fn char(&mut self, c: char, attr: bool, raw: bool) {
+        if let Some((_, to)) = self.p.char_maps.iter().find(|(d, _)| *d == c) {
+            self.out.push_str(&to.clone());
+            return;
+        }
+        let text = self.p.method == Method::Text;
+        match c {
+            _ if text || raw => self.out.push(c),
+            '&' => self.out.push_str("&amp;"),
+            '<' => self.out.push_str("&lt;"),
+            '>' if !attr => self.out.push_str("&gt;"),
+            '"' if attr => self.out.push_str("&quot;"),
+            '\r' => self.out.push_str("&#xD;"),
+            '\n' if attr => self.out.push_str("&#xA;"),
+            '\t' if attr => self.out.push_str("&#x9;"),
+            c if (c as u32) > self.p.max_char() => {
+                self.out.push_str(&format!("&#x{:X};", c as u32));
+            }
+            c => self.out.push(c),
+        }
+    }
+
+    fn text(&mut self, s: &str, attr: bool, raw: bool) {
+        for c in s.chars() {
+            self.char(c, attr, raw);
+        }
+    }
+
+    fn newline(&mut self, depth: usize) {
+        self.out.push('\n');
+        for _ in 0..depth {
+            self.out.push_str("  ");
+        }
+    }
+
+    /// Sequence normalization (Serialization 3.1 §2), then markup.
+    fn markup_sequence(&mut self, seq: &Sequence) -> Result<()> {
+        let mut flat = Vec::new();
+        fn flatten(item: &Item, out: &mut Vec<Item>) {
+            match item {
+                Item::Array(a) => {
+                    for m in a.members() {
+                        for i in m.iter() {
+                            flatten(i, out);
+                        }
+                    }
+                }
+                other => out.push(other.clone()),
+            }
+        }
+        for item in seq.iter() {
+            flatten(item, &mut flat);
+        }
+        let sep = self.p.item_separator.clone();
+        let mut prev_atomic = false;
+        for (i, item) in flat.iter().enumerate() {
+            if let Some(sep) = &sep {
+                if i > 0 {
+                    self.text(sep, false, false);
+                }
+            }
+            match item {
+                Item::Atomic(a) => {
+                    if prev_atomic && sep.is_none() {
+                        self.out.push(' ');
+                    }
+                    self.text(&a.to_xpath_string(), false, false);
+                    prev_atomic = true;
+                }
+                Item::Node(Node::Dom { doc, id }) => {
+                    prev_atomic = false;
+                    let view = self.ctx.view(*doc)?;
+                    match view.kind(*id) {
+                        Some(
+                            XdmNodeKind::Attribute | XdmNodeKind::Namespace,
+                        ) => {
+                            return Err(senr0001());
+                        }
+                        _ => self.node(&view, *id, &Vec::new(), 0, true)?,
+                    }
+                }
+                _ => return Err(senr0001()),
+            }
+        }
+        Ok(())
+    }
+
+    fn node(
+        &mut self,
+        view: &TreeView<'_, '_>,
+        id: NodeId,
+        scope: &Scope,
+        depth: usize,
+        indent: bool,
+    ) -> Result<()> {
+        let text = self.p.method == Method::Text;
+        match view.kind(id) {
+            Some(XdmNodeKind::Document) => {
+                let kids = view.children(id);
+                let indent = indent && self.p.indent && !text;
+                let mut first = true;
+                for child in kids {
+                    let blank = view.kind(child) == Some(XdmNodeKind::Text)
+                        && view.string_value(child).trim().is_empty();
+                    if indent && blank {
+                        continue;
+                    }
+                    if indent && !first {
+                        self.out.push('\n');
+                    }
+                    first = false;
+                    self.node(view, child, scope, depth, indent)?;
+                }
+            }
+            Some(XdmNodeKind::Text) => {
+                let raw = self.raw_text(view, id);
+                let s = view.string_value(id);
+                if !text && self.in_cdata(view, id) {
+                    self.out.push_str("<![CDATA[");
+                    self.out.push_str(&s.replace("]]>", "]]]]><![CDATA[>"));
+                    self.out.push_str("]]>");
+                } else {
+                    self.text(&s, false, raw);
+                }
+            }
+            Some(XdmNodeKind::Comment) if !text => {
+                self.out.push_str("<!--");
+                self.out.push_str(&view.string_value(id));
+                self.out.push_str("-->");
+            }
+            Some(XdmNodeKind::ProcessingInstruction) if !text => {
+                let target =
+                    view.node_name(id).map(|n| n.local_name()).unwrap_or("");
+                self.out.push_str("<?");
+                self.out.push_str(target);
+                let data = view.string_value(id);
+                if !data.is_empty() {
+                    self.out.push(' ');
+                    self.out.push_str(&data);
+                }
+                self.out.push_str(if self.p.method == Method::Html {
+                    ">"
+                } else {
+                    "?>"
+                });
+            }
+            Some(XdmNodeKind::Element) if text => {
+                for child in view.children(id) {
+                    self.node(view, child, scope, depth, false)?;
+                }
+            }
+            Some(XdmNodeKind::Element) => {
+                self.element(view, id, scope, depth, indent)?
+            }
+            Some(XdmNodeKind::Attribute) => {
+                let name = view.node_name(id).unwrap();
+                let q = qualified(name.prefix(), name.local_name());
+                self.out.push_str(&q);
+                self.out.push_str("=\"");
+                self.text(&view.string_value(id), true, false);
+                self.out.push('"');
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn raw_text(&self, view: &TreeView<'_, '_>, id: NodeId) -> bool {
+        self.p.method == Method::Html
+            && view.parent(id).and_then(|p| view.node_name(p)).is_some_and(
+                |n| {
+                    n.uri().is_empty()
+                        && matches!(
+                            n.local_name().to_ascii_lowercase().as_str(),
+                            "script" | "style"
+                        )
+                },
+            )
+    }
+
+    fn in_cdata(&self, view: &TreeView<'_, '_>, id: NodeId) -> bool {
+        !self.p.cdata.is_empty()
+            && view.parent(id).and_then(|p| view.node_name(p)).is_some_and(
+                |n| {
+                    self.p
+                        .cdata
+                        .iter()
+                        .any(|(u, l)| u == n.uri() && l == n.local_name())
+                },
+            )
+    }
+
+    fn element(
+        &mut self,
+        view: &TreeView<'_, '_>,
+        id: NodeId,
+        parent_scope: &Scope,
+        depth: usize,
+        indent: bool,
+    ) -> Result<()> {
+        let name = view.node_name(id).unwrap();
+        let (uri, local) = (name.uri(), name.local_name());
+        let prefix = name.prefix().unwrap_or("").to_string();
+        let html = self.p.method == Method::Html
+            && (uri.is_empty() || uri == XHTML_NS);
+        let lname = local.to_ascii_lowercase();
+        if self.p.method == Method::Html
+            && !self.doctype_done
+            && self.p.html_version >= 5.0
+            && self.p.doctype_system.is_none()
+        {
+            self.out.push_str("<!DOCTYPE html>");
+            self.doctype_done = true;
+        } else if !self.doctype_done {
+            if let Some(sys) = self.p.doctype_system.clone() {
+                self.out.push_str("<!DOCTYPE ");
+                self.out.push_str(&qualified(Some(&prefix), local));
+                match self.p.doctype_public.clone() {
+                    Some(public) => self
+                        .out
+                        .push_str(&format!(" PUBLIC \"{public}\" \"{sys}\"")),
+                    None => self.out.push_str(&format!(" SYSTEM \"{sys}\"")),
+                }
+                self.out.push('>');
+            }
+            self.doctype_done = true;
+        }
+        let mut scope: Scope = parent_scope.clone();
+        let mut decls: Scope = Vec::new();
+        // Declares `p` as `u` unless the scope already says so. XML 1.0
+        // cannot undeclare a prefix, only the default namespace.
+        let bind = |scope: &mut Scope, decls: &mut Scope, p: &str, u: &str| {
+            let current = scope
+                .iter()
+                .find(|(sp, _)| sp == p)
+                .map(|(_, su)| su.as_str());
+            let needed = match current {
+                Some(c) => c != u,
+                None => !u.is_empty(),
+            };
+            if needed && !(u.is_empty() && !p.is_empty()) {
+                scope.retain(|(sp, _)| sp != p);
+                scope.push((p.to_string(), u.to_string()));
+                decls.push((p.to_string(), u.to_string()));
+            }
+        };
+        for ns in view.namespace_nodes(id) {
+            let p = ns.prefix().unwrap_or("");
+            if p == "xml" {
+                continue;
+            }
+            bind(&mut scope, &mut decls, p, ns.uri());
+        }
+        bind(&mut scope, &mut decls, &prefix, uri);
+        let attrs = view.attributes(id);
+        for &a in &attrs {
+            let an = view.node_name(a).unwrap();
+            if let Some(p) =
+                an.prefix().filter(|p| !p.is_empty() && *p != "xml")
+            {
+                bind(&mut scope, &mut decls, p, an.uri());
+            }
+        }
+        self.out.push('<');
+        let qname = qualified(Some(&prefix), local);
+        self.out.push_str(&qname);
+        for (p, u) in &decls {
+            if p.is_empty() {
+                self.out.push_str(" xmlns=\"");
+            } else {
+                self.out.push_str(" xmlns:");
+                self.out.push_str(p);
+                self.out.push_str("=\"");
+            }
+            self.text(u, true, false);
+            self.out.push('"');
+        }
+        for &a in &attrs {
+            self.out.push(' ');
+            self.node(view, a, &scope, depth, false)?;
+        }
+        let kids = view.children(id);
+        let head_meta = html && lname == "head" && self.p.include_content_type;
+        if kids.is_empty() && !head_meta {
+            match self.p.method {
+                Method::Html if html && VOID.contains(&lname.as_str()) => {
+                    self.out.push('>');
+                }
+                Method::Html => {
+                    self.out.push_str("></");
+                    self.out.push_str(&qname);
+                    self.out.push('>');
+                }
+                Method::Xhtml if uri == XHTML_NS && VOID.contains(&local) => {
+                    self.out.push_str(" />");
+                }
+                Method::Xhtml => {
+                    self.out.push_str("></");
+                    self.out.push_str(&qname);
+                    self.out.push('>');
+                }
+                _ => self.out.push_str("/>"),
+            }
+            return Ok(());
+        }
+        self.out.push('>');
+        let suppressed =
+            self.p.suppress.iter().any(|(u, l)| u == uri && l == local);
+        let mixed = kids.iter().any(|&k| {
+            view.kind(k) == Some(XdmNodeKind::Text)
+                && !view.string_value(k).trim().is_empty()
+        });
+        let indent_here = indent && self.p.indent && !suppressed && !mixed;
+        if head_meta {
+            if indent_here {
+                self.newline(depth + 1);
+            }
+            if self.p.html_version >= 5.0 {
+                self.out.push_str(&format!(
+                    "<meta charset=\"{}\">",
+                    self.p.encoding
+                ));
+            } else {
+                self.out.push_str(&format!(
+                    "<meta http-equiv=\"Content-Type\" content=\"text/html; charset={}\">",
+                    self.p.encoding
+                ));
+            }
+        }
+        for &k in &kids {
+            let blank = view.kind(k) == Some(XdmNodeKind::Text)
+                && view.string_value(k).trim().is_empty();
+            if indent_here {
+                if blank {
+                    continue;
+                }
+                self.newline(depth + 1);
+            }
+            self.node(
+                view,
+                k,
+                &scope,
+                depth + 1,
+                indent_here || (indent && !mixed && !suppressed),
+            )?;
+        }
+        if indent_here {
+            self.newline(depth);
+        }
+        self.out.push_str("</");
+        self.out.push_str(&qname);
+        self.out.push('>');
+        Ok(())
+    }
+
+    /// A node as markup, for JSON and adaptive output.
+    fn node_markup(&self, node: &Node, method: Method) -> Result<String> {
+        let mut p = self.p.clone();
+        p.method = method;
+        p.omit_declaration = true;
+        p.item_separator = None;
+        let mut w = Writer {
+            p: &p,
+            ctx: self.ctx,
+            out: String::new(),
+            doctype_done: true,
+        };
+        match node {
+            Node::Dom { doc, id } => {
+                let view = self.ctx.view(*doc)?;
+                w.node(&view, *id, &Vec::new(), 0, false)?;
+            }
+            Node::Namespace(ns) => match ns.prefix() {
+                Some(pf) => {
+                    w.out.push_str(&format!("xmlns:{pf}=\"{}\"", ns.uri()))
+                }
+                None => w.out.push_str(&format!("xmlns=\"{}\"", ns.uri())),
+            },
+        }
+        Ok(w.out)
+    }
+
+    fn json_string(&mut self, s: &str) {
+        self.out.push('"');
+        for c in s.chars() {
+            match c {
+                '"' => self.out.push_str("\\\""),
+                '\\' => self.out.push_str("\\\\"),
+                '/' => self.out.push_str("\\/"),
+                '\n' => self.out.push_str("\\n"),
+                '\r' => self.out.push_str("\\r"),
+                '\t' => self.out.push_str("\\t"),
+                '\u{8}' => self.out.push_str("\\b"),
+                '\u{c}' => self.out.push_str("\\f"),
+                c if (c as u32) < 0x20
+                    || (0x7F..=0x9F).contains(&(c as u32))
+                    || (c as u32) > self.p.max_char() =>
+                {
+                    let mut buf = [0u16; 2];
+                    for unit in c.encode_utf16(&mut buf) {
+                        self.out.push_str(&format!("\\u{unit:04X}"));
+                    }
+                }
+                c => self.out.push(c),
+            }
+        }
+        self.out.push('"');
+    }
+
+    fn json_seq(&mut self, seq: &Sequence, depth: usize) -> Result<()> {
+        let mut items = seq.iter();
+        match (items.next(), items.next()) {
+            (None, _) => {
+                self.out.push_str("null");
+                Ok(())
+            }
+            (Some(item), None) => self.json(item, depth),
+            _ => Err(sere0023()),
+        }
+    }
+
+    fn json(&mut self, item: &Item, depth: usize) -> Result<()> {
+        let indent = self.p.indent;
+        match item {
+            Item::Map(m) => {
+                self.out.push('{');
+                let mut keys: Vec<String> = Vec::new();
+                for (i, (k, v)) in m.entries().iter().enumerate() {
+                    let key = k.to_xpath_string();
+                    if !self.p.allow_duplicates && keys.contains(&key) {
+                        return Err(Error::new(
+                            ErrorCode::Sere0022,
+                            format!("duplicate JSON key {key:?}"),
+                        ));
+                    }
+                    keys.push(key.clone());
+                    if i > 0 {
+                        self.out.push(',');
+                    }
+                    if indent {
+                        self.newline(depth + 1);
+                    }
+                    self.json_string(&key);
+                    self.out.push(':');
+                    if indent {
+                        self.out.push(' ');
+                    }
+                    self.json_seq(v, depth + 1)?;
+                }
+                if indent && !m.is_empty() {
+                    self.newline(depth);
+                }
+                self.out.push('}');
+            }
+            Item::Array(a) => {
+                self.out.push('[');
+                for (i, m) in a.members().iter().enumerate() {
+                    if i > 0 {
+                        self.out.push(',');
+                    }
+                    if indent {
+                        self.newline(depth + 1);
+                    }
+                    self.json_seq(m, depth + 1)?;
+                }
+                if indent && !a.is_empty() {
+                    self.newline(depth);
+                }
+                self.out.push(']');
+            }
+            Item::Atomic(a) => match a {
+                Atomic::Boolean(b) => {
+                    self.out.push_str(if *b { "true" } else { "false" })
+                }
+                Atomic::Integer(_) | Atomic::Decimal(_) => {
+                    self.out.push_str(&a.to_xpath_string())
+                }
+                Atomic::Double(_) | Atomic::Float(_) => {
+                    let v = a.to_f64()?;
+                    if !v.is_finite() {
+                        return Err(Error::new(
+                            ErrorCode::Sere0020,
+                            "NaN or infinity in JSON output",
+                        ));
+                    }
+                    self.out.push_str(&a.to_xpath_string());
+                }
+                other => self.json_string(&other.to_xpath_string()),
+            },
+            Item::Node(n) => {
+                let text = self.node_markup(n, self.p.json_nodes)?;
+                self.json_string(&text);
+            }
+            Item::Function(_) => {
+                return Err(Error::new(
+                    ErrorCode::Sere0021,
+                    "a function item cannot be written as JSON",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn adaptive_seq(&mut self, seq: &Sequence) -> Result<()> {
+        if seq.len() == 1 {
+            return self.adaptive(seq.first().unwrap(), false);
+        }
+        self.out.push('(');
+        for (i, item) in seq.iter().enumerate() {
+            if i > 0 {
+                self.out.push(',');
+            }
+            self.adaptive(item, false)?;
+        }
+        self.out.push(')');
+        Ok(())
+    }
+
+    fn adaptive(&mut self, item: &Item, _top: bool) -> Result<()> {
+        match item {
+            Item::Node(n) => {
+                let text = self.node_markup(n, Method::Xml)?;
+                self.out.push_str(&text);
+            }
+            Item::Atomic(a) => match a {
+                Atomic::String(s) => {
+                    self.out.push('"');
+                    self.out.push_str(&s.replace('"', "\"\""));
+                    self.out.push('"');
+                }
+                Atomic::Boolean(b) => {
+                    self.out.push_str(if *b { "true()" } else { "false()" })
+                }
+                Atomic::Integer(_)
+                | Atomic::Decimal(_)
+                | Atomic::Double(_) => self.out.push_str(&a.to_xpath_string()),
+                Atomic::QName(q) => {
+                    let n = q.as_name();
+                    self.out.push_str(&format!(
+                        "Q{{{}}}{}",
+                        n.uri(),
+                        n.local_name()
+                    ));
+                }
+                other => {
+                    let ty = other.atomic_type().local_name();
+                    let v = other.to_xpath_string().replace('"', "\"\"");
+                    self.out.push_str(&format!("xs:{ty}(\"{v}\")"));
+                }
+            },
+            Item::Map(m) => {
+                self.out.push_str("map{");
+                for (i, (k, v)) in m.entries().iter().enumerate() {
+                    if i > 0 {
+                        self.out.push(',');
+                    }
+                    self.adaptive(&Item::Atomic(k.clone()), false)?;
+                    self.out.push(':');
+                    self.adaptive_seq(v)?;
+                }
+                self.out.push('}');
+            }
+            Item::Array(a) => {
+                self.out.push('[');
+                for (i, m) in a.members().iter().enumerate() {
+                    if i > 0 {
+                        self.out.push(',');
+                    }
+                    self.adaptive_seq(m)?;
+                }
+                self.out.push(']');
+            }
+            Item::Function(f) => match f.name() {
+                Some(n) => self.out.push_str(&format!(
+                    "Q{{{}}}{}#{}",
+                    n.as_name().uri(),
+                    n.as_name().local_name(),
+                    f.arity()
+                )),
+                None => self
+                    .out
+                    .push_str(&format!("(anonymous-function)#{}", f.arity())),
+            },
+        }
+        Ok(())
+    }
+}
+
+fn qualified(prefix: Option<&str>, local: &str) -> String {
+    match prefix.filter(|p| !p.is_empty()) {
+        Some(p) => format!("{p}:{local}"),
+        None => local.to_string(),
+    }
+}
+
+fn senr0001() -> Error {
+    Error::new(
+        ErrorCode::Senr0001,
+        "an attribute, namespace or function item cannot be serialized here",
+    )
+}
