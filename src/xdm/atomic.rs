@@ -1825,7 +1825,7 @@ pub(crate) fn datetime_from_utc_nanos(
     } else {
         let mut val = rem_nanos;
         let mut digits = 9u8;
-        while digits > 0 && val % 10 == 0 {
+        while digits > 0 && val.is_multiple_of(10) {
             val /= 10;
             digits -= 1;
         }
