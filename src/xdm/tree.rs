@@ -1253,6 +1253,32 @@ impl<'d, 'g> DocSet<'d, 'g> {
         self.strings
     }
 
+    /// Finds a document by its URL ([`Document::url`]), among the
+    /// documents added and those built during evaluation. `fn:doc`
+    /// uses it so that one URI always gives the same document.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::DocSet;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// doc.set_url("http://example.com/a.xml");
+    /// let docs = DocSet::new();
+    /// let id = docs.add_created(doc);
+    /// assert_eq!(docs.find_url("http://example.com/a.xml"), Some(id));
+    /// assert_eq!(docs.find_url("http://example.com/b.xml"), None);
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn find_url(&self, url: &str) -> Option<DocId> {
+        let added = (0..self.docs.len() as u32).map(DocId);
+        let made = (0..self.created.len.get() as u32)
+            .map(|i| DocId(CREATED_BASE + i));
+        added
+            .chain(made)
+            .find(|&id| self.get_doc(id).and_then(Document::url) == Some(url))
+    }
+
     /// Adds a document built during evaluation, such as the result of
     /// `fn:json-to-xml`, and returns its [`DocId`].
     ///

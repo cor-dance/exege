@@ -41,6 +41,9 @@ mod picture;
 mod rng;
 mod serialize;
 mod timezone;
+mod uri;
+#[cfg(feature = "xslt")]
+pub(crate) use uri::resolve_ref;
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -169,6 +172,7 @@ pub struct StaticContext {
     default_element_ns: Box<str>,
     /// Shared, because the evaluator clones static contexts often.
     decimal_formats: Rc<Vec<(Option<OwnedName>, DecimalFormat)>>,
+    base_uri: Option<Rc<str>>,
 }
 
 impl Default for StaticContext {
@@ -196,6 +200,7 @@ impl StaticContext {
             ],
             default_element_ns: "".into(),
             decimal_formats: Rc::new(vec![(None, DecimalFormat::new())]),
+            base_uri: None,
         }
     }
 
@@ -259,6 +264,30 @@ impl StaticContext {
     /// ```
     pub fn default_element_namespace(&self) -> &str {
         &self.default_element_ns
+    }
+
+    /// Sets the static base URI, which `fn:static-base-uri` returns
+    /// and `fn:resolve-uri` resolves against. `None` leaves it absent.
+    ///
+    /// ```
+    /// use exege::xpath::StaticContext;
+    /// let mut sc = StaticContext::new();
+    /// assert_eq!(sc.base_uri(), None);
+    /// sc.set_base_uri(Some("http://example.com/a/"));
+    /// assert_eq!(sc.base_uri(), Some("http://example.com/a/"));
+    /// ```
+    pub fn set_base_uri(&mut self, uri: Option<&str>) {
+        self.base_uri = uri.map(Rc::from);
+    }
+
+    /// Returns the static base URI, if one is set.
+    ///
+    /// ```
+    /// use exege::xpath::StaticContext;
+    /// assert_eq!(StaticContext::new().base_uri(), None);
+    /// ```
+    pub fn base_uri(&self) -> Option<&str> {
+        self.base_uri.as_deref()
     }
 
     /// Sets the decimal format called `name`, or the default one when
@@ -2573,6 +2602,15 @@ fn eval_resolved_call<'g>(
         return res;
     }
     if let Some(res) = serialize::call(local, vals, ctx) {
+        return res;
+    }
+    // A host's own documents, such as a stylesheet's, come first.
+    if matches!(local, "doc" | "doc-available") {
+        if let Some(res) = host.and_then(|h| h.call(qn, vals, ctx)) {
+            return res;
+        }
+    }
+    if let Some(res) = uri::call(local, vals, ctx) {
         return res;
     }
     if local == "random-number-generator" && vals.len() <= 1 {

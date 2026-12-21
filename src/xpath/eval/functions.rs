@@ -74,7 +74,8 @@ fn available(uri: &str, local: &str, n: usize) -> bool {
             if nodefn::available(local, n)
                 || collation::available(local, n)
                 || analyze::available(local, n)
-                || serialize::available(local, n) =>
+                || serialize::available(local, n)
+                || uri::available(local, n) =>
         {
             true
         }

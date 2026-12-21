@@ -13,6 +13,7 @@
 
 use alloc::boxed::Box;
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -21,7 +22,9 @@ use exi::OwnedName;
 use exi::dom::{Document, NodeId};
 
 use crate::xdm::{TreeView, XdmNodeKind};
-use crate::xpath::{BinaryOp, Expr, NameTest, QNameRef, StaticContext, parse};
+use crate::xpath::{
+    BinaryOp, DecimalFormat, Expr, NameTest, QNameRef, StaticContext, parse,
+};
 use crate::xslt::avt::ValueTemplate;
 use crate::xslt::pattern::Pattern;
 use crate::{Error, ErrorCode, Result};
@@ -1077,9 +1080,57 @@ struct ModuleCompiler<'r, 'g> {
     space_rules: Vec<SpaceRule>,
     attribute_sets: Vec<AttributeSetDecl>,
     output: OutputProperties,
+    /// Every module's `xsl:decimal-format` declarations so far.
+    decimal_formats: Vec<NamedFormat>,
 }
 
+/// A decimal format and its name, `None` for the default one.
+type NamedFormat = (Option<OwnedName>, DecimalFormat);
+
 impl<'r, 'g> ModuleCompiler<'r, 'g> {
+    /// Adds or extends a decimal format from `xsl:decimal-format`.
+    /// Declarations with one name combine, later ones winning. A bad
+    /// value raises XTSE0020; two properties sharing a character,
+    /// XTSE1300.
+    fn add_decimal_format(
+        &mut self,
+        el: NodeId,
+        view: &TreeView<'_, '_>,
+    ) -> Result<()> {
+        let name = match view.document().attribute(el, "name") {
+            Some(raw) => Some(resolve_attr_qname(&raw, el, view)?),
+            None => None,
+        };
+        let same = |n: &Option<OwnedName>| match (n, &name) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.as_name().is(b.as_name().uri(), b.as_name().local_name())
+            }
+            _ => false,
+        };
+        let mut df = self
+            .decimal_formats
+            .iter()
+            .find(|(n, _)| same(n))
+            .map(|(_, d)| d.clone())
+            .unwrap_or_default();
+        for a in view.attributes(el) {
+            let Some(an) = view.node_name(a) else { continue };
+            if !an.uri().is_empty() || an.local_name() == "name" {
+                continue;
+            }
+            df.set(an.local_name(), &view.string_value(a)).map_err(|e| {
+                Error::new(ErrorCode::Xtse0020, e.detail().to_string())
+            })?;
+        }
+        df.validate().map_err(|e| {
+            Error::new(ErrorCode::Xtse1300, e.detail().to_string())
+        })?;
+        self.decimal_formats.retain(|(n, _)| !same(n));
+        self.decimal_formats.push((name, df));
+        Ok(())
+    }
+
     fn compile_module(
         &mut self,
         doc: &Document<'g>,
@@ -1111,6 +1162,8 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
             extension_uris: Vec::new(),
             excluded_uris: vec![XSL_NS.into()],
             default_xpath_ns: "".into(),
+            decimal_formats: Rc::from(self.decimal_formats.clone()),
+            base_uri: doc.url().or(base_uri).map(Rc::from),
         };
         if root_name.uri() != XSL_NS {
             if let Some(version) = doc.attribute(root, (XSL_NS, "version")) {
@@ -1149,7 +1202,13 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
         let version = doc.attribute(root, "version").ok_or_else(|| {
             Error::new(ErrorCode::Xtse0010, "missing version attribute")
         })?;
-        let root_state = update_state(root, &view, &base_state, true)?;
+        let mut root_state = update_state(root, &view, &base_state, true)?;
+        for child in view.children(root) {
+            if is_xsl_element(child, &view, "decimal-format") {
+                self.add_decimal_format(child, &view)?;
+            }
+        }
+        root_state.decimal_formats = Rc::from(self.decimal_formats.clone());
 
         if self.loaded_modules == 1 {
             self.default_mode = root_state.default_mode.clone();
@@ -1218,6 +1277,8 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                 );
                 self.active_stack.pop();
                 res?;
+                root_state.decimal_formats =
+                    Rc::from(self.decimal_formats.clone());
                 continue;
             }
 
@@ -1269,6 +1330,8 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                 );
                 self.active_stack.pop();
                 res?;
+                root_state.decimal_formats =
+                    Rc::from(self.decimal_formats.clone());
                 continue;
             }
 
@@ -1422,6 +1485,8 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                         static_ctx: sc.clone(),
                     });
                 }
+                // Read before the other declarations.
+                "decimal-format" => {}
                 "strip-space" | "preserve-space" => {
                     let strip = local == "strip-space";
                     let raw = view
@@ -1535,6 +1600,7 @@ impl Stylesheet {
             space_rules: Vec::new(),
             attribute_sets: Vec::new(),
             output: OutputProperties::default(),
+            decimal_formats: Vec::new(),
         };
         let version =
             compiler.compile_module(doc, opts.base_uri.as_deref(), None)?;
@@ -1650,6 +1716,8 @@ struct CompileState {
     extension_uris: Vec<Box<str>>,
     excluded_uris: Vec<Box<str>>,
     default_xpath_ns: Box<str>,
+    decimal_formats: Rc<[NamedFormat]>,
+    base_uri: Option<Rc<str>>,
 }
 
 /// Whether `n` is the XSLT element `local`.
@@ -1761,7 +1829,37 @@ fn build_static_context(
         }
     }
     sc.set_default_element_namespace(&state.default_xpath_ns);
+    sc.set_base_uri(static_base_uri(el, view, state).as_deref());
+    for (name, df) in state.decimal_formats.iter() {
+        sc.set_decimal_format(name.clone(), df.clone());
+    }
     sc
+}
+
+/// The static base URI of expressions on `el`: the module's URI,
+/// adjusted by `xml:base` on `el` and its ancestors (XSLT 4.0 §5.6).
+fn static_base_uri(
+    el: NodeId,
+    view: &TreeView<'_, '_>,
+    state: &CompileState,
+) -> Option<String> {
+    const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+    let mut bases = Vec::new();
+    let mut cur = Some(el);
+    while let Some(n) = cur {
+        if let Some(b) = view.document().attribute(n, (XML_NS, "base")) {
+            bases.push(b);
+        }
+        cur = view.parent(n);
+    }
+    let mut base = state.base_uri.as_deref().map(String::from);
+    for b in bases.iter().rev() {
+        base = Some(
+            crate::xpath::eval::resolve_ref(b, base.as_deref())
+                .unwrap_or_else(|_| b.clone()),
+        );
+    }
+    base
 }
 
 fn parse_xsl_bool(raw: &str, attr: &str) -> Result<bool> {

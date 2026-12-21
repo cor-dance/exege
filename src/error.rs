@@ -35,6 +35,10 @@ const ERR_NS: &str = "http://www.w3.org/2005/xqt-errors";
 pub enum ErrorCode {
     /// `err:FORG0001`: invalid value for cast or constructor.
     Forg0001,
+    /// `err:FORG0002`: invalid argument to fn:resolve-uri.
+    Forg0002,
+    /// `err:FONS0005`: base URI not defined in the static context.
+    Fons0005,
     /// `err:FOER0000`: unidentified error raised by `fn:error()`.
     Foer0000,
     /// `err:FORG0003`: `fn:zero-or-one` called with more than one item.
@@ -63,6 +67,8 @@ pub enum ErrorCode {
     Foar0002,
     /// `err:FODC0002`: error retrieving document via `fn:doc()`.
     Fodc0002,
+    /// `err:FODC0005`: invalid URI for fn:doc.
+    Fodc0005,
     /// `err:FODT0001`: overflow or underflow in date/time arithmetic.
     Fodt0001,
     /// `err:FODT0002`: overflow or underflow in duration arithmetic.
@@ -162,6 +168,10 @@ pub enum ErrorCode {
     Xtse0020,
     /// `err:XTSE0090`: attribute not allowed on an XSLT element.
     Xtse0090,
+    /// `err:XTSE1300`: two decimal-format properties share a character.
+    Xtse1300,
+    /// `err:XTDE1390`: a system property name that is not a QName.
+    Xtde1390,
     /// `err:XTSE0150`: invalid stylesheet root element.
     Xtse0150,
     /// `err:XTSE0165`: failed to resolve included or imported module.
@@ -210,6 +220,8 @@ impl ErrorCode {
         Some(match name {
             "FOER0000" => ErrorCode::Foer0000,
             "FORG0001" => ErrorCode::Forg0001,
+            "FORG0002" => ErrorCode::Forg0002,
+            "FONS0005" => ErrorCode::Fons0005,
             "FORG0003" => ErrorCode::Forg0003,
             "FORG0004" => ErrorCode::Forg0004,
             "FORG0005" => ErrorCode::Forg0005,
@@ -223,6 +235,7 @@ impl ErrorCode {
             "FOAR0001" => ErrorCode::Foar0001,
             "FOAR0002" => ErrorCode::Foar0002,
             "FODC0002" => ErrorCode::Fodc0002,
+            "FODC0005" => ErrorCode::Fodc0005,
             "FODT0001" => ErrorCode::Fodt0001,
             "FODT0002" => ErrorCode::Fodt0002,
             "FODT0003" => ErrorCode::Fodt0003,
@@ -272,6 +285,8 @@ impl ErrorCode {
             "XTSE0010" => ErrorCode::Xtse0010,
             "XTSE0020" => ErrorCode::Xtse0020,
             "XTSE0090" => ErrorCode::Xtse0090,
+            "XTSE1300" => ErrorCode::Xtse1300,
+            "XTDE1390" => ErrorCode::Xtde1390,
             "XTSE0150" => ErrorCode::Xtse0150,
             "XTSE0165" => ErrorCode::Xtse0165,
             "XTSE0180" => ErrorCode::Xtse0180,
@@ -300,6 +315,8 @@ impl ErrorCode {
         match self {
             ErrorCode::Foer0000 => "FOER0000",
             ErrorCode::Forg0001 => "FORG0001",
+            ErrorCode::Forg0002 => "FORG0002",
+            ErrorCode::Fons0005 => "FONS0005",
             ErrorCode::Forg0003 => "FORG0003",
             ErrorCode::Forg0004 => "FORG0004",
             ErrorCode::Forg0005 => "FORG0005",
@@ -313,6 +330,7 @@ impl ErrorCode {
             ErrorCode::Foar0001 => "FOAR0001",
             ErrorCode::Foar0002 => "FOAR0002",
             ErrorCode::Fodc0002 => "FODC0002",
+            ErrorCode::Fodc0005 => "FODC0005",
             ErrorCode::Fodt0001 => "FODT0001",
             ErrorCode::Fodt0002 => "FODT0002",
             ErrorCode::Fodt0003 => "FODT0003",
@@ -362,6 +380,8 @@ impl ErrorCode {
             ErrorCode::Xtse0010 => "XTSE0010",
             ErrorCode::Xtse0020 => "XTSE0020",
             ErrorCode::Xtse0090 => "XTSE0090",
+            ErrorCode::Xtse1300 => "XTSE1300",
+            ErrorCode::Xtde1390 => "XTDE1390",
             ErrorCode::Xtse0150 => "XTSE0150",
             ErrorCode::Xtse0165 => "XTSE0165",
             ErrorCode::Xtse0180 => "XTSE0180",

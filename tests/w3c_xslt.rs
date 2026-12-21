@@ -100,6 +100,14 @@ fn xml<'g>(pool: &'g GlobalStrings, data: &[u8]) -> Check<Document<'g>> {
         .map_err(|e| Skip(format!("XML input: {e}")))
 }
 
+/// A `file:` URL for `path`.
+fn file_url(path: &Path) -> String {
+    let abs = std::fs::canonicalize(path.parent().unwrap_or(path))
+        .map(|dir| dir.join(path.file_name().unwrap_or_default()))
+        .unwrap_or_else(|_| path.to_path_buf());
+    format!("file://{}", abs.display())
+}
+
 struct Set<'a, 'g> {
     base: &'a Path,
     dir: &'a Path,
@@ -307,7 +315,8 @@ impl<'g> Set<'_, 'g> {
         }
         let (id, path) =
             principal.ok_or_else(|| Skip("no principal stylesheet".into()))?;
-        let style = xml(pool, &self.bytes(id)?)?;
+        let mut style = xml(pool, &self.bytes(id)?)?;
+        style.set_url(&file_url(&self.dir.join(&path)));
         if initial.is_none() && child(d, test, "initial-mode").is_none() {
             if let Some(root) = style.root() {
                 if elements(&style, root).any(|t| {
@@ -354,9 +363,10 @@ impl<'g> Set<'_, 'g> {
                 {
                     continue;
                 }
-                if let Ok(doc) = load(self.base, self.dir, &file)
+                if let Ok(mut doc) = load(self.base, self.dir, &file)
                     .and_then(|data| xml(pool, &data))
                 {
+                    doc.set_url(&file_url(&self.dir.join(&file)));
                     modules.push((file, doc));
                 }
             }

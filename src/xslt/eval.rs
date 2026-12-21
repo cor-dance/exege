@@ -34,6 +34,7 @@ use crate::xpath::{
     DynamicContext, Expr, HostFunctions, NameTest, QNameRef, StaticContext,
     TextResolver,
 };
+use crate::xslt::XSL_NS;
 use crate::xslt::compile::{
     DocumentResolver, GroupSpec, Instruction, ModeName, NumberLevel,
     OnNoMatch, ParamDecl, SortKey, SpaceRule, Stylesheet, Template, VarValue,
@@ -647,6 +648,62 @@ struct XsltHost<'s, 'd, 'g> {
     max_sequence_len: usize,
 }
 
+/// The `xsl:` system properties (XSLT 4.0 §20.4.1) and their values.
+const SYSTEM_PROPERTIES: &[(&str, &str)] = &[
+    ("version", "4.0"),
+    ("vendor", "exege"),
+    ("vendor-url", "https://github.com/arcriley/exege"),
+    ("product-name", "exege"),
+    ("product-version", env!("CARGO_PKG_VERSION")),
+    ("is-schema-aware", "no"),
+    ("supports-serialization", "yes"),
+    ("supports-backwards-compatibility", "no"),
+    ("supports-namespace-axis", "yes"),
+    ("supports-streaming", "no"),
+    ("supports-dynamic-evaluation", "no"),
+    ("supports-higher-order-functions", "yes"),
+    ("xpath-version", "4.0"),
+    ("xsd-version", "1.1"),
+];
+
+/// `fn:system-property`: the value of an `xsl:` property, or the empty
+/// string for any other name. A name that is not a QName, or whose
+/// prefix is not bound, raises XTDE1390.
+fn system_property(
+    arg: &Sequence,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Sequence> {
+    let bad =
+        || Error::new(ErrorCode::Xtde1390, "invalid system property name");
+    let raw = match arg.first().filter(|_| arg.len() == 1) {
+        Some(item) => ctx.item_string(item)?,
+        None => return Err(bad()),
+    };
+    let raw = raw.trim();
+    let (uri, local) = if let Some(rest) = raw.strip_prefix("Q{") {
+        rest.split_once('}').ok_or_else(bad)?
+    } else if let Some((prefix, local)) = raw.split_once(':') {
+        let uri =
+            ctx.static_context().namespace_uri(prefix).ok_or_else(bad)?;
+        (uri, local)
+    } else {
+        ("", raw)
+    };
+    let name_char =
+        |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
+    if local.is_empty()
+        || local.starts_with(|c: char| c.is_ascii_digit() || c == '-')
+        || !local.chars().all(name_char)
+    {
+        return Err(bad());
+    }
+    let value = SYSTEM_PROPERTIES
+        .iter()
+        .find(|(l, _)| uri == XSL_NS && *l == local)
+        .map_or("", |(_, v)| v);
+    Ok(Sequence::from(Atomic::string(value)))
+}
+
 impl<'g> HostFunctions<'g> for XsltHost<'_, '_, 'g> {
     fn call(
         &self,
@@ -654,6 +711,21 @@ impl<'g> HostFunctions<'g> for XsltHost<'_, '_, 'g> {
         args: &[Sequence],
         ctx: &DynamicContext<'_, 'g>,
     ) -> Option<Result<Sequence>> {
+        if name.as_name().is(FN_NS, "system-property") && args.len() == 1 {
+            return Some(system_property(&args[0], ctx));
+        }
+        if name.as_name().is(FN_NS, "available-system-properties")
+            && args.is_empty()
+        {
+            return Some(Ok(SYSTEM_PROPERTIES
+                .iter()
+                .map(|(local, _)| {
+                    Item::from(Atomic::qname(
+                        OwnedName::new(XSL_NS, local).with_prefix("xsl"),
+                    ))
+                })
+                .collect()));
+        }
         // `fn:key($name, $values)`
         if name.as_name().is(FN_NS, "key") && args.len() == 2 {
             return Some(self.eval_key(&args[0], &args[1], ctx));

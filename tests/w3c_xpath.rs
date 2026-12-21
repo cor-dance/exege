@@ -39,7 +39,10 @@ fn elements<'a>(
 struct Env {
     namespaces: Vec<(String, String)>,
     resources: Vec<(String, PathBuf, Option<String>)>,
-    sources: Vec<(String, PathBuf)>,
+    /// Role, file, and the URI the document claims, if any.
+    sources: Vec<(String, PathBuf, Option<String>)>,
+    /// `Some(None)` for `#UNDEFINED`.
+    static_base: Option<Option<String>>,
     params: Vec<(String, String)>,
     formats: Vec<Format>,
 }
@@ -77,16 +80,24 @@ fn environment(
                     && attr(child, "file").is_some() =>
             {
                 let role = attr(child, "role").unwrap_or_default();
-                if role != "." && !role.starts_with('$') {
+                let by_uri = role.is_empty() && attr(child, "uri").is_some();
+                if role != "." && !role.starts_with('$') && !by_uri {
                     return Err(format!("source role {role:?}"));
                 }
-                env.sources
-                    .push((role, base.join(attr(child, "file").unwrap())));
+                env.sources.push((
+                    role,
+                    base.join(attr(child, "file").unwrap()),
+                    attr(child, "uri"),
+                ));
             }
             "param" if attr(child, "select").is_some() => env.params.push((
                 attr(child, "name").unwrap_or_default(),
                 attr(child, "select").unwrap(),
             )),
+            "static-base-uri" => {
+                let uri = attr(child, "uri").unwrap_or_default();
+                env.static_base = Some((uri != "#UNDEFINED").then_some(uri));
+            }
             "decimal-format" => {
                 let mut name = None;
                 let mut props = Vec::new();
@@ -152,6 +163,9 @@ impl TextResolver for Files {
             match self.resources.iter().find(|(u, _, _)| u == uri) {
                 Some((_, path, enc)) => (path.clone(), enc.clone()),
                 None if !uri.contains(':') => (self.base.join(uri), None),
+                None if uri.starts_with("file://") => {
+                    (PathBuf::from(&uri["file://".len()..]), None)
+                }
                 None => return Err(missing()),
             };
         let bytes = fs::read(path).map_err(|_| missing())?;
@@ -445,9 +459,12 @@ fn run_case(
         Err(reason) => return Skip(reason),
     };
     let mut sources = Vec::new();
-    for (role, path) in &env.sources {
+    for (role, path, uri) in &env.sources {
         match try_read(strings, path) {
-            Ok(d) => sources.push((role.as_str(), d)),
+            Ok(mut d) => {
+                d.set_url(&uri.clone().unwrap_or_else(|| file_url(path)));
+                sources.push((role.as_str(), d))
+            }
             Err(e) => return Skip(format!("source: {e}")),
         }
     }
@@ -458,6 +475,12 @@ fn run_case(
             resources: env.resources.clone(),
             base: base.into(),
         }));
+    let mut sc = ctx.static_context().clone();
+    match &env.static_base {
+        Some(uri) => sc.set_base_uri(uri.as_deref()),
+        None => sc.set_base_uri(Some(&file_url(&base.join("_")))),
+    }
+    ctx = ctx.with_static(sc);
     for (prefix, uri) in &env.namespaces {
         ctx.bind_namespace(prefix, uri);
     }
@@ -467,6 +490,8 @@ fn run_case(
             Some(var) => {
                 ctx.bind_var(OwnedName::new("", var), Sequence::one(node))
             }
+            // Only for fn:doc, by its URI.
+            None if role.is_empty() => {}
             None => ctx = ctx.with_context_item(node),
         }
     }
@@ -554,6 +579,14 @@ fn try_read<'g>(
     };
     Document::parse_xml(strings, xml)
         .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// A `file:` URL for `path`.
+fn file_url(path: &Path) -> String {
+    let abs = fs::canonicalize(path.parent().unwrap_or(path))
+        .map(|dir| dir.join(path.file_name().unwrap_or_default()))
+        .unwrap_or_else(|_| path.to_path_buf());
+    format!("file://{}", abs.display())
 }
 
 fn read<'g>(strings: &'g GlobalStrings, path: &Path) -> Document<'g> {
