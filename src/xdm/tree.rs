@@ -845,6 +845,11 @@ impl<'d, 'g> TreeView<'d, 'g> {
         if a == b {
             return Ordering::Equal;
         }
+        if let Some(parent) = self.parent(a) {
+            if self.parent(b) == Some(parent) {
+                return self.sibling_order(parent, a, b);
+            }
+        }
         let mut path_a = self.ancestor_chain(a);
         let mut path_b = self.ancestor_chain(b);
         path_a.reverse();
@@ -863,9 +868,15 @@ impl<'d, 'g> TreeView<'d, 'g> {
         if common == path_b.len() {
             return Ordering::Greater;
         }
-        let parent = path_a[common - 1];
-        let step_a = path_a[common];
-        let step_b = path_b[common];
+        self.sibling_order(path_a[common - 1], path_a[common], path_b[common])
+    }
+
+    fn sibling_order(
+        &self,
+        parent: NodeId,
+        step_a: NodeId,
+        step_b: NodeId,
+    ) -> Ordering {
         let a_attr = self.doc.kind(step_a) == NodeKind::Attribute;
         let b_attr = self.doc.kind(step_b) == NodeKind::Attribute;
         match (a_attr, b_attr) {
@@ -883,15 +894,25 @@ impl<'d, 'g> TreeView<'d, 'g> {
                 Ordering::Equal
             }
             (false, false) => {
-                for child in self.doc.children(self.child_container(parent)) {
-                    if child == step_a {
+                // Walk both lists forward. The later sibling reaches
+                // the end first, or one cursor reaches the other node.
+                let (mut a, mut b) = (step_a, step_b);
+                loop {
+                    let Some(next) = self.doc.next_sibling(a) else {
+                        return Ordering::Greater;
+                    };
+                    if next == step_b {
                         return Ordering::Less;
                     }
-                    if child == step_b {
+                    a = next;
+                    let Some(next) = self.doc.next_sibling(b) else {
+                        return Ordering::Less;
+                    };
+                    if next == step_a {
                         return Ordering::Greater;
                     }
+                    b = next;
                 }
-                Ordering::Equal
             }
         }
     }

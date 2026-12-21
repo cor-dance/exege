@@ -2459,6 +2459,15 @@ fn eval_path<'g>(
     }
     let base_seq = eval_expr(base, ctx, host)?;
     let len = base_seq.len();
+    // A single axis step already yields unique nodes in document
+    // order, except that namespace bindings use declaration order.
+    if let (Some(item @ Item::Node(_)), Expr::Step(axis)) =
+        (base_seq.first(), step)
+    {
+        if len == 1 && axis.axis != Axis::Namespace {
+            return eval_step(axis, &ctx.with_focus(item.clone(), 1, 1), host);
+        }
+    }
     let mut nodes: Vec<Node> = Vec::new();
     let mut values: Vec<Item> = Vec::new();
     let mut saw_nodes = false;
@@ -2524,15 +2533,10 @@ fn eval_step<'g>(
         host,
     )?;
     if step.axis.is_reverse() {
-        let mut nodes: Vec<Node> = filtered
-            .into_iter()
-            .filter_map(|i| match i {
-                Item::Node(n) => Some(n),
-                _ => None,
-            })
-            .collect();
-        sort_and_dedup_nodes(&mut nodes, ctx);
-        Ok(nodes.into_iter().map(Item::Node).collect())
+        // Predicates preserve proximity order.
+        let mut items: Vec<_> = filtered.into_iter().collect();
+        items.reverse();
+        Ok(items.into_iter().collect())
     } else {
         Ok(filtered)
     }
@@ -2886,20 +2890,31 @@ fn eval_binary<'g>(
             let mut r = extract_nodes(&eval_expr(right, ctx, host)?)?;
             sort_and_dedup_nodes(&mut l, ctx);
             sort_and_dedup_nodes(&mut r, ctx);
-            let mut out = match op {
-                BinaryOp::Union => {
-                    l.extend(r);
-                    l
+            let mut left = l.into_iter().peekable();
+            let mut right = r.into_iter().peekable();
+            let mut out = Vec::new();
+            while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
+                let order = ctx.docs.compare_nodes(a, b).ok_or_else(|| {
+                    Error::new(ErrorCode::Xpty0004, "unknown document")
+                })?;
+                let (node, keep) = match order {
+                    Ordering::Less => (left.next(), op != BinaryOp::Intersect),
+                    Ordering::Greater => (right.next(), op == BinaryOp::Union),
+                    Ordering::Equal => {
+                        right.next();
+                        (left.next(), op != BinaryOp::Except)
+                    }
+                };
+                if keep {
+                    out.extend(node);
                 }
-                BinaryOp::Intersect => {
-                    l.into_iter().filter(|n| r.contains(n)).collect()
-                }
-                BinaryOp::Except => {
-                    l.into_iter().filter(|n| !r.contains(n)).collect()
-                }
-                _ => unreachable!(),
-            };
-            sort_and_dedup_nodes(&mut out, ctx);
+            }
+            if op != BinaryOp::Intersect {
+                out.extend(left);
+            }
+            if op == BinaryOp::Union {
+                out.extend(right);
+            }
             Ok(out.into_iter().map(Item::Node).collect())
         }
         BinaryOp::Is | BinaryOp::Precedes | BinaryOp::Follows => {

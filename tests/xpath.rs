@@ -1713,3 +1713,27 @@ fn transform_initial_function_and_serialization() {
     assert!(result.contains("overrideminus</c>42"), "{result}");
     assert!(evaluate(&expr.replace("public", "private"), &doc).is_err());
 }
+
+#[test]
+fn node_sets_merge_overlaps_in_document_order() {
+    let strings = pool();
+    let doc = Document::parse_xml(
+        &strings,
+        br#"<r a="A"><n>1</n><n>2</n><n>3</n><n>4</n><n>5</n></r>"#,
+    )
+    .unwrap();
+    let left = "(/r/n[4], /r/n[2], /r/n[2], /r/@a)";
+    let right = "(/r/n[5], /r/n[2], /r/n[1])";
+    for (op, expected) in
+        [("|", "A,1,2,4,5"), ("intersect", "2"), ("except", "A,4")]
+    {
+        assert_eq!(eval_str(&format!("{left} {op} {right}"), &doc), expected);
+    }
+    assert_eq!(
+        eval_str("/r/n[5]/preceding-sibling::*[position() <= 2]", &doc),
+        "3,4"
+    );
+    assert_eq!(eval_str("/r/n[1] | ()", &doc), "1");
+    assert_eq!(eval_str("() except /r/n", &doc), "");
+    assert_eq!(eval_str("(/r/n[4], /r/n[1], /r/n[4])/self::*", &doc), "1,4");
+}
