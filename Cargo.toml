@@ -30,3 +30,8 @@ std = ["exi/std"]
 xml = ["exi/xml"]
 xslt = []
 xquery = []
+
+[[bench]]
+name = "xpath"
+harness = false
+required-features = ["std"]
