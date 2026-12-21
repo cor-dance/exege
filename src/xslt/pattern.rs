@@ -47,6 +47,9 @@ struct PatternBranch {
     rooted: bool,
     steps: Vec<PatternStep>,
     default_priority: f64,
+    /// For `.` and `.[P]` (XSLT 4.0 predicate patterns): the
+    /// predicates, each tested with the item as the only one in focus.
+    item: Option<Vec<Expr>>,
 }
 
 /// A compiled XSLT 4.0 match pattern.
@@ -95,6 +98,17 @@ impl Pattern {
         let mut branches = Vec::with_capacity(union_exprs.len());
         for u in union_exprs {
             branches.push(compile_branch(u)?);
+        }
+        // A predicate pattern stands alone: not in a union and not in
+        // parentheses.
+        let item = branches.iter().any(|b| b.item.is_some());
+        if item
+            && (branches.len() > 1 || skip_comments(input).starts_with('('))
+        {
+            return Err(Error::new(
+                ErrorCode::Xtse0340,
+                format!("invalid predicate pattern {input:?}"),
+            ));
         }
         Ok(Pattern { branches })
     }
@@ -162,6 +176,31 @@ impl Pattern {
     }
 }
 
+/// `input` after leading whitespace and XPath comments.
+fn skip_comments(mut input: &str) -> &str {
+    loop {
+        input = input.trim_start();
+        let Some(rest) = input.strip_prefix("(:") else { return input };
+        let mut depth = 1;
+        let mut chars = rest.char_indices();
+        let mut end = rest.len();
+        while let Some((i, c)) = chars.next() {
+            if c == '(' && rest[i + 1..].starts_with(':') {
+                depth += 1;
+                chars.next();
+            } else if c == ':' && rest[i + 1..].starts_with(')') {
+                depth -= 1;
+                chars.next();
+                if depth == 0 {
+                    end = i + 2;
+                    break;
+                }
+            }
+        }
+        input = &rest[end..];
+    }
+}
+
 fn flatten_union<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     match expr {
         Expr::Binary { op: BinaryOp::Union, left, right } => {
@@ -178,6 +217,25 @@ fn compile_branch(expr: &Expr) -> Result<PatternBranch> {
             rooted: true,
             steps: Vec::new(),
             default_priority: -0.5,
+            item: None,
+        });
+    }
+    // Predicate patterns: `.` has priority -1, `.[P]` has 1.
+    let item = match expr {
+        Expr::ContextItem => Some(Vec::new()),
+        Expr::Filter { base, predicates }
+            if matches!(base.as_ref(), Expr::ContextItem) =>
+        {
+            Some(predicates.clone())
+        }
+        _ => None,
+    };
+    if let Some(preds) = item {
+        return Ok(PatternBranch {
+            rooted: false,
+            steps: Vec::new(),
+            default_priority: if preds.is_empty() { -1.0 } else { 1.0 },
+            item: Some(preds),
         });
     }
     let mut rooted = false;
@@ -199,7 +257,7 @@ fn compile_branch(expr: &Expr) -> Result<PatternBranch> {
         })
         .collect();
     let default_priority = compute_default_priority(rooted, &steps);
-    Ok(PatternBranch { rooted, steps, default_priority })
+    Ok(PatternBranch { rooted, steps, default_priority, item: None })
 }
 
 fn collect_path_steps<'a>(
@@ -315,6 +373,28 @@ fn branch_matches<'g>(
     sc: &StaticContext,
     host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<bool> {
+    if let Some(preds) = &branch.item {
+        let fctx =
+            ctx.with_focus(node.clone().into(), 1, 1).with_static(sc.clone());
+        for pred in preds {
+            let res = match host {
+                Some(h) => pred.evaluate_with_host(&fctx, h)?,
+                None => pred.evaluate(&fctx)?,
+            };
+            let keep = match res.first() {
+                Some(crate::xdm::Item::Atomic(a))
+                    if res.len() == 1 && a.atomic_type().is_numeric() =>
+                {
+                    a.to_f64()? == 1.0
+                }
+                _ => res.effective_boolean_value()?,
+            };
+            if !keep {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
     if branch.steps.is_empty() {
         return Ok(branch.rooted
             && matches!(node, Node::Dom { id, .. } if view.kind(*id) == Some(XdmNodeKind::Document)));

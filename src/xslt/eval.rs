@@ -28,7 +28,7 @@ use exi::dom::{Document, NodeId};
 
 use crate::xdm::{
     Atomic, AtomizationMode, DocId, DocSet, Item, Node, Sequence, TreeView,
-    XdmNodeKind,
+    XdmArray, XdmMap, XdmNodeKind,
 };
 use crate::xpath::{
     DynamicContext, Expr, HostFunctions, NameTest, QNameRef, StaticContext,
@@ -595,6 +595,7 @@ impl Stylesheet {
             active_templates: Vec::new(),
             depth: 0,
             secondary: Vec::new(),
+            iteration: None,
         };
         if let Some(name) = &opts.initial_template {
             let tmpl = self.named_template(name)?;
@@ -711,6 +712,40 @@ impl<'g> HostFunctions<'g> for XsltHost<'_, '_, 'g> {
         args: &[Sequence],
         ctx: &DynamicContext<'_, 'g>,
     ) -> Option<Result<Sequence>> {
+        if name.as_name().uri() == FN_NS {
+            match (name.as_name().local_name(), args.len()) {
+                // Without streaming, a copy is the node itself.
+                ("copy-of" | "snapshot", 1) => {
+                    return Some(Ok(args[0].clone()));
+                }
+                ("copy-of" | "snapshot", 0) => {
+                    return Some(
+                        ctx.context_item()
+                            .cloned()
+                            .map(Sequence::one)
+                            .ok_or_else(|| {
+                                Error::new(
+                                    ErrorCode::Xpdy0002,
+                                    "context item is absent",
+                                )
+                            }),
+                    );
+                }
+                // exi keeps no unparsed entities.
+                (
+                    "unparsed-entity-uri" | "unparsed-entity-public-id",
+                    1 | 2,
+                ) => {
+                    return Some(Ok(Sequence::from(Atomic::string(""))));
+                }
+                _ => {}
+            }
+        }
+        if name.as_name().is(FN_NS, "function-available")
+            && matches!(args.len(), 1 | 2)
+        {
+            return Some(self.function_available(args, ctx));
+        }
         if name.as_name().is(FN_NS, "system-property") && args.len() == 1 {
             return Some(system_property(&args[0], ctx));
         }
@@ -736,13 +771,29 @@ impl<'g> HostFunctions<'g> for XsltHost<'_, '_, 'g> {
                 let mut seen = Vec::new();
                 for item in args[0].iter() {
                     let uri = ctx.item_string(item)?;
-                    let Some((_, id)) =
-                        self.ext_docs.iter().find(|(k, _)| k.as_ref() == uri)
-                    else {
-                        return Err(Error::new(
-                            ErrorCode::Fodc0002,
-                            format!("document not available: {uri}"),
-                        ));
+                    let found;
+                    let id = match self
+                        .ext_docs
+                        .iter()
+                        .find(|(k, _)| k.as_ref() == uri)
+                    {
+                        Some((_, id)) => id,
+                        None => {
+                            let call = Expr::FunctionCall {
+                                name: QNameRef::Braced {
+                                    uri: FN_NS.into(),
+                                    local: "doc".into(),
+                                },
+                                args: vec![Expr::Literal(Atomic::string(
+                                    &uri,
+                                ))],
+                            };
+                            found = call.evaluate_with_host(ctx, self)?;
+                            match found.first() {
+                                Some(Item::Node(n)) => &n.doc_id(),
+                                _ => continue,
+                            }
+                        }
                     };
                     if !seen.contains(id) {
                         seen.push(*id);
@@ -755,38 +806,29 @@ impl<'g> HostFunctions<'g> for XsltHost<'_, '_, 'g> {
                 Ok(result)
             })());
         }
-        // `fn:doc($uri)`
-        if name.as_name().is(FN_NS, "doc") && args.len() == 1 {
-            return Some((|| {
-                let Some(item) = args[0].first() else {
-                    return Ok(Sequence::empty());
-                };
-                let uri = ctx.item_string(item)?;
-                let Some((_, doc_id)) =
+        // `fn:doc` and `fn:doc-available` for the documents given with
+        // the transformation. Others are left to the built-in `fn:doc`.
+        if (name.as_name().is(FN_NS, "doc")
+            || name.as_name().is(FN_NS, "doc-available"))
+            && args.len() == 1
+        {
+            let uri = args[0].first().map(|item| ctx.item_string(item));
+            let found = match &uri {
+                Some(Ok(uri)) => {
                     self.ext_docs.iter().find(|(k, _)| k.as_ref() == uri)
-                else {
-                    return Err(Error::new(
-                        ErrorCode::Fodc0002,
-                        format!("document not available: {uri}"),
-                    ));
-                };
-                let view = ctx.view(*doc_id)?;
-                Ok(Sequence::one(Item::Node(Node::dom(
+                }
+                _ => None,
+            };
+            let (_, doc_id) = found?;
+            if name.as_name().local_name() == "doc-available" {
+                return Some(Ok(Sequence::from(Atomic::boolean(true))));
+            }
+            return Some(ctx.view(*doc_id).map(|view| {
+                Sequence::one(Item::Node(Node::dom(
                     *doc_id,
                     view.document_node(),
-                ))))
-            })());
-        }
-        // `fn:doc-available($uri)`
-        if name.as_name().is(FN_NS, "doc-available") && args.len() == 1 {
-            return Some((|| {
-                let Some(item) = args[0].first() else {
-                    return Ok(Sequence::from(Atomic::boolean(false)));
-                };
-                let uri = ctx.item_string(item)?;
-                let ok = self.ext_docs.iter().any(|(k, _)| k.as_ref() == uri);
-                Ok(Sequence::from(Atomic::boolean(ok)))
-            })());
+                )))
+            }));
         }
         // User-defined `xsl:function` matching `(name, arity)`,
         // picking the highest `(precedence, order)`.
@@ -874,6 +916,78 @@ impl<'s, 'd, 'g> XsltHost<'s, 'd, 'g> {
             fctx.bind_var(param.name.clone(), val.clone());
         }
         eval_seq_body(&func.body, &mut fctx, self)
+    }
+}
+
+/// Functions the XSLT host defines, with their arities.
+const XSLT_FUNCTIONS: &[(&str, &[usize])] = &[
+    ("key", &[2, 3]),
+    ("document", &[1, 2]),
+    ("current", &[0]),
+    ("current-group", &[0]),
+    ("current-grouping-key", &[0]),
+    ("regex-group", &[1]),
+    ("system-property", &[1]),
+    ("available-system-properties", &[0]),
+    ("function-available", &[1, 2]),
+    ("copy-of", &[0, 1]),
+    ("snapshot", &[0, 1]),
+    ("unparsed-entity-uri", &[1, 2]),
+    ("unparsed-entity-public-id", &[1, 2]),
+];
+
+impl XsltHost<'_, '_, '_> {
+    /// `fn:function-available`: stylesheet functions, the functions of
+    /// XSLT and the built-in ones. A name that is not an EQName, or
+    /// whose prefix is not bound, raises XTDE1400.
+    fn function_available(
+        &self,
+        args: &[Sequence],
+        ctx: &DynamicContext<'_, '_>,
+    ) -> Result<Sequence> {
+        let bad = || Error::new(ErrorCode::Xtde1400, "invalid function name");
+        let raw = match args[0].first().filter(|_| args[0].len() == 1) {
+            Some(item) => ctx.item_string(item)?,
+            None => return Err(bad()),
+        };
+        let raw = raw.trim();
+        let (uri, local) = if let Some(rest) = raw.strip_prefix("Q{") {
+            rest.split_once('}').ok_or_else(bad)?
+        } else if let Some((prefix, local)) = raw.split_once(':') {
+            let uri =
+                ctx.static_context().namespace_uri(prefix).ok_or_else(bad)?;
+            (uri, local)
+        } else {
+            (FN_NS, raw)
+        };
+        let name_char =
+            |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
+        if local.is_empty()
+            || local.starts_with(|c: char| c.is_ascii_digit() || c == '-')
+            || !local.chars().all(name_char)
+        {
+            return Err(bad());
+        }
+        let arity = match args.get(1).and_then(|a| a.first()) {
+            Some(Item::Atomic(a)) => Some(a.to_f64()? as usize),
+            _ => None,
+        };
+        let fits = |n: usize| arity.is_none_or(|a| a == n);
+        let user =
+            self.sheet.functions.iter().any(|f| {
+                f.name.as_name().is(uri, local) && fits(f.params.len())
+            });
+        let xslt = uri == FN_NS
+            && XSLT_FUNCTIONS
+                .iter()
+                .any(|(l, ns)| *l == local && ns.iter().any(|&n| fits(n)));
+        let builtin = match arity {
+            Some(n) => crate::xpath::eval::function_available(uri, local, n),
+            None => (0..=16).any(|n| {
+                crate::xpath::eval::function_available(uri, local, n)
+            }),
+        };
+        Ok(Sequence::from(Atomic::boolean(user || xslt || builtin)))
     }
 }
 
@@ -1101,6 +1215,56 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
         Ok(())
     }
 
+    /// Declares a namespace on the open element (`xsl:namespace`).
+    fn emit_namespace(
+        &mut self,
+        prefix: Option<&str>,
+        uri: &str,
+    ) -> Result<()> {
+        let (el, is_doc, has_child) = {
+            let p = self.current();
+            (p.id, p.is_doc, p.has_child)
+        };
+        if is_doc || self.sequence_root && self.stack.len() == 1 {
+            return Err(Error::new(
+                ErrorCode::Xtde0420,
+                "namespace node outside an element",
+            ));
+        }
+        if has_child {
+            return Err(Error::new(
+                ErrorCode::Xtde0410,
+                "namespace node after child node",
+            ));
+        }
+        if self.dst.search_ns(el, prefix) == Some(uri) {
+            return Ok(());
+        }
+        let (el_uri, el_prefix) = match self.dst.name(el) {
+            Some(n) => (n.uri().to_string(), n.prefix().map(str::to_string)),
+            None => (String::new(), None),
+        };
+        if el_prefix.as_deref() == prefix && el_uri != uri {
+            return Err(Error::new(
+                ErrorCode::Xtde0430,
+                "namespace conflicts with the element's own",
+            ));
+        }
+        if prefix.is_none() && el_uri.is_empty() {
+            return Err(Error::new(
+                ErrorCode::Xtde0440,
+                "default namespace on an element in no namespace",
+            ));
+        }
+        self.dst.declare_ns(el, prefix, uri).map_err(|_| {
+            Error::new(
+                ErrorCode::Xtde0430,
+                "two namespace nodes with one prefix and different URIs",
+            )
+        })?;
+        Ok(())
+    }
+
     fn emit_comment(&mut self, text: &str) -> Result<()> {
         self.charge_node()?;
         let node = self.dst.new_comment(text);
@@ -1161,6 +1325,15 @@ struct Engine<'s, 'd, 'g, 'h> {
     active_templates: Vec<ActiveTemplate>,
     depth: usize,
     secondary: Vec<(Box<str>, Document<'g>)>,
+    /// Set by `xsl:next-iteration` or `xsl:break`, which come last, so
+    /// the bodies around them stop until `xsl:iterate` reads it.
+    iteration: Option<Step>,
+}
+
+/// What ends one pass of `xsl:iterate`.
+enum Step {
+    Next(Vec<(OwnedName, Sequence)>),
+    Break,
 }
 
 fn merge_params(
@@ -1521,6 +1694,9 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
         let initial_count = builder.node_count;
         let mut empty = None;
         for instr in body {
+            if self.iteration.is_some() {
+                break;
+            }
             match instr {
                 Instruction::OnEmpty(fallback) => {
                     if *empty
@@ -1955,46 +2131,137 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     let ictx =
                         local_ctx.clone().with_static(static_ctx.clone());
                     let seq = select.evaluate_with_host(&ictx, self.host)?;
-                    for item in seq.iter() {
-                        match item {
-                            Item::Node(Node::Dom { doc, id }) => {
-                                let src_doc = ictx
-                                    .docs()
-                                    .get_doc(*doc)
-                                    .ok_or_else(|| {
-                                        Error::new(
-                                            ErrorCode::Xpty0004,
-                                            "unknown node document",
-                                        )
-                                    })?;
-                                if src_doc.kind(*id)
-                                    == exi::dom::NodeKind::Attribute
-                                {
-                                    self.exec_copy(
-                                        item,
-                                        &[],
-                                        &[],
-                                        &ictx,
-                                        mode,
-                                        tunnel_params,
-                                        builder,
-                                    )?;
-                                } else if src_doc.kind(*id)
-                                    == exi::dom::NodeKind::Document
-                                {
-                                    for c in src_doc.children(*id) {
-                                        builder.import_subtree(src_doc, c)?;
+                    self.emit_items(
+                        &seq,
+                        &ictx,
+                        mode,
+                        tunnel_params,
+                        builder,
+                    )?;
+                }
+                Instruction::PerformSort { .. }
+                | Instruction::Map { .. }
+                | Instruction::MapEntry { .. }
+                | Instruction::Array(_)
+                | Instruction::ArrayMember(_)
+                | Instruction::Namespace { .. } => {
+                    let seq = eval_seq_body(
+                        core::slice::from_ref(instr),
+                        &mut local_ctx.clone(),
+                        self.host,
+                    )?;
+                    self.emit_items(
+                        &seq,
+                        &local_ctx,
+                        mode,
+                        tunnel_params,
+                        builder,
+                    )?;
+                }
+                Instruction::Document(body) => {
+                    self.exec_body(
+                        body,
+                        &local_ctx,
+                        mode,
+                        tunnel_params,
+                        builder,
+                    )?;
+                }
+                Instruction::SourceDocument { href, body, static_ctx } => {
+                    let ictx =
+                        local_ctx.clone().with_static(static_ctx.clone());
+                    let node = source_document(href, &ictx, self.host)?;
+                    let fctx = ictx.with_focus(node, 1, 1);
+                    self.exec_body(body, &fctx, mode, tunnel_params, builder)?;
+                }
+                Instruction::Iterate {
+                    select,
+                    params,
+                    on_completion,
+                    body,
+                    static_ctx,
+                } => {
+                    let ictx =
+                        local_ctx.clone().with_static(static_ctx.clone());
+                    let items: Vec<Item> = select
+                        .evaluate_with_host(&ictx, self.host)?
+                        .into_iter()
+                        .collect();
+                    let (mut values, _) =
+                        self.eval_params(params, &mut ictx.clone())?;
+                    let outer = self.iteration.take();
+                    let size = items.len();
+                    let mut broke = false;
+                    for (idx, item) in items.into_iter().enumerate() {
+                        let mut fctx = local_ctx
+                            .with_focus(item.clone(), idx + 1, size)
+                            .with_current_item(item);
+                        for (n, v) in &values {
+                            fctx.bind_var(n.clone(), v.clone());
+                        }
+                        self.exec_body(
+                            body,
+                            &fctx,
+                            mode,
+                            tunnel_params,
+                            builder,
+                        )?;
+                        match self.iteration.take() {
+                            Some(Step::Break) => {
+                                broke = true;
+                                break;
+                            }
+                            Some(Step::Next(updates)) => {
+                                for (n, v) in updates {
+                                    if let Some(slot) = values
+                                        .iter_mut()
+                                        .find(|(k, _)| *k == n)
+                                    {
+                                        slot.1 = v;
                                     }
-                                } else {
-                                    builder.import_subtree(src_doc, *id)?;
                                 }
                             }
-                            Item::Atomic(a) => {
-                                builder.emit_atomic(a)?;
-                            }
-                            _ => {}
+                            None => {}
                         }
                     }
+                    if let (false, Some(done)) = (broke, on_completion) {
+                        let mut cctx = local_ctx.without_focus();
+                        for (n, v) in &values {
+                            cctx.bind_var(n.clone(), v.clone());
+                        }
+                        self.exec_body(
+                            done,
+                            &cctx,
+                            mode,
+                            tunnel_params,
+                            builder,
+                        )?;
+                    }
+                    self.iteration = outer;
+                }
+                Instruction::NextIteration(with_params) => {
+                    let (updates, _) =
+                        self.eval_params(with_params, &mut local_ctx.clone())?;
+                    self.iteration = Some(Step::Next(updates));
+                }
+                Instruction::Break(body) => {
+                    self.exec_body(
+                        body,
+                        &local_ctx,
+                        mode,
+                        tunnel_params,
+                        builder,
+                    )?;
+                    self.iteration = Some(Step::Break);
+                }
+                Instruction::WherePopulated(body) => {
+                    self.exec_where_populated(
+                        body,
+                        &local_ctx,
+                        mode,
+                        tunnel_params,
+                        builder,
+                    )?;
                 }
                 Instruction::Element {
                     name,
@@ -2510,6 +2777,111 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
         Ok((normal, tunnel))
     }
 
+    /// Adds the items of `seq` to the result: nodes are copied, atomic
+    /// values become text.
+    fn emit_items(
+        &mut self,
+        seq: &Sequence,
+        ctx: &DynamicContext<'d, 'g>,
+        mode: &ModeName,
+        tunnel_params: &[(OwnedName, Sequence)],
+        builder: &mut ResultBuilder<'_, 'g>,
+    ) -> Result<()> {
+        for item in seq.iter() {
+            match item {
+                Item::Node(Node::Dom { doc, id }) => {
+                    let src_doc =
+                        ctx.docs().get_doc(*doc).ok_or_else(|| {
+                            Error::new(
+                                ErrorCode::Xpty0004,
+                                "unknown node document",
+                            )
+                        })?;
+                    if src_doc.kind(*id) == exi::dom::NodeKind::Attribute {
+                        self.exec_copy(
+                            item,
+                            &[],
+                            &[],
+                            ctx,
+                            mode,
+                            tunnel_params,
+                            builder,
+                        )?;
+                    } else if src_doc.kind(*id) == exi::dom::NodeKind::Document
+                    {
+                        for c in src_doc.children(*id) {
+                            builder.import_subtree(src_doc, c)?;
+                        }
+                    } else {
+                        builder.import_subtree(src_doc, *id)?;
+                    }
+                }
+                Item::Atomic(a) => {
+                    builder.emit_atomic(a)?;
+                }
+                Item::Node(Node::Namespace(ns)) => {
+                    builder.emit_namespace(ns.prefix(), ns.uri())?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// `xsl:where-populated`: builds the body apart, then keeps the
+    /// nodes that are not empty. Documents and elements without
+    /// children, and other nodes with an empty string value, are empty.
+    fn exec_where_populated(
+        &mut self,
+        body: &[Instruction],
+        ctx: &DynamicContext<'d, 'g>,
+        mode: &ModeName,
+        tunnel_params: &[(OwnedName, Sequence)],
+        builder: &mut ResultBuilder<'_, 'g>,
+    ) -> Result<()> {
+        let mut staged = Document::new(self.source.strings());
+        let root = staged.new_element("_exege_where")?;
+        staged.set_root(root)?;
+        let mut staged_builder = ResultBuilder {
+            dst: &mut staged,
+            stack: vec![Frame {
+                id: root,
+                is_doc: false,
+                last_atomic: false,
+                has_child: false,
+            }],
+            simple_content: false,
+            sequence_root: false,
+            node_count: 0,
+            max_nodes: builder.max_nodes.saturating_sub(builder.node_count),
+        };
+        self.exec_body(body, ctx, mode, tunnel_params, &mut staged_builder)?;
+        let view = TreeView::new(&staged);
+        for attr in view.attributes(root) {
+            let value = staged.content(attr);
+            if let (Some(name), false) =
+                (view.node_name(attr), value.is_empty())
+            {
+                builder.emit_attribute(
+                    name.to_owned(),
+                    exi::OwnedValue::Str(value.into_boxed_str()),
+                )?;
+            }
+        }
+        for c in staged.children(root) {
+            let empty = match staged.kind(c) {
+                exi::dom::NodeKind::Element => {
+                    staged.children(c).next().is_none()
+                }
+                _ => staged.content(c).is_empty(),
+            };
+            if !empty {
+                builder.import_subtree(&staged, c)?;
+            }
+        }
+        Ok(())
+    }
+
     fn eval_body_text(
         &mut self,
         body: &[Instruction],
@@ -2543,8 +2915,15 @@ fn body_constructs_nodes(body: &[Instruction]) -> bool {
         | Instruction::Copy { .. }
         | Instruction::CopyOf { .. }
         | Instruction::Comment { .. }
-        | Instruction::ProcessingInstruction { .. } => true,
-        Instruction::SequenceBody(body) | Instruction::If { body, .. } => {
+        | Instruction::ProcessingInstruction { .. }
+        | Instruction::Document(_)
+        | Instruction::Namespace { .. } => true,
+        Instruction::SequenceBody(body)
+        | Instruction::If { body, .. }
+        | Instruction::WherePopulated(body)
+        | Instruction::Break(body)
+        | Instruction::Iterate { body, .. }
+        | Instruction::SourceDocument { body, .. } => {
             body_constructs_nodes(body)
         }
         Instruction::Choose { when, otherwise } => {
@@ -2882,6 +3261,127 @@ fn eval_seq_body<'d, 'g>(
                     out = out.concat(eval_seq_body(body, &mut fctx, host)?);
                 }
             }
+            Instruction::PerformSort { select, sorts, body, static_ctx } => {
+                let ictx = ctx.clone().with_static(static_ctx.clone());
+                let seq = match select {
+                    Some(sel) => sel.evaluate_with_host(&ictx, host)?,
+                    None => eval_seq_body(body, &mut ctx.clone(), host)?,
+                };
+                let mut items: Vec<Item> = seq.into_iter().collect();
+                sort_items(&mut items, sorts, ctx, host)?;
+                out = out.concat(Sequence::from_items(items));
+            }
+            Instruction::Map { body, duplicates, static_ctx } => {
+                let seq = eval_seq_body(body, &mut ctx.clone(), host)?;
+                let ictx = ctx.clone().with_static(static_ctx.clone());
+                let map = merge_maps(&seq, duplicates.as_ref(), &ictx, host)?;
+                out.push(Item::Map(Rc::new(map)));
+            }
+            Instruction::MapEntry { key, value, static_ctx } => {
+                let ictx = ctx.clone().with_static(static_ctx.clone());
+                let keys = ctx.docs().atomize_sequence(
+                    &key.evaluate_with_host(&ictx, host)?,
+                    ctx.atomization(),
+                )?;
+                let [key] = <[Atomic; 1]>::try_from(keys).map_err(|_| {
+                    Error::new(
+                        ErrorCode::Xpty0004,
+                        "xsl:map-entry key must be one atomic value",
+                    )
+                })?;
+                let mut map = XdmMap::new();
+                map.insert(key, eval_seq_body(value, &mut ctx.clone(), host)?);
+                out.push(Item::Map(Rc::new(map)));
+            }
+            Instruction::Array(body) => {
+                let mut members = Vec::new();
+                for part in body {
+                    match part {
+                        Instruction::ArrayMember(value) => members.push(
+                            eval_seq_body(value, &mut ctx.clone(), host)?,
+                        ),
+                        _ => members.extend(
+                            eval_seq_body(
+                                core::slice::from_ref(part),
+                                &mut ctx.clone(),
+                                host,
+                            )?
+                            .into_iter()
+                            .map(Sequence::one),
+                        ),
+                    }
+                }
+                out.push(Item::Array(Rc::new(XdmArray::from_members(
+                    members,
+                ))));
+            }
+            Instruction::ArrayMember(value) => {
+                let member = eval_seq_body(value, &mut ctx.clone(), host)?;
+                out.push(Item::Array(Rc::new(XdmArray::from_members(vec![
+                    member,
+                ]))));
+            }
+            Instruction::Document(body) => {
+                let mut doc = Document::new(host.source.strings());
+                let doc_node = doc.document_node();
+                let mut builder = ResultBuilder {
+                    dst: &mut doc,
+                    stack: vec![Frame {
+                        id: doc_node,
+                        is_doc: true,
+                        last_atomic: false,
+                        has_child: false,
+                    }],
+                    simple_content: false,
+                    sequence_root: false,
+                    node_count: 0,
+                    max_nodes: host.max_output_nodes,
+                };
+                let mut engine = Engine {
+                    sheet: host.sheet,
+                    source: host.source,
+                    host,
+                    active_templates: Vec::new(),
+                    depth: ctx.call_depth(),
+                    secondary: Vec::new(),
+                    iteration: None,
+                };
+                engine.exec_body(
+                    body,
+                    ctx,
+                    &ModeName::Default,
+                    &[],
+                    &mut builder,
+                )?;
+                let id = ctx.docs().add_created(doc);
+                out.push(Item::Node(Node::dom(id, doc_node)));
+            }
+            Instruction::SourceDocument { href, body, static_ctx } => {
+                let ictx = ctx.clone().with_static(static_ctx.clone());
+                let node = source_document(href, &ictx, host)?;
+                let mut fctx = ctx.with_focus(node, 1, 1);
+                out = out.concat(eval_seq_body(body, &mut fctx, host)?);
+            }
+            Instruction::Namespace { name, value, static_ctx } => {
+                let ictx = ctx.clone().with_static(static_ctx.clone());
+                let prefix = name.evaluate_with_host(&ictx, host)?;
+                let seq = eval_seq_body(value, &mut ctx.clone(), host)?;
+                let uri = join_seq(&seq, "", &ictx)?;
+                check_namespace(&prefix, &uri)?;
+                let mut doc = Document::new(host.source.strings());
+                let el = doc.new_element("_exege_ns")?;
+                doc.set_root(el)?;
+                let id = ctx.docs().add_created(doc);
+                let prefix = Some(prefix.as_str()).filter(|p| !p.is_empty());
+                out.push(Item::Node(Node::namespace(id, el, prefix, &uri)));
+            }
+            Instruction::WherePopulated(body) => {
+                for item in eval_seq_body(body, &mut ctx.clone(), host)? {
+                    if !is_empty_item(&item, ctx) {
+                        out.push(item);
+                    }
+                }
+            }
             other => {
                 let mut tmp_doc = Document::new(host.source.strings());
                 let wrapper = tmp_doc.new_element("_exege_tmp")?;
@@ -2906,6 +3406,7 @@ fn eval_seq_body<'d, 'g>(
                     active_templates: Vec::new(),
                     depth: ctx.call_depth(),
                     secondary: Vec::new(),
+                    iteration: None,
                 };
                 engine.exec_body(
                     core::slice::from_ref(other),
@@ -2930,6 +3431,129 @@ fn eval_seq_body<'d, 'g>(
                     }
                 }
             }
+        }
+    }
+    Ok(out)
+}
+
+/// The document node `xsl:source-document` reads: `fn:doc` of its
+/// `href`, so the host's documents come first.
+fn source_document<'g>(
+    href: &crate::xslt::avt::ValueTemplate,
+    ctx: &DynamicContext<'_, 'g>,
+    host: &XsltHost<'_, '_, 'g>,
+) -> Result<Item> {
+    let uri = href.evaluate_with_host(ctx, host)?;
+    let call = Expr::FunctionCall {
+        name: QNameRef::Braced { uri: FN_NS.into(), local: "doc".into() },
+        args: vec![Expr::Literal(Atomic::string(&uri))],
+    };
+    call.evaluate_with_host(ctx, host)?
+        .first()
+        .cloned()
+        .ok_or_else(|| Error::new(ErrorCode::Fodc0002, "no document"))
+}
+
+/// Checks a namespace node made by `xsl:namespace`.
+fn check_namespace(prefix: &str, uri: &str) -> Result<()> {
+    const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+    let ncname = prefix.chars().enumerate().all(|(i, c)| {
+        c.is_alphabetic()
+            || c == '_'
+            || i > 0 && (c.is_alphanumeric() || matches!(c, '-' | '.'))
+    });
+    if !ncname || prefix == "xmlns" {
+        return Err(Error::new(
+            ErrorCode::Xtde0920,
+            format!("invalid namespace prefix {prefix:?}"),
+        ));
+    }
+    if uri == "http://www.w3.org/2000/xmlns/"
+        || (prefix == "xml") != (uri == XML_NS)
+    {
+        return Err(Error::new(
+            ErrorCode::Xtde0925,
+            "the xml and xmlns namespaces are reserved",
+        ));
+    }
+    if uri.is_empty() {
+        return Err(Error::new(ErrorCode::Xtde0930, "empty namespace URI"));
+    }
+    Ok(())
+}
+
+/// Whether `xsl:where-populated` drops `item`.
+fn is_empty_item(item: &Item, ctx: &DynamicContext<'_, '_>) -> bool {
+    match item {
+        Item::Node(Node::Dom { doc, id }) => {
+            let Some(d) = ctx.docs().get_doc(*doc) else { return false };
+            match d.kind(*id) {
+                exi::dom::NodeKind::Element | exi::dom::NodeKind::Document => {
+                    d.children(*id).next().is_none()
+                }
+                _ => d.content(*id).is_empty(),
+            }
+        }
+        Item::Node(Node::Namespace(ns)) => ns.uri().is_empty(),
+        Item::Atomic(a) => a.to_xpath_string().is_empty(),
+        Item::Map(m) => m.is_empty(),
+        Item::Array(a) => a.is_empty(),
+        Item::Function(_) => false,
+    }
+}
+
+/// Merges the maps of `xsl:map`. A key in two maps raises XTDE3365,
+/// unless `duplicates` gives a function to combine the two values.
+fn merge_maps<'g>(
+    seq: &Sequence,
+    duplicates: Option<&Expr>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: &XsltHost<'_, '_, 'g>,
+) -> Result<XdmMap> {
+    let mut out = XdmMap::new();
+    for item in seq.iter() {
+        let Item::Map(m) = item else {
+            return Err(Error::new(
+                ErrorCode::Xpty0004,
+                "xsl:map content must be maps",
+            ));
+        };
+        for (k, v) in m.entries() {
+            let value = match (out.get(k), duplicates) {
+                (None, _) => v.clone(),
+                (Some(_), None) => {
+                    return Err(Error::new(
+                        ErrorCode::Xtde3365,
+                        format!(
+                            "duplicate key {} in xsl:map",
+                            k.to_xpath_string()
+                        ),
+                    ));
+                }
+                (Some(old), Some(f)) => {
+                    let var = |n: &str| {
+                        Expr::VarRef(QNameRef::Braced {
+                            uri: "urn:exege:xsl-map".into(),
+                            local: n.into(),
+                        })
+                    };
+                    let mut dctx = ctx.clone();
+                    dctx.bind_var(
+                        OwnedName::new("urn:exege:xsl-map", "a"),
+                        old.clone(),
+                    );
+                    dctx.bind_var(
+                        OwnedName::new("urn:exege:xsl-map", "b"),
+                        v.clone(),
+                    );
+                    let call = Expr::DynamicCall {
+                        callee: Box::new(f.clone()),
+                        args: vec![Some(var("a")), Some(var("b"))],
+                    };
+                    call.evaluate_with_host(&dctx, host)?
+                }
+            };
+            out.insert(k.clone(), value);
         }
     }
     Ok(out)
@@ -2997,6 +3621,7 @@ fn eval_var_value<'d, 'g>(
                     active_templates: Vec::new(),
                     depth: ctx.call_depth(),
                     secondary: Vec::new(),
+                    iteration: None,
                 };
                 engine.exec_body(
                     body,
@@ -3018,6 +3643,7 @@ fn eval_var_value<'d, 'g>(
                 active_templates: Vec::new(),
                 depth: ctx.call_depth(),
                 secondary: Vec::new(),
+                iteration: None,
             };
             let text = engine.eval_body_text(body, ctx)?;
             Ok(Sequence::from(Atomic::string(&text)))

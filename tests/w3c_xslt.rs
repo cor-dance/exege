@@ -67,11 +67,21 @@ struct Texts {
 impl TextResolver for Texts {
     fn text(&self, uri: &str, _: Option<&str>) -> exege::Result<String> {
         let missing = |msg: String| Error::new(ErrorCode::Fout1170, msg);
-        if uri.contains(':') {
-            return Err(missing(format!("not a local file: {uri}")));
-        }
-        let data = load(&self.base, &self.dir, uri)
-            .map_err(|_| missing(format!("no file {uri}")))?;
+        let data = match uri.strip_prefix("file://") {
+            // Only files inside the test suite.
+            Some(path)
+                if std::fs::canonicalize(&self.base)
+                    .is_ok_and(|base| Path::new(path).starts_with(base)) =>
+            {
+                std::fs::read(path)
+                    .map_err(|_| missing(format!("no file {uri}")))?
+            }
+            _ if uri.contains(':') => {
+                return Err(missing(format!("not a local file: {uri}")));
+            }
+            _ => load(&self.base, &self.dir, uri)
+                .map_err(|_| missing(format!("no file {uri}")))?,
+        };
         let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
         String::from_utf8(data.to_vec())
             .map_err(|_| Error::new(ErrorCode::Fout1190, "not UTF-8"))

@@ -371,6 +371,62 @@ pub enum Instruction {
         body: Vec<Instruction>,
         static_ctx: StaticContext,
     },
+    /// `xsl:perform-sort`: the items of `select`, or of the body,
+    /// sorted.
+    PerformSort {
+        select: Option<Expr>,
+        sorts: Vec<SortKey>,
+        body: Vec<Instruction>,
+        static_ctx: StaticContext,
+    },
+    /// `xsl:map`: the maps the body returns, merged. Without
+    /// `duplicates`, a key in two of them raises XTDE3365.
+    Map {
+        body: Vec<Instruction>,
+        duplicates: Option<Expr>,
+        static_ctx: StaticContext,
+    },
+    /// `xsl:map-entry`: a map of one key.
+    MapEntry {
+        key: Expr,
+        value: Vec<Instruction>,
+        static_ctx: StaticContext,
+    },
+    /// `xsl:array`: each item of the body is a member, except that
+    /// `xsl:array-member` gives one member of any length.
+    Array(Vec<Instruction>),
+    /// `xsl:array-member`, inside `xsl:array`.
+    ArrayMember(Vec<Instruction>),
+    /// `xsl:document`: a new document node.
+    Document(Vec<Instruction>),
+    /// `xsl:source-document`: the body with the document at `href` as
+    /// the context item.
+    SourceDocument {
+        href: ValueTemplate,
+        body: Vec<Instruction>,
+        static_ctx: StaticContext,
+    },
+    /// `xsl:namespace`: a namespace node.
+    Namespace {
+        name: ValueTemplate,
+        value: Vec<Instruction>,
+        static_ctx: StaticContext,
+    },
+    /// `xsl:where-populated`: the body without its empty nodes.
+    WherePopulated(Vec<Instruction>),
+    /// `xsl:iterate`: the body once for each item of `select`, with
+    /// `params` carried from one item to the next.
+    Iterate {
+        select: Expr,
+        params: Vec<ParamDecl>,
+        on_completion: Option<Vec<Instruction>>,
+        body: Vec<Instruction>,
+        static_ctx: StaticContext,
+    },
+    /// `xsl:next-iteration`: the parameters for the next item.
+    NextIteration(Vec<ParamDecl>),
+    /// `xsl:break`: its content, then the end of `xsl:iterate`.
+    Break(Vec<Instruction>),
 }
 
 /// A stylesheet module returned by a [`ModuleResolver`].
@@ -1082,7 +1138,13 @@ struct ModuleCompiler<'r, 'g> {
     output: OutputProperties,
     /// Every module's `xsl:decimal-format` declarations so far.
     decimal_formats: Vec<NamedFormat>,
+    /// Every module's `xsl:namespace-alias` declarations so far.
+    aliases: Vec<Alias>,
 }
+
+/// A namespace alias: the stylesheet URI, and the result prefix and URI
+/// that replace it.
+type Alias = (Box<str>, Option<Box<str>>, Box<str>);
 
 /// A decimal format and its name, `None` for the default one.
 type NamedFormat = (Option<OwnedName>, DecimalFormat);
@@ -1163,6 +1225,8 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
             excluded_uris: vec![XSL_NS.into()],
             default_xpath_ns: "".into(),
             decimal_formats: Rc::from(self.decimal_formats.clone()),
+            aliases: Rc::from(self.aliases.clone()),
+            in_iterate: false,
             base_uri: doc.url().or(base_uri).map(Rc::from),
         };
         if root_name.uri() != XSL_NS {
@@ -1207,8 +1271,14 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
             if is_xsl_element(child, &view, "decimal-format") {
                 self.add_decimal_format(child, &view)?;
             }
+            if is_xsl_element(child, &view, "namespace-alias") {
+                let alias = namespace_alias(child, &view)?;
+                self.aliases.retain(|a| a.0 != alias.0);
+                self.aliases.push(alias);
+            }
         }
         root_state.decimal_formats = Rc::from(self.decimal_formats.clone());
+        root_state.aliases = Rc::from(self.aliases.clone());
 
         if self.loaded_modules == 1 {
             self.default_mode = root_state.default_mode.clone();
@@ -1279,6 +1349,7 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                 res?;
                 root_state.decimal_formats =
                     Rc::from(self.decimal_formats.clone());
+                root_state.aliases = Rc::from(self.aliases.clone());
                 continue;
             }
 
@@ -1332,6 +1403,7 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                 res?;
                 root_state.decimal_formats =
                     Rc::from(self.decimal_formats.clone());
+                root_state.aliases = Rc::from(self.aliases.clone());
                 continue;
             }
 
@@ -1486,7 +1558,7 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                     });
                 }
                 // Read before the other declarations.
-                "decimal-format" => {}
+                "decimal-format" | "namespace-alias" => {}
                 "strip-space" | "preserve-space" => {
                     let strip = local == "strip-space";
                     let raw = view
@@ -1601,6 +1673,7 @@ impl Stylesheet {
             attribute_sets: Vec::new(),
             output: OutputProperties::default(),
             decimal_formats: Vec::new(),
+            aliases: Vec::new(),
         };
         let version =
             compiler.compile_module(doc, opts.base_uri.as_deref(), None)?;
@@ -1717,6 +1790,9 @@ struct CompileState {
     excluded_uris: Vec<Box<str>>,
     default_xpath_ns: Box<str>,
     decimal_formats: Rc<[NamedFormat]>,
+    aliases: Rc<[Alias]>,
+    /// Inside the body of `xsl:iterate`.
+    in_iterate: bool,
     base_uri: Option<Rc<str>>,
 }
 
@@ -2082,7 +2158,22 @@ fn compile_body(
             out.push(instr);
         }
     }
+    check_tail(&out)?;
     Ok(out)
+}
+
+/// `xsl:next-iteration` and `xsl:break` must come last (XTSE3120).
+fn check_tail(body: &[Instruction]) -> Result<()> {
+    let early = body.iter().rev().skip(1).any(|i| {
+        matches!(i, Instruction::NextIteration(_) | Instruction::Break(_))
+    });
+    if early {
+        return Err(Error::new(
+            ErrorCode::Xtse3120,
+            "xsl:next-iteration and xsl:break must come last",
+        ));
+    }
+    Ok(())
 }
 
 fn preserve_space(mut el: NodeId, view: &TreeView<'_, '_>) -> bool {
@@ -2221,6 +2312,34 @@ fn compile_literal_element(
         el,
         view,
     )?;
+    let find = |uri: &str| state.aliases.iter().find(|a| a.0.as_ref() == uri);
+    let alias_name = |n: OwnedName| match find(n.as_name().uri()) {
+        Some((_, prefix, uri)) => {
+            let out = OwnedName::new(uri, n.as_name().local_name());
+            match prefix {
+                Some(p) if !uri.is_empty() => out.with_prefix(p),
+                _ => out,
+            }
+        }
+        None => n,
+    };
+    let name = alias_name(name);
+    // Unprefixed attributes are in no namespace and never aliased.
+    let attrs = attrs
+        .into_iter()
+        .map(|(n, v)| match n.as_name().uri() {
+            "" => (n, v),
+            _ => (alias_name(n), v),
+        })
+        .collect();
+    let namespaces = namespaces
+        .into_iter()
+        .filter_map(|(prefix, uri)| match find(&uri) {
+            Some((_, _, u)) if u.is_empty() => None,
+            Some((_, p, u)) => Some((p.clone(), u.clone())),
+            None => Some((prefix, uri)),
+        })
+        .collect();
     Ok(Instruction::LiteralElement {
         name,
         attrs,
@@ -2287,6 +2406,49 @@ fn check_attributes(
         ));
     }
     Ok(())
+}
+
+/// Reads `xsl:namespace-alias`. `#default` names the default
+/// namespace, or no namespace when there is none.
+fn namespace_alias(el: NodeId, view: &TreeView<'_, '_>) -> Result<Alias> {
+    let doc = view.document();
+    let uri_of = |attr: &str| -> Result<(Option<Box<str>>, Box<str>)> {
+        let raw = doc.attribute(el, attr).ok_or_else(|| {
+            Error::new(
+                ErrorCode::Xtse0010,
+                format!("xsl:namespace-alias missing '{attr}'"),
+            )
+        })?;
+        let raw = raw.trim();
+        let prefix = (raw != "#default").then_some(raw);
+        match doc.search_ns(el, prefix) {
+            Some(uri) => Ok((prefix.map(Into::into), uri.into())),
+            None if prefix.is_none() => Ok((None, "".into())),
+            None => Err(Error::new(
+                ErrorCode::Xtse0812,
+                format!("no namespace is bound to prefix {raw:?}"),
+            )),
+        }
+    };
+    let (_, from) = uri_of("stylesheet-prefix")?;
+    let (prefix, to) = uri_of("result-prefix")?;
+    Ok((from, prefix, to))
+}
+
+/// XTSE3125 in place of XTSE0010 for `xsl:break` and
+/// `xsl:on-completion`.
+fn both_select_and_content(e: Error) -> Error {
+    match e.code() {
+        ErrorCode::Xtse0010 => {
+            Error::new(ErrorCode::Xtse3125, e.detail().to_string())
+        }
+        _ => e,
+    }
+}
+
+fn has_duplicate<'a>(names: impl Iterator<Item = &'a OwnedName>) -> bool {
+    let names: Vec<_> = names.collect();
+    names.iter().enumerate().any(|(i, n)| names[..i].contains(n))
 }
 
 fn compile_branch(
@@ -2880,6 +3042,198 @@ fn compile_xsl_instr(
                 body: compile_body(el, view, &state)?,
                 static_ctx: sc,
             }
+        }
+        "perform-sort" => {
+            let mut sorts = Vec::new();
+            let mut body = Vec::new();
+            for child in view.children(el) {
+                if is_xsl_element(child, view, "sort") {
+                    if !body.is_empty() {
+                        return Err(Error::new(
+                            ErrorCode::Xtse0010,
+                            "xsl:sort must come first in xsl:perform-sort",
+                        ));
+                    }
+                    let sst = update_state(child, view, &state, true)?;
+                    let ssc = build_static_context(child, view, &sst);
+                    sorts.push(compile_sort(child, view, &ssc)?);
+                } else if let Some(i) = compile_node(child, view, &state)? {
+                    body.push(i);
+                }
+            }
+            let select =
+                doc.attribute(el, "select").map(|s| parse(&s)).transpose()?;
+            if select.is_some() && !body.is_empty() {
+                return Err(Error::new(
+                    ErrorCode::Xtse1040,
+                    "xsl:perform-sort has both select and content",
+                ));
+            }
+            Instruction::PerformSort { select, sorts, body, static_ctx: sc }
+        }
+        "map" => Instruction::Map {
+            body: compile_branch(el, "select", view, &state, &sc)?,
+            duplicates: doc
+                .attribute(el, "duplicates")
+                .map(|s| parse(&s))
+                .transpose()?,
+            static_ctx: sc,
+        },
+        "map-entry" => {
+            let raw = doc.attribute(el, "key").ok_or_else(|| {
+                Error::new(ErrorCode::Xtse0010, "xsl:map-entry missing 'key'")
+            })?;
+            Instruction::MapEntry {
+                key: parse(&raw)?,
+                value: compile_branch(el, "select", view, &state, &sc)?,
+                static_ctx: sc,
+            }
+        }
+        "array" => Instruction::Array(compile_branch(
+            el, "select", view, &state, &sc,
+        )?),
+        "array-member" => Instruction::ArrayMember(compile_branch(
+            el, "select", view, &state, &sc,
+        )?),
+        "document" => Instruction::Document(compile_body(el, view, &state)?),
+        "source-document" => {
+            let href = doc.attribute(el, "href").ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Xtse0010,
+                    "xsl:source-document missing 'href'",
+                )
+            })?;
+            Instruction::SourceDocument {
+                href: ValueTemplate::parse(&href)?,
+                body: compile_body(el, view, &state)?,
+                static_ctx: sc,
+            }
+        }
+        "namespace" => {
+            let name = doc.attribute(el, "name").ok_or_else(|| {
+                Error::new(ErrorCode::Xtse0010, "xsl:namespace missing 'name'")
+            })?;
+            Instruction::Namespace {
+                name: ValueTemplate::parse(&name)?,
+                value: compile_branch(el, "select", view, &state, &sc)?,
+                static_ctx: sc,
+            }
+        }
+        "where-populated" => {
+            Instruction::WherePopulated(compile_body(el, view, &state)?)
+        }
+        "iterate" => {
+            let raw = doc.attribute(el, "select").ok_or_else(|| {
+                Error::new(ErrorCode::Xtse0010, "xsl:iterate missing 'select'")
+            })?;
+            let mut params = Vec::new();
+            let mut on_completion = None;
+            let mut body = Vec::new();
+            let inner = CompileState { in_iterate: true, ..state.clone() };
+            for child in view.children(el) {
+                if is_xsl_element(child, view, "param") {
+                    if !body.is_empty() || on_completion.is_some() {
+                        return Err(Error::new(
+                            ErrorCode::Xtse0010,
+                            "xsl:param must come first in xsl:iterate",
+                        ));
+                    }
+                    let pst = update_state(child, view, &state, true)?;
+                    let psc = build_static_context(child, view, &pst);
+                    params.push(compile_param(child, view, &pst, &psc)?);
+                } else if is_xsl_element(child, view, "on-completion") {
+                    let cst = update_state(child, view, &state, true)?;
+                    let csc = build_static_context(child, view, &cst);
+                    on_completion = Some(
+                        compile_branch(child, "select", view, &cst, &csc)
+                            .map_err(both_select_and_content)?,
+                    );
+                } else if view.kind(child) == Some(XdmNodeKind::Text) {
+                    let text = view.string_value(child);
+                    if let Some(i) = compile_text(text, el, view, &inner)? {
+                        body.push(i);
+                    }
+                } else if let Some(i) = compile_node(child, view, &inner)? {
+                    body.push(i);
+                }
+            }
+            check_tail(&body)?;
+            if has_duplicate(params.iter().map(|p| &p.name)) {
+                return Err(Error::new(
+                    ErrorCode::Xtse0580,
+                    "two xsl:param with one name",
+                ));
+            }
+            Instruction::Iterate {
+                select: parse(&raw)?,
+                params,
+                on_completion,
+                body,
+                static_ctx: sc,
+            }
+        }
+        "next-iteration" | "break" if !state.in_iterate => {
+            return Err(Error::new(
+                ErrorCode::Xtse0010,
+                format!("xsl:{local} outside xsl:iterate"),
+            ));
+        }
+        "next-iteration" => {
+            let (_, with_params) = compile_sorts_and_params(el, view, &state)?;
+            if has_duplicate(with_params.iter().map(|p| &p.name)) {
+                return Err(Error::new(
+                    ErrorCode::Xtse0670,
+                    "two xsl:with-param with one name",
+                ));
+            }
+            Instruction::NextIteration(with_params)
+        }
+        "break" => Instruction::Break(
+            compile_branch(el, "select", view, &state, &sc)
+                .map_err(both_select_and_content)?,
+        ),
+        // Without streaming, xsl:fork is its children in order.
+        "fork" => Instruction::SequenceBody(compile_body(el, view, &state)?),
+        // XSLT 4.0: the content is an XPath expression.
+        "select" => {
+            if view
+                .children(el)
+                .into_iter()
+                .any(|c| view.kind(c) == Some(XdmNodeKind::Element))
+            {
+                return Err(Error::new(
+                    ErrorCode::Xtse0010,
+                    "xsl:select may only hold an expression",
+                ));
+            }
+            Instruction::Sequence {
+                select: parse(&view.string_value(el))?,
+                static_ctx: sc,
+            }
+        }
+        // Only first in xsl:template. Its type is not checked.
+        "context-item" => {
+            let first = view.parent(el).filter(|&p| {
+                is_xsl_element(p, view, "template")
+                    && view
+                        .children(p)
+                        .into_iter()
+                        .take_while(|&c| c != el)
+                        .all(|c| match view.kind(c) {
+                            Some(XdmNodeKind::Text) => {
+                                view.string_value(c).trim().is_empty()
+                            }
+                            Some(XdmNodeKind::Element) => false,
+                            _ => true,
+                        })
+            });
+            if first.is_none() {
+                return Err(Error::new(
+                    ErrorCode::Xtse0010,
+                    "xsl:context-item must come first in xsl:template",
+                ));
+            }
+            return Ok(None);
         }
         "fallback" => return Ok(None),
         other => {

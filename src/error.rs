@@ -170,8 +170,23 @@ pub enum ErrorCode {
     Xtse0090,
     /// `err:XTSE1300`: two decimal-format properties share a character.
     Xtse1300,
+    /// `err:XTSE1040`: xsl:perform-sort with both select and content.
+    Xtse1040,
+    /// `err:XTSE3125`: xsl:break or xsl:on-completion with both select
+    /// and content.
+    Xtse3125,
+    /// `err:XTSE0812`: xsl:namespace-alias names an unbound prefix.
+    Xtse0812,
+    /// `err:XTSE3120`: xsl:next-iteration or xsl:break not last.
+    Xtse3120,
+    /// `err:XTSE0580`: two parameters with one name.
+    Xtse0580,
+    /// `err:XTSE0670`: two xsl:with-param with one name.
+    Xtse0670,
     /// `err:XTDE1390`: a system property name that is not a QName.
     Xtde1390,
+    /// `err:XTDE1400`: a function name that is not a QName.
+    Xtde1400,
     /// `err:XTSE0150`: invalid stylesheet root element.
     Xtse0150,
     /// `err:XTSE0165`: failed to resolve included or imported module.
@@ -194,6 +209,22 @@ pub enum ErrorCode {
     Xtde0555,
     /// `err:XTDE0410`: invalid result tree construction.
     Xtde0410,
+    /// `err:XTDE0420`: namespace node added to a document node.
+    Xtde0420,
+    /// `err:XTDE0430`: two namespace nodes with one prefix and
+    /// different URIs.
+    Xtde0430,
+    /// `err:XTDE0440`: default namespace on an element in no namespace.
+    Xtde0440,
+    /// `err:XTDE0920`: invalid namespace prefix.
+    Xtde0920,
+    /// `err:XTDE0925`: prefix xml bound to another URI, or the XML
+    /// namespace to another prefix.
+    Xtde0925,
+    /// `err:XTDE0930`: empty namespace URI.
+    Xtde0930,
+    /// `err:XTDE3365`: duplicate key in xsl:map.
+    Xtde3365,
     /// `err:XTDE1260`: unknown key name passed to `key()`.
     Xtde1260,
     /// `err:XTMM9000`: transformation terminated by `xsl:message`.
@@ -286,7 +317,14 @@ impl ErrorCode {
             "XTSE0020" => ErrorCode::Xtse0020,
             "XTSE0090" => ErrorCode::Xtse0090,
             "XTSE1300" => ErrorCode::Xtse1300,
+            "XTSE1040" => ErrorCode::Xtse1040,
+            "XTSE3125" => ErrorCode::Xtse3125,
+            "XTSE0812" => ErrorCode::Xtse0812,
+            "XTSE3120" => ErrorCode::Xtse3120,
+            "XTSE0580" => ErrorCode::Xtse0580,
+            "XTSE0670" => ErrorCode::Xtse0670,
             "XTDE1390" => ErrorCode::Xtde1390,
+            "XTDE1400" => ErrorCode::Xtde1400,
             "XTSE0150" => ErrorCode::Xtse0150,
             "XTSE0165" => ErrorCode::Xtse0165,
             "XTSE0180" => ErrorCode::Xtse0180,
@@ -298,6 +336,13 @@ impl ErrorCode {
             "XTDE0555" => ErrorCode::Xtde0555,
             "XTDE0040" => ErrorCode::Xtde0040,
             "XTDE0410" => ErrorCode::Xtde0410,
+            "XTDE0420" => ErrorCode::Xtde0420,
+            "XTDE0430" => ErrorCode::Xtde0430,
+            "XTDE0440" => ErrorCode::Xtde0440,
+            "XTDE0920" => ErrorCode::Xtde0920,
+            "XTDE0925" => ErrorCode::Xtde0925,
+            "XTDE0930" => ErrorCode::Xtde0930,
+            "XTDE3365" => ErrorCode::Xtde3365,
             "XTDE1260" => ErrorCode::Xtde1260,
             "XTMM9000" => ErrorCode::Xtmm9000,
             _ => return None,
@@ -381,7 +426,14 @@ impl ErrorCode {
             ErrorCode::Xtse0020 => "XTSE0020",
             ErrorCode::Xtse0090 => "XTSE0090",
             ErrorCode::Xtse1300 => "XTSE1300",
+            ErrorCode::Xtse1040 => "XTSE1040",
+            ErrorCode::Xtse3125 => "XTSE3125",
+            ErrorCode::Xtse0812 => "XTSE0812",
+            ErrorCode::Xtse3120 => "XTSE3120",
+            ErrorCode::Xtse0580 => "XTSE0580",
+            ErrorCode::Xtse0670 => "XTSE0670",
             ErrorCode::Xtde1390 => "XTDE1390",
+            ErrorCode::Xtde1400 => "XTDE1400",
             ErrorCode::Xtse0150 => "XTSE0150",
             ErrorCode::Xtse0165 => "XTSE0165",
             ErrorCode::Xtse0180 => "XTSE0180",
@@ -393,6 +445,13 @@ impl ErrorCode {
             ErrorCode::Xtde0555 => "XTDE0555",
             ErrorCode::Xtde0040 => "XTDE0040",
             ErrorCode::Xtde0410 => "XTDE0410",
+            ErrorCode::Xtde0420 => "XTDE0420",
+            ErrorCode::Xtde0430 => "XTDE0430",
+            ErrorCode::Xtde0440 => "XTDE0440",
+            ErrorCode::Xtde0920 => "XTDE0920",
+            ErrorCode::Xtde0925 => "XTDE0925",
+            ErrorCode::Xtde0930 => "XTDE0930",
+            ErrorCode::Xtde3365 => "XTDE3365",
             ErrorCode::Xtde1260 => "XTDE1260",
             ErrorCode::Xtmm9000 => "XTMM9000",
             ErrorCode::LimitExceeded => "LIMIT_EXCEEDED",

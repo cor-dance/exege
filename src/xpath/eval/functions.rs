@@ -38,7 +38,7 @@ pub(super) fn lookup(
     }
 }
 
-fn available(uri: &str, local: &str, n: usize) -> bool {
+pub(crate) fn available(uri: &str, local: &str, n: usize) -> bool {
     match uri {
         MAP_NS => {
             matches!(

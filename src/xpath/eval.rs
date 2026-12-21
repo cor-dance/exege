@@ -43,6 +43,8 @@ mod serialize;
 mod timezone;
 mod uri;
 #[cfg(feature = "xslt")]
+pub(crate) use functions::available as function_available;
+#[cfg(feature = "xslt")]
 pub(crate) use uri::resolve_ref;
 
 use alloc::boxed::Box;
@@ -879,6 +881,16 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
         c.context_item = Some(item);
         c.position = position;
         c.size = size;
+        c
+    }
+
+    /// A copy with no focus: the context item is absent.
+    #[cfg(feature = "xslt")]
+    pub(crate) fn without_focus(&self) -> Self {
+        let mut c = self.clone();
+        c.context_item = None;
+        c.position = 0;
+        c.size = 0;
         c
     }
 

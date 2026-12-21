@@ -178,6 +178,8 @@ fn find_expr_end(input: &str, start: usize) -> Result<usize> {
     let mut i = start;
     let mut comment_depth = 0usize;
     let mut in_quote: Option<u8> = None;
+    // Braces of map constructors and the like inside the expression.
+    let mut depth = 0usize;
 
     while i < bytes.len() {
         if let Some(q) = in_quote {
@@ -217,6 +219,14 @@ fn find_expr_end(input: &str, start: usize) -> Result<usize> {
             b'(' if i + 1 < bytes.len() && bytes[i + 1] == b':' => {
                 comment_depth = 1;
                 i += 2;
+            }
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' if depth > 0 => {
+                depth -= 1;
+                i += 1;
             }
             b'}' => return Ok(i),
             _ => i += 1,

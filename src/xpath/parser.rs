@@ -705,6 +705,11 @@ impl Parser {
                 let arr = self.parse_square_array()?;
                 self.parse_postfix_tail(arr)
             }
+            // XPath 4.0 allows `{ k: v }` without `map`.
+            Some(TokenKind::LBrace) => {
+                let m = self.parse_map_ctor()?;
+                self.parse_postfix_tail(m)
+            }
             _ if is_map_ctor => {
                 let m = self.parse_map_ctor()?;
                 self.parse_postfix_tail(m)
@@ -808,7 +813,9 @@ impl Parser {
     }
 
     fn parse_map_ctor(&mut self) -> Result<Expr> {
-        self.expect_kw("map")?;
+        if self.is_kw("map") {
+            self.pos += 1;
+        }
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut entries = Vec::new();
         if self.eat(&TokenKind::RBrace) {
