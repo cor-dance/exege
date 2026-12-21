@@ -77,6 +77,12 @@ pub enum ErrorCode {
     Fodf1310,
     /// `err:FODF1280`: unknown decimal format.
     Fodf1280,
+    /// `err:FODF1290`: invalid decimal format in an options map.
+    Fodf1290,
+    /// `err:XQST0097`: invalid decimal-format property value.
+    Xqst0097,
+    /// `err:XQST0098`: two decimal-format properties share a character.
+    Xqst0098,
     /// `err:FOJS0001`: JSON syntax error in `fn:parse-json`.
     Fojs0001,
     /// `err:FOJS0003`: duplicate keys in JSON input.
@@ -205,7 +211,10 @@ impl ErrorCode {
             "FOFD1350" => ErrorCode::Fofd1350,
             "FOFD1340" => ErrorCode::Fofd1340,
             "FODF1280" => ErrorCode::Fodf1280,
+            "FODF1290" => ErrorCode::Fodf1290,
             "FODF1310" => ErrorCode::Fodf1310,
+            "XQST0097" => ErrorCode::Xqst0097,
+            "XQST0098" => ErrorCode::Xqst0098,
             "FOJS0001" => ErrorCode::Fojs0001,
             "FOJS0003" => ErrorCode::Fojs0003,
             "FOJS0004" => ErrorCode::Fojs0004,
@@ -283,7 +292,10 @@ impl ErrorCode {
             ErrorCode::Fofd1350 => "FOFD1350",
             ErrorCode::Fofd1340 => "FOFD1340",
             ErrorCode::Fodf1280 => "FODF1280",
+            ErrorCode::Fodf1290 => "FODF1290",
             ErrorCode::Fodf1310 => "FODF1310",
+            ErrorCode::Xqst0097 => "XQST0097",
+            ErrorCode::Xqst0098 => "XQST0098",
             ErrorCode::Fojs0001 => "FOJS0001",
             ErrorCode::Fojs0003 => "FOJS0003",
             ErrorCode::Fojs0004 => "FOJS0004",

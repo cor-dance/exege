@@ -36,6 +36,7 @@
 //! ```
 
 pub mod ast;
+mod decimal_format;
 pub mod eval;
 pub mod json;
 pub mod lexer;
@@ -46,6 +47,7 @@ pub use ast::{
     Axis, BinaryOp, Expr, ItemType, LookupKey, NameTest, NodeTest, Occurrence,
     QNameRef, SequenceType, SingleType, Step, UnaryOp,
 };
+pub use decimal_format::DecimalFormat;
 pub use eval::{
     DynamicContext, HostFunctions, StaticContext, TextResolver, evaluate,
 };

@@ -26,7 +26,9 @@
 //! - **Core F&O 4.0 library**: Built-in functions under `http://www.w3.org/2005/xpath-functions`
 //!   and `xs:` constructors under `http://www.w3.org/2001/XMLSchema`.
 
+mod analyze;
 mod cast;
+mod collation;
 mod collections;
 mod functions;
 mod ietf;
@@ -62,6 +64,7 @@ use crate::xpath::ast::{
     Axis, BinaryOp, Expr, ItemType, LookupKey, NameTest, NodeTest, Occurrence,
     QNameRef, SequenceType, SingleType, Step, UnaryOp,
 };
+use crate::xpath::decimal_format::DecimalFormat;
 use crate::xpath::parser::parse;
 use crate::{Error, ErrorCode, Result};
 
@@ -163,6 +166,8 @@ pub trait TextResolver {
 pub struct StaticContext {
     namespaces: Vec<(Box<str>, Box<str>)>,
     default_element_ns: Box<str>,
+    /// Shared, because the evaluator clones static contexts often.
+    decimal_formats: Rc<Vec<(Option<OwnedName>, DecimalFormat)>>,
 }
 
 impl Default for StaticContext {
@@ -189,6 +194,7 @@ impl StaticContext {
                 ("array".into(), ARRAY_NS.into()),
             ],
             default_element_ns: "".into(),
+            decimal_formats: Rc::new(vec![(None, DecimalFormat::new())]),
         }
     }
 
@@ -252,6 +258,66 @@ impl StaticContext {
     /// ```
     pub fn default_element_namespace(&self) -> &str {
         &self.default_element_ns
+    }
+
+    /// Sets the decimal format called `name`, or the default one when
+    /// `name` is `None`, for `fn:format-number`.
+    ///
+    /// ```
+    /// use exege::xpath::{DecimalFormat, StaticContext};
+    /// use exi::OwnedName;
+    /// let mut df = DecimalFormat::new();
+    /// df.set("decimal-separator", ",")?;
+    /// df.set("grouping-separator", ".")?;
+    /// let mut sc = StaticContext::new();
+    /// sc.set_decimal_format(Some(OwnedName::new("", "de")), df.clone());
+    /// assert_eq!(sc.decimal_format(Some(&OwnedName::new("", "de"))), Some(&df));
+    /// assert_eq!(sc.decimal_format(None), Some(&DecimalFormat::new()));
+    /// # Ok::<(), exege::Error>(())
+    /// ```
+    pub fn set_decimal_format(
+        &mut self,
+        name: Option<OwnedName>,
+        format: DecimalFormat,
+    ) {
+        let formats = Rc::make_mut(&mut self.decimal_formats);
+        let same = |n: &Option<OwnedName>| match (n, &name) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.as_name().is(b.as_name().uri(), b.as_name().local_name())
+            }
+            _ => false,
+        };
+        match formats.iter_mut().find(|(n, _)| same(n)) {
+            Some((_, slot)) => *slot = format,
+            None => formats.push((name, format)),
+        }
+    }
+
+    /// Returns the decimal format called `name`, or the default one
+    /// when `name` is `None`. A name that was never set gives `None`.
+    ///
+    /// ```
+    /// use exege::xpath::StaticContext;
+    /// use exi::OwnedName;
+    /// let sc = StaticContext::new();
+    /// assert!(sc.decimal_format(None).is_some());
+    /// assert!(sc.decimal_format(Some(&OwnedName::new("", "x"))).is_none());
+    /// ```
+    pub fn decimal_format(
+        &self,
+        name: Option<&OwnedName>,
+    ) -> Option<&DecimalFormat> {
+        self.decimal_formats
+            .iter()
+            .find(|(n, _)| match (n, name) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    a.as_name().is(b.as_name().uri(), b.as_name().local_name())
+                }
+                _ => false,
+            })
+            .map(|(_, df)| df)
     }
 
     /// Resolves an element QName using the default element namespace.
@@ -540,6 +606,29 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
     /// ```
     pub fn bind_namespace(&mut self, prefix: &str, uri: &str) {
         self.static_ctx.bind_namespace(prefix, uri);
+    }
+
+    /// Sets a decimal format on this context's [`StaticContext`].
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, DocSet};
+    /// use exege::xpath::{DecimalFormat, DynamicContext, parse};
+    /// let mut ctx = DynamicContext::new(DocSet::new());
+    /// let mut df = DecimalFormat::new();
+    /// df.set("decimal-separator", ",")?;
+    /// df.set("grouping-separator", ".")?;
+    /// ctx.set_decimal_format(None, df);
+    /// let v = parse("format-number(1234.5, '#.##0,00')")?.evaluate(&ctx)?;
+    /// let text = Atomic::string("1.234,50");
+    /// assert_eq!(v.first().unwrap().as_atomic(), Some(&text));
+    /// # Ok::<(), exege::Error>(())
+    /// ```
+    pub fn set_decimal_format(
+        &mut self,
+        name: Option<OwnedName>,
+        format: DecimalFormat,
+    ) {
+        self.static_ctx.set_decimal_format(name, format);
     }
 
     /// Binds a variable name to a [`Sequence`].
@@ -2479,6 +2568,9 @@ fn eval_resolved_call<'g>(
     if let Some(res) = nodefn::call(local, vals, ctx) {
         return res;
     }
+    if let Some(res) = analyze::call(local, vals, ctx) {
+        return res;
+    }
     if local == "random-number-generator" && vals.len() <= 1 {
         return rng::call(vals, ctx);
     }
@@ -2721,16 +2813,27 @@ fn eval_resolved_call<'g>(
             | "index-of",
             [_, _, collation],
         )
-        | ("min" | "max" | "distinct-values", [_, collation]) => {
-            if opt_string(collation, ctx)?
-                != "http://www.w3.org/2005/xpath-functions/collation/codepoint"
+        | (
+            "min" | "max" | "distinct-values" | "collation-key",
+            [_, collation],
+        ) => {
+            match collation::Collation::resolve(&opt_string(collation, ctx)?)?
             {
-                return Err(Error::new(
-                    ErrorCode::Foch0002,
-                    "unsupported collation",
-                ));
+                collation::Collation::Codepoint => {
+                    eval_resolved_call(qn, &vals[..vals.len() - 1], ctx, host)
+                }
+                other => collation::call(local, vals, &other, ctx)
+                    .unwrap_or_else(|| {
+                        Err(Error::new(
+                            ErrorCode::Foch0002,
+                            "unsupported collation",
+                        ))
+                    }),
             }
-            eval_resolved_call(qn, &vals[..vals.len() - 1], ctx, host)
+        }
+        ("collation-key", [_]) => {
+            collation::call(local, vals, &collation::Collation::Codepoint, ctx)
+                .unwrap_or_else(|| Ok(Sequence::empty()))
         }
         ("codepoint-equal", [a, b]) => {
             if a.is_empty() || b.is_empty() {

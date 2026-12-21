@@ -70,7 +70,13 @@ fn available(uri: &str, local: &str, n: usize) -> bool {
         #[cfg(feature = "std")]
         mathfn::MATH_NS => mathfn::available(local, n),
         XS_NS => n == 1 && cast::constructor(local),
-        FN_NS if nodefn::available(local, n) => true,
+        FN_NS
+            if nodefn::available(local, n)
+                || collation::available(local, n)
+                || analyze::available(local, n) =>
+        {
+            true
+        }
         FN_NS => match local {
             #[cfg(all(feature = "std", not(target_os = "unknown")))]
             "current-date" | "current-dateTime" | "current-time" => n == 0,

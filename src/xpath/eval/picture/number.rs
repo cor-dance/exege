@@ -1,96 +1,231 @@
-// F&O fn:format-number with the default decimal format.
-use super::*;
+// F&O 4.0 fn:format-number (§4.7).
+//
+// The picture is read with a decimal format (`DecimalFormat`): the
+// default one, one named by the third argument, or one built from an
+// options map (4.0). Pictures are checked by the rules of §4.7.3:
+//
+// | Rule | Error |
+// |---|---|
+// | At most two sub-pictures | FODF1310 |
+// | At most one decimal separator, one exponent, one of `%` and `‰` | FODF1310 |
+// | At least one digit or optional digit | FODF1310 |
+// | No passive character between active ones | FODF1310 |
+// | No grouping separator next to the decimal separator, at the end of the integer part, or next to another | FODF1310 |
+// | No optional digit after a mandatory one in the integer part, nor before one in the fraction | FODF1310 |
+// | An exponent is followed by digits only, and not used with `%` or `‰` | FODF1310 |
+//
+// The exponent separator only counts as one between active characters,
+// so `#e` reads as a number with the suffix `e`.
+use alloc::borrow::Cow;
 
-struct Picture<'a> {
-    prefix: &'a str,
-    suffix: &'a str,
-    whole: Digits,
-    frac: Digits,
+use super::*;
+use crate::xpath::DecimalFormat;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Class {
+    Mandatory,
+    Optional,
+    Decimal,
+    Group,
+    Exp,
+    Passive,
+}
+
+struct Picture {
+    prefix: String,
+    suffix: String,
+    /// Separators in the integer part, by digits to their right.
+    int_groups: Vec<usize>,
+    /// The step when integer grouping repeats.
+    regular: Option<usize>,
+    /// Separators in the fraction, by digits to their left.
+    frac_groups: Vec<usize>,
+    min_int: usize,
+    min_frac: usize,
+    max_frac: usize,
     exponent: usize,
     scale: usize,
     shift: usize,
 }
 
-impl<'a> Picture<'a> {
-    fn parse(s: &'a str) -> Result<Self> {
-        let active =
-            |c: char| c.is_ascii_digit() || matches!(c, '#' | '.' | ',');
-        let start = s.find(active).ok_or_else(invalid)?;
-        let end = s.rfind(active).unwrap() + 1;
-        let body = &s[start..end];
-        let shift = match (s.matches('%').count(), s.matches('‰').count()) {
+/// The prefix or suffix as written, with `%` and `‰` replaced by
+/// their renditions.
+fn passive(chars: &[char], df: &DecimalFormat) -> String {
+    let mut out = String::new();
+    for &c in chars {
+        if c == df.percent.ch {
+            out.push_str(&df.percent.out);
+        } else if c == df.per_mille.ch {
+            out.push_str(&df.per_mille.out);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+impl Picture {
+    fn parse(s: &str, df: &DecimalFormat) -> Result<Self> {
+        let chars: Vec<char> = s.chars().collect();
+        let mut class: Vec<Class> = chars
+            .iter()
+            .map(|&c| {
+                if df.digit_value(c).is_some() {
+                    Class::Mandatory
+                } else if c == df.digit {
+                    Class::Optional
+                } else if c == df.decimal_separator.ch {
+                    Class::Decimal
+                } else if c == df.grouping_separator.ch {
+                    Class::Group
+                } else if c == df.exponent_separator.ch {
+                    Class::Exp
+                } else {
+                    Class::Passive
+                }
+            })
+            .collect();
+        let active = |k: &Class| !matches!(k, Class::Passive | Class::Exp);
+        for i in 0..class.len() {
+            if class[i] == Class::Exp
+                && !(class[..i].iter().any(active)
+                    && class[i + 1..].iter().any(active))
+            {
+                class[i] = Class::Passive;
+            }
+        }
+        let (Some(start), Some(last)) = (
+            class.iter().position(|k| *k != Class::Passive),
+            class.iter().rposition(|k| *k != Class::Passive),
+        ) else {
+            return Err(invalid());
+        };
+        let end = last + 1;
+        let body = &class[start..end];
+        if body.contains(&Class::Passive) {
+            return Err(invalid());
+        }
+        let (prefix, suffix) = (&chars[..start], &chars[end..]);
+        let count =
+            |m: char| prefix.iter().chain(suffix).filter(|&&c| c == m).count();
+        let shift = match (count(df.percent.ch), count(df.per_mille.ch)) {
             (0, 0) => 0,
             (1, 0) => 2,
             (0, 1) => 3,
             _ => return Err(invalid()),
         };
-        let (mantissa, exponent) = if let Some((m, e)) = body.split_once('e') {
-            if shift != 0
-                || e.is_empty()
-                || !e.bytes().all(|b| b.is_ascii_digit())
-            {
-                return Err(invalid());
-            }
-            (m, e.len())
-        } else {
-            (body, 0)
+        let (mantissa, exponent) =
+            match body.iter().position(|k| *k == Class::Exp) {
+                Some(e) => {
+                    let exp = &body[e + 1..];
+                    if shift != 0
+                        || exp.is_empty()
+                        || exp.iter().any(|k| *k != Class::Mandatory)
+                    {
+                        return Err(invalid());
+                    }
+                    (&body[..e], exp.len())
+                }
+                None => (body, 0),
+            };
+        let is_digit =
+            |k: &Class| matches!(k, Class::Mandatory | Class::Optional);
+        if !mantissa.iter().any(is_digit) {
+            return Err(invalid());
+        }
+        let point = mantissa.iter().position(|k| *k == Class::Decimal);
+        let (int, frac) = match point {
+            Some(p) => (&mantissa[..p], &mantissa[p + 1..]),
+            None => (mantissa, &[][..]),
         };
-        if !mantissa.chars().all(active) {
+        if frac.contains(&Class::Decimal)
+            || frac.first() == Some(&Class::Group)
+            || int.last() == Some(&Class::Group)
+            || mantissa.windows(2).any(|w| w == [Class::Group, Class::Group])
+        {
             return Err(invalid());
         }
-        let (integer, fraction) =
-            mantissa.split_once('.').unwrap_or((mantissa, ""));
-        if fraction.contains('.') {
-            return Err(invalid());
-        }
-        let mut whole = if let Some(tail) = integer.strip_prefix(',') {
-            if tail.is_empty() {
-                return Err(invalid());
+        let mut int_groups = Vec::new();
+        let mut seen = 0;
+        for k in int.iter().rev() {
+            match k {
+                Class::Group => int_groups.push(seen),
+                _ => seen += 1,
             }
-            let mut d = Digits::number_part(tail, false)?;
-            d.separators.insert(0, (0, ','));
-            d
-        } else {
-            Digits::number_part(integer, false)?
-        };
-        let mut frac = Digits::number_part(fraction, true)?;
-        if whole.total + frac.total == 0 {
-            return Err(invalid());
         }
-        let scale = whole.mandatory;
-        if whole.mandatory == 0 && frac.total == 0 {
+        let int_total = seen;
+        let mut after_mandatory = false;
+        for k in int {
+            match k {
+                Class::Mandatory => after_mandatory = true,
+                Class::Optional if after_mandatory => return Err(invalid()),
+                _ => {}
+            }
+        }
+        let mut frac_groups = Vec::new();
+        let (mut max_frac, mut min_frac) = (0, 0);
+        let mut optional = false;
+        for k in frac {
+            match k {
+                Class::Group => frac_groups.push(max_frac),
+                Class::Mandatory if optional => return Err(invalid()),
+                Class::Mandatory => {
+                    min_frac += 1;
+                    max_frac += 1;
+                }
+                _ => {
+                    optional = true;
+                    max_frac += 1;
+                }
+            }
+        }
+        let mut min_int =
+            int.iter().filter(|k| **k == Class::Mandatory).count();
+        let regular = int_groups.iter().min().copied().filter(|&g| {
+            int_groups.iter().all(|p| p % g == 0)
+                && (1..)
+                    .map(|k| k * g)
+                    .take_while(|&p| p < int_total)
+                    .all(|p| int_groups.contains(&p))
+        });
+        let scale = min_int;
+        if min_int == 0 && max_frac == 0 {
             if exponent == 0 {
-                whole.mandatory = 1;
+                min_int = 1;
             } else {
-                frac.total = 1;
+                max_frac = 1;
             }
         }
-        if exponent > 0 && whole.total > 0 {
-            whole.mandatory = whole.mandatory.max(1);
+        if exponent > 0 && int_total > 0 {
+            min_int = min_int.max(1);
         }
-        if whole.mandatory == 0 && frac.mandatory == 0 {
-            frac.mandatory = 1;
+        if min_int == 0 && min_frac == 0 {
+            min_frac = 1;
         }
         Ok(Self {
-            prefix: &s[..start],
-            suffix: &s[end..],
-            whole,
-            frac,
+            prefix: passive(prefix, df),
+            suffix: passive(suffix, df),
+            int_groups,
+            regular,
+            frac_groups,
+            min_int,
+            min_frac,
+            max_frac,
             exponent,
             scale,
             shift,
         })
     }
 
-    fn render(&self, raw: &str, minus: bool) -> String {
+    fn render(&self, raw: &str, minus: bool, df: &DecimalFormat) -> String {
         let mut out = String::new();
         if minus {
-            out.push('-');
+            out.push_str(&df.minus_sign);
         }
-        out.push_str(self.prefix);
+        out.push_str(&self.prefix);
         if raw == "inf" {
-            out.push_str("Infinity");
-            out.push_str(self.suffix);
+            out.push_str(&df.infinity);
+            out.push_str(&self.suffix);
             return out;
         }
         let mut point = raw.find('.').unwrap_or(raw.len()) + self.shift;
@@ -103,32 +238,51 @@ impl<'a> Picture<'a> {
                 point = self.scale;
             }
         }
-        let kept = point + self.frac.total;
+        let kept = point + self.max_frac;
         let mut rounded = round_even(&digits, kept);
         point += rounded.len() - kept;
         let mut frac = rounded.split_off(point);
         let whole = rounded.trim_start_matches('0');
-        let whole = format!("{whole:0>width$}", width = self.whole.mandatory);
-        out.push_str(&self.whole.render(&whole, false));
-        while frac.len() > self.frac.mandatory && frac.ends_with('0') {
+        let whole = format!("{whole:0>width$}", width = self.min_int);
+        let n = whole.len();
+        for (i, b) in whole.bytes().enumerate() {
+            let left = n - i;
+            let group = match self.regular {
+                Some(g) => left.is_multiple_of(g),
+                None => self.int_groups.contains(&left),
+            };
+            if i > 0 && group {
+                out.push_str(&df.grouping_separator.out);
+            }
+            out.push(df.digit_char(b - b'0'));
+        }
+        while frac.len() > self.min_frac && frac.ends_with('0') {
             frac.pop();
         }
         if !frac.is_empty() {
-            out.push('.');
-            out.push_str(&self.frac.render(&frac, true));
+            out.push_str(&df.decimal_separator.out);
+            for (i, b) in frac.bytes().enumerate() {
+                if i > 0 && self.frac_groups.contains(&i) {
+                    out.push_str(&df.grouping_separator.out);
+                }
+                out.push(df.digit_char(b - b'0'));
+            }
         }
         if self.exponent > 0 {
-            out.push('e');
+            out.push_str(&df.exponent_separator.out);
             if exp < 0 {
-                out.push('-');
+                out.push_str(&df.minus_sign);
             }
-            out.push_str(&format!(
+            let text = format!(
                 "{:0width$}",
                 exp.unsigned_abs(),
                 width = self.exponent
-            ));
+            );
+            for b in text.bytes() {
+                out.push(df.digit_char(b - b'0'));
+            }
         }
-        out.push_str(self.suffix);
+        out.push_str(&self.suffix);
         out
     }
 }
@@ -158,20 +312,75 @@ fn round_even(digits: &str, kept: usize) -> String {
     out
 }
 
+fn unknown(name: &str) -> Error {
+    Error::new(ErrorCode::Fodf1280, format!("unknown decimal format {name:?}"))
+}
+
+/// Finds the decimal format named by `name`: an EQName, a lexical
+/// QName resolved in the static context, or a local name in no
+/// namespace.
+fn named<'c>(
+    name: &str,
+    ctx: &'c DynamicContext<'_, '_>,
+) -> Result<&'c DecimalFormat> {
+    let name = name.trim();
+    let (uri, local) = if let Some(rest) = name.strip_prefix("Q{") {
+        rest.split_once('}').ok_or_else(|| unknown(name))?
+    } else if let Some((prefix, local)) = name.split_once(':') {
+        let uri = ctx.static_ctx.namespace_uri(prefix);
+        (uri.ok_or_else(|| unknown(name))?, local)
+    } else {
+        ("", name)
+    };
+    ctx.static_ctx
+        .decimal_format(Some(&OwnedName::new(uri, local)))
+        .ok_or_else(|| unknown(name))
+}
+
+/// The decimal format the third argument selects.
+fn format_for<'c>(
+    arg: Option<&Sequence>,
+    ctx: &'c DynamicContext<'_, '_>,
+) -> Result<Cow<'c, DecimalFormat>> {
+    let default = || match ctx.static_ctx.decimal_format(None) {
+        Some(df) => Cow::Borrowed(df),
+        None => Cow::Owned(DecimalFormat::new()),
+    };
+    let Some(arg) = arg.filter(|a| !a.is_empty()) else {
+        return Ok(default());
+    };
+    let Some(Item::Map(options)) = arg.first().filter(|_| arg.len() == 1)
+    else {
+        return named(&single_atomic(arg, ctx)?.to_xpath_string(), ctx)
+            .map(Cow::Borrowed);
+    };
+    let name =
+        options.get(&Atomic::string("format-name")).filter(|v| !v.is_empty());
+    let mut df = match name {
+        Some(v) => {
+            named(&single_atomic(v, ctx)?.to_xpath_string(), ctx)?.clone()
+        }
+        None => default().into_owned(),
+    };
+    for (key, value) in options.entries() {
+        let key = key.to_xpath_string();
+        if key != "format-name" {
+            let value = single_atomic(value, ctx)?.to_xpath_string();
+            df.set(&key, &value).map_err(|e| {
+                Error::new(ErrorCode::Fodf1290, e.detail().to_string())
+            })?;
+        }
+    }
+    df.validate().map_err(|e| {
+        Error::new(ErrorCode::Fodf1290, e.detail().to_string())
+    })?;
+    Ok(Cow::Owned(df))
+}
+
 pub(in crate::xpath::eval) fn format_number(
     args: &[Sequence],
     ctx: &DynamicContext<'_, '_>,
 ) -> Result<Sequence> {
-    if args.get(2).is_some_and(|name| !name.is_empty()) {
-        return Err(Error::new(ErrorCode::Fodf1280, "unknown decimal format"));
-    }
-    let picture = opt_string(&args[1], ctx)?;
-    let mut parts = picture.split(';');
-    let positive = Picture::parse(parts.next().unwrap())?;
-    let negative = parts.next().map(Picture::parse).transpose()?;
-    if parts.next().is_some() {
-        return Err(invalid());
-    }
     let value = if args[0].is_empty() {
         Atomic::double(f64::NAN)
     } else {
@@ -184,8 +393,26 @@ pub(in crate::xpath::eval) fn format_number(
         Atomic::UntypedAtomic(_) => value.to_f64()?.to_string(),
         _ => return Err(Error::new(ErrorCode::Xpty0004, "expected number")),
     };
+    let picture = match single_atomic(&args[1], ctx)? {
+        a @ (Atomic::String(_)
+        | Atomic::UntypedAtomic(_)
+        | Atomic::AnyUri(_)) => a.to_xpath_string(),
+        _ => {
+            return Err(Error::new(
+                ErrorCode::Xpty0004,
+                "picture must be a string",
+            ));
+        }
+    };
+    let df = format_for(args.get(2), ctx)?;
+    let mut parts = picture.split(df.pattern_separator);
+    let positive = Picture::parse(parts.next().unwrap(), &df)?;
+    let negative = parts.next().map(|p| Picture::parse(p, &df)).transpose()?;
+    if parts.next().is_some() {
+        return Err(invalid());
+    }
     if text == "NaN" {
-        return Ok(Sequence::from(Atomic::string("NaN")));
+        return Ok(Sequence::from(Atomic::string(&df.nan)));
     }
     let neg = text.starts_with('-');
     let minus = neg && negative.is_none();
@@ -205,5 +432,5 @@ pub(in crate::xpath::eval) fn format_number(
         spec.shift = 0;
     }
     let raw = scaled.trim_start_matches('-');
-    Ok(Sequence::from(Atomic::string(&spec.render(raw, minus))))
+    Ok(Sequence::from(Atomic::string(&spec.render(raw, minus, &df))))
 }

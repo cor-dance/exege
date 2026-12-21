@@ -89,7 +89,13 @@ pub struct Regex {
     quoted: bool,
     flags: RegexFlags,
     group_count: usize,
+    /// The group enclosing each group, 0 for none; index 0 unused.
+    parents: Vec<usize>,
 }
+
+/// Char spans of a match's groups, `None` for a group that did not
+/// take part.
+pub(crate) type Spans = Vec<Option<(usize, usize)>>;
 
 /// A single match span (char indices) and captured substrings.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -151,11 +157,23 @@ impl Regex {
                     .map(|c| Node::Atom(Atom::Literal(c)))
                     .collect(),
             );
-            return Ok(Regex { expr, flags, group_count: 0, quoted });
+            return Ok(Regex {
+                expr,
+                flags,
+                group_count: 0,
+                parents: vec![0],
+                quoted,
+            });
         }
         let chars: Vec<char> = pattern.chars().collect();
-        let mut p =
-            Parser { chars, pos: 0, flags, group_count: 0, open: Vec::new() };
+        let mut p = Parser {
+            chars,
+            pos: 0,
+            flags,
+            group_count: 0,
+            open: Vec::new(),
+            parents: vec![0],
+        };
         let expr = p.parse_alt()?;
         if p.pos != p.chars.len() {
             return Err(Error::new(
@@ -163,7 +181,13 @@ impl Regex {
                 format!("unexpected regex character {:?}", p.chars[p.pos]),
             ));
         }
-        Ok(Regex { expr, flags, group_count: p.group_count, quoted })
+        Ok(Regex {
+            expr,
+            flags,
+            group_count: p.group_count,
+            parents: p.parents,
+            quoted,
+        })
     }
 
     /// Tests whether the pattern matches anywhere in `input`.
@@ -269,7 +293,34 @@ impl Regex {
         Ok(out)
     }
 
-    fn find_from(&self, chars: &[char], from: usize) -> Result<Option<Match>> {
+    /// Each match with the char span of every group (index 0 the
+    /// whole match), for `fn:analyze-string`.
+    pub(crate) fn find_spans(&self, input: &str) -> Result<Vec<Spans>> {
+        let chars: Vec<char> = input.chars().collect();
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos <= chars.len() {
+            let Some((start, end, mut caps)) = self.find_caps(&chars, pos)?
+            else {
+                break;
+            };
+            caps[0] = Some((start, end));
+            out.push(caps);
+            pos = if end == start { end + 1 } else { end };
+        }
+        Ok(out)
+    }
+
+    /// The group enclosing group `n`, 0 for none.
+    pub(crate) fn group_parent(&self, n: usize) -> usize {
+        self.parents.get(n).copied().unwrap_or(0)
+    }
+
+    fn find_caps(
+        &self,
+        chars: &[char],
+        from: usize,
+    ) -> Result<Option<(usize, usize, Spans)>> {
         let mut steps = 0usize;
         for start in from..=chars.len() {
             let mut caps = vec![None; self.group_count + 1];
@@ -282,18 +333,25 @@ impl Regex {
                 &mut steps,
                 &|p, _, _| Ok(Some(p)),
             )? {
-                let mut groups = Vec::with_capacity(self.group_count + 1);
-                let full: String = chars[start..end].iter().collect();
-                groups.push(Some(full.into_boxed_str()));
-                for cap in caps.into_iter().skip(1) {
-                    groups.push(cap.map(|(a, b)| {
-                        chars[a..b].iter().collect::<String>().into_boxed_str()
-                    }));
-                }
-                return Ok(Some(Match { start, end, groups }));
+                return Ok(Some((start, end, caps)));
             }
         }
         Ok(None)
+    }
+
+    fn find_from(&self, chars: &[char], from: usize) -> Result<Option<Match>> {
+        let Some((start, end, caps)) = self.find_caps(chars, from)? else {
+            return Ok(None);
+        };
+        let mut groups = Vec::with_capacity(self.group_count + 1);
+        let full: String = chars[start..end].iter().collect();
+        groups.push(Some(full.into_boxed_str()));
+        for cap in caps.into_iter().skip(1) {
+            groups.push(cap.map(|(a, b)| {
+                chars[a..b].iter().collect::<String>().into_boxed_str()
+            }));
+        }
+        Ok(Some(Match { start, end, groups }))
     }
 }
 
@@ -653,6 +711,7 @@ fn syntax(msg: &'static str) -> Error {
 
 struct Parser {
     open: Vec<usize>,
+    parents: Vec<usize>,
     chars: Vec<char>,
     pos: usize,
     flags: RegexFlags,
@@ -811,6 +870,7 @@ impl Parser {
                     None
                 } else {
                     self.group_count += 1;
+                    self.parents.push(self.open.last().copied().unwrap_or(0));
                     self.open.push(self.group_count);
                     Some(self.group_count)
                 };

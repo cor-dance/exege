@@ -8,7 +8,7 @@ use std::{
 };
 
 use exege::xdm::{Atomic, DocSet, Item, Node, Sequence};
-use exege::xpath::{DynamicContext, TextResolver, parse};
+use exege::xpath::{DecimalFormat, DynamicContext, TextResolver, parse};
 use exege::{Error, ErrorCode};
 use exi::OwnedName;
 use exi::dom::{Document, NodeId};
@@ -41,7 +41,11 @@ struct Env {
     resources: Vec<(String, PathBuf, Option<String>)>,
     sources: Vec<(String, PathBuf)>,
     params: Vec<(String, String)>,
+    formats: Vec<Format>,
 }
+
+/// A decimal format: its name as (uri, local), and its properties.
+type Format = (Option<(String, String)>, Vec<(String, String)>);
 
 /// Named environments, each parsed or with the reason it is skipped.
 type Envs = Vec<(String, Result<Env, String>)>;
@@ -83,6 +87,38 @@ fn environment(
                 attr(child, "name").unwrap_or_default(),
                 attr(child, "select").unwrap(),
             )),
+            "decimal-format" => {
+                let mut name = None;
+                let mut props = Vec::new();
+                for a in doc.attributes(child) {
+                    let (key, value) = (doc.node_name(a), doc.content(a));
+                    if key.starts_with("xmlns") {
+                        continue;
+                    }
+                    if key != "name" {
+                        props.push((key.to_string(), value));
+                        continue;
+                    }
+                    let value = value.trim().to_string();
+                    name = Some(match value.split_once(':') {
+                        Some((prefix, local)) => {
+                            let uri = doc
+                                .search_ns(child, Some(prefix))
+                                .map(str::to_string)
+                                .or_else(|| {
+                                    env.namespaces
+                                        .iter()
+                                        .find(|(p, _)| p == prefix)
+                                        .map(|(_, u)| u.clone())
+                                })
+                                .ok_or("decimal-format prefix")?;
+                            (uri, local.to_string())
+                        }
+                        None => (String::new(), value),
+                    });
+                }
+                env.formats.push((name, props));
+            }
             other => return Err(format!("environment {other}")),
         }
     }
@@ -445,6 +481,18 @@ fn run_case(
     };
     let expr = doc.content(child("test"));
     let assertion = doc.first_element_child(child("result")).unwrap();
+    for (name, props) in &env.formats {
+        let mut df = DecimalFormat::new();
+        let made = props
+            .iter()
+            .try_for_each(|(k, v)| df.set(k, v))
+            .and_then(|()| df.validate());
+        if let Err(e) = made {
+            return check(doc, assertion, &Err(e), &ctx, base);
+        }
+        let name = name.as_ref().map(|(u, l)| OwnedName::new(u, l));
+        ctx.set_decimal_format(name, df);
+    }
     check(doc, assertion, &evaluate(&ctx, &expr, None), &ctx, base)
 }
 
