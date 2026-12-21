@@ -176,6 +176,7 @@ pub trait TextResolver {
 /// ```
 #[derive(Clone, Debug)]
 pub struct StaticContext {
+    xpath31: bool,
     namespaces: Vec<(Box<str>, Box<str>)>,
     default_element_ns: Box<str>,
     /// Shared, because the evaluator clones static contexts often.
@@ -210,6 +211,7 @@ impl StaticContext {
             ],
             default_element_ns: "".into(),
             decimal_formats: Rc::new(vec![(None, DecimalFormat::new())]),
+            xpath31: false,
             base_uri: None,
         }
     }
@@ -274,6 +276,23 @@ impl StaticContext {
     /// ```
     pub fn default_element_namespace(&self) -> &str {
         &self.default_element_ns
+    }
+
+    /// Selects XPath 3.1 rules for regular expressions, `compare`,
+    /// `filter`, `xml-to-json`, and numeric and array coercion.
+    /// Other features retain 4.0 behavior.
+    ///
+    /// ```
+    /// use exege::xpath::{StaticContext,DynamicContext,parse};
+    /// use exege::xdm::DocSet;
+    /// let mut sc = StaticContext::new();
+    /// sc.set_xpath31_compatibility(true);
+    /// let ctx = DynamicContext::new(DocSet::new()).with_static(sc);
+    /// assert!(parse("compare(1, 2)")?.evaluate(&ctx).is_err());
+    /// # Ok::<(), exege::Error>(())
+    /// ```
+    pub fn set_xpath31_compatibility(&mut self, enabled: bool) {
+        self.xpath31 = enabled;
     }
 
     /// Sets the static base URI, which `fn:static-base-uri` returns
@@ -454,6 +473,12 @@ impl StaticContext {
 const DEFAULT_MAX_CALL_DEPTH: usize = 256;
 const DEFAULT_MAX_SEQUENCE_LEN: usize = 1_000_000;
 
+struct Capture {
+    name: Option<Box<str>>,
+    position: usize,
+    value: Box<str>,
+}
+
 #[derive(Clone)]
 pub struct DynamicContext<'d, 'g> {
     #[cfg(feature = "xslt")]
@@ -476,7 +501,7 @@ pub struct DynamicContext<'d, 'g> {
     call_depth: usize,
     max_call_depth: usize,
     max_sequence_len: usize,
-    regex_groups: Vec<Option<Box<str>>>,
+    regex_groups: Rc<[Option<Capture>]>,
     environment: Option<Rc<BTreeMap<String, String>>>,
     text: Option<Rc<dyn TextResolver + 'd>>,
 }
@@ -511,7 +536,7 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
             call_depth: 0,
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
             max_sequence_len: DEFAULT_MAX_SEQUENCE_LEN,
-            regex_groups: Vec::new(),
+            regex_groups: Rc::default(),
             environment: None,
             text: None,
         }
@@ -553,7 +578,7 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
             call_depth: 0,
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
             max_sequence_len: DEFAULT_MAX_SEQUENCE_LEN,
-            regex_groups: Vec::new(),
+            regex_groups: Rc::default(),
             environment: None,
             text: None,
         }
@@ -855,7 +880,34 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
         mut self,
         groups: Vec<Option<alloc::boxed::Box<str>>>,
     ) -> Self {
-        self.regex_groups = groups;
+        self.regex_groups = groups
+            .into_iter()
+            .map(|g| g.map(|value| Capture { name: None, position: 1, value }))
+            .collect();
+        self
+    }
+
+    #[cfg(feature = "xslt")]
+    pub(crate) fn with_captures(
+        mut self,
+        re: &super::regex::Regex,
+        chars: &[char],
+        spans: &super::regex::Spans,
+    ) -> Self {
+        self.regex_groups = spans
+            .iter()
+            .enumerate()
+            .map(|(n, span)| {
+                span.map(|(start, end)| Capture {
+                    name: re.group_name(n).map(Into::into),
+                    position: start + 1,
+                    value: chars[start..end]
+                        .iter()
+                        .collect::<String>()
+                        .into_boxed_str(),
+                })
+            })
+            .collect();
         self
     }
 
@@ -1721,6 +1773,9 @@ fn validate_type(ty: &SequenceType, ctx: &StaticContext) -> Result<()> {
             validate_type(value, ctx)
         }
         ItemType::Array(member) => validate_type(member, ctx),
+        ItemType::Record(fields) => {
+            fields.iter().try_for_each(|(_, ty)| validate_type(ty, ctx))
+        }
         ItemType::Function { params, ret } => {
             for p in params {
                 validate_type(p, ctx)?;
@@ -1731,12 +1786,21 @@ fn validate_type(ty: &SequenceType, ctx: &StaticContext) -> Result<()> {
     }
 }
 
-fn function_conversion(
+pub(crate) fn function_conversion(
     value: &Sequence,
     ty: Option<&SequenceType>,
     ctx: &DynamicContext<'_, '_>,
 ) -> Result<Sequence> {
     let Some(ty) = ty else { return Ok(value.clone()) };
+    if ctx.static_ctx.xpath31
+        && matches!(ty, SequenceType::Items { item: ItemType::Array(_), .. })
+    {
+        return if matches_sequence_type(value, ty, ctx)? {
+            Ok(value.clone())
+        } else {
+            Err(Error::new(ErrorCode::Xpty0004, "incompatible array type"))
+        };
+    }
     let converted = if let SequenceType::Items {
         item: ItemType::Function { params, ret },
         ..
@@ -1762,6 +1826,67 @@ fn function_conversion(
             result.push(Item::Function(f));
         }
         result
+    } else if let SequenceType::Items {
+        item: ItemType::Record(fields), ..
+    } = ty
+    {
+        let mut result = Sequence::empty();
+        for item in value.iter() {
+            let Item::Map(map) = item else {
+                return Err(Error::new(
+                    ErrorCode::Xpty0004,
+                    "expected a record",
+                ));
+            };
+            let mut record = XdmMap::new();
+            for (key, v) in map.entries() {
+                let Some((name, t)) = fields
+                    .iter()
+                    .find(|(n, _)| key.same_key(&Atomic::string(n)))
+                else {
+                    return Err(Error::new(
+                        ErrorCode::Xpty0004,
+                        "unknown record field",
+                    ));
+                };
+                record.insert(
+                    Atomic::string(name),
+                    function_conversion(v, Some(t), ctx)?,
+                );
+            }
+            for (name, ty) in fields {
+                let key = Atomic::string(name);
+                if record.get(&key).is_none() {
+                    record.insert(
+                        key,
+                        function_conversion(
+                            &Sequence::empty(),
+                            Some(ty),
+                            ctx,
+                        )?,
+                    );
+                }
+            }
+            result.push(Item::from(record));
+        }
+        result
+    } else if let SequenceType::Items {
+        item: ItemType::Array(member), ..
+    } = ty
+    {
+        let mut result = Sequence::empty();
+        for item in value.iter() {
+            let Item::Array(array) = item else {
+                return Err(Error::new(ErrorCode::Xpty0004, "expected array"));
+            };
+            let members = array
+                .members()
+                .iter()
+                .map(|v| function_conversion(v, Some(member), ctx))
+                .collect::<Result<Vec<_>>>()?;
+            result.push(Item::from(XdmArray::from_members(members)));
+        }
+        result
     } else if let SequenceType::Items { item: ItemType::Atomic(q), .. } = ty {
         let local = q.local();
         let mut result = Sequence::empty();
@@ -1775,6 +1900,18 @@ fn function_conversion(
                 Atomic::AnyUri(s) if local == "string" => Atomic::String(s),
                 Atomic::Integer(_) | Atomic::Decimal(_)
                     if matches!(local, "double" | "float") =>
+                {
+                    cast::convert(a, local, ctx)?
+                }
+                Atomic::Double(_)
+                    if local == "float" && !ctx.static_ctx.xpath31 =>
+                {
+                    cast::convert(a, local, ctx)?
+                }
+                Atomic::Integer(_)
+                    if !ctx.static_ctx.xpath31
+                        && !matches_atomic_type(&a, XS_NS, local)
+                        && signatures::atomic_subtype(local, "integer") =>
                 {
                     cast::convert(a, local, ctx)?
                 }
@@ -1794,12 +1931,12 @@ fn function_conversion(
     } else {
         Err(Error::new(
             ErrorCode::Xpty0004,
-            "function value does not match declared type",
+            format!("expected {ty:?}, got {} items", converted.len()),
         ))
     }
 }
 
-fn matches_sequence_type(
+pub(crate) fn matches_sequence_type(
     seq: &Sequence,
     ty: &SequenceType,
     ctx: &DynamicContext<'_, '_>,
@@ -1857,6 +1994,27 @@ fn matches_item_type(
         }
         ItemType::Function { params, ret } => {
             signatures::matches(it, params, ret, ctx)
+        }
+        ItemType::Record(fields) => {
+            let Item::Map(m) = it else {
+                return Ok(false);
+            };
+            if m.len() != fields.len()
+                || m.entries().iter().any(|(k, _)| {
+                    !matches!(k, Atomic::String(_) | Atomic::DerivedString(..))
+                })
+            {
+                return Ok(false);
+            }
+            for (name, t) in fields {
+                let Some(v) = m.get(&Atomic::string(name)) else {
+                    return Ok(false);
+                };
+                if !matches_sequence_type(v, t, ctx)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         }
         ItemType::AnyMap => Ok(matches!(it, Item::Map(_))),
         ItemType::Map { key, value } => {
@@ -3078,9 +3236,8 @@ fn resolve_call<'g>(
             (FN_NS, "current-group" | "current-grouping-key", 0) => {
                 ctx.current_group.is_some()
             }
-            (FN_NS, "current-output-uri", 0) | (FN_NS, "regex-group", 1) => {
-                true
-            }
+            (FN_NS, "current-output-uri" | "regex-groups", 0)
+            | (FN_NS, "regex-group", 1) => true,
             _ => false,
         }
     {
@@ -3795,7 +3952,19 @@ fn eval_resolved_call<'g>(
             }
             let a = single_atomic(a, ctx)?;
             let b = single_atomic(b, ctx)?;
-            let order = if matches!(a, Atomic::DateTime(_))
+            let order = if ctx.static_ctx.xpath31 {
+                let string = |v: Atomic| match v {
+                    Atomic::String(s)
+                    | Atomic::DerivedString(s, _)
+                    | Atomic::AnyUri(s)
+                    | Atomic::UntypedAtomic(s) => Ok(s),
+                    _ => Err(Error::new(
+                        ErrorCode::Xpty0004,
+                        "compare requires strings",
+                    )),
+                };
+                collation.compare(&string(a)?, &string(b)?)
+            } else if matches!(a, Atomic::DateTime(_))
                 || matches!(b, Atomic::DateTime(_))
             {
                 compare_atomic(&a, &b, false)?.ok_or_else(|| {
@@ -3872,7 +4041,7 @@ fn eval_resolved_call<'g>(
         ("filter", [seq, pred]) => {
             let fitem = single_item(pred)?;
             let arity = item_function_arity(fitem)?;
-            if arity > 2 {
+            if arity > 2 || (ctx.static_ctx.xpath31 && arity != 1) {
                 return Err(Error::new(
                     ErrorCode::Xpty0004,
                     "filter predicate takes at most two arguments",
@@ -3885,6 +4054,12 @@ fn eval_resolved_call<'g>(
                     Sequence::from(Atomic::integer(index as i64 + 1)),
                 ];
                 let res = eval_call_item(fitem, &args[..arity], ctx, host)?;
+                if ctx.static_ctx.xpath31 && res.is_empty() {
+                    return Err(Error::new(
+                        ErrorCode::Xpty0004,
+                        "filter predicate must return a boolean",
+                    ));
+                }
                 if predicate_value(&res, ctx)? {
                     out.push(item.clone());
                 }
@@ -3951,21 +4126,33 @@ fn eval_resolved_call<'g>(
         ("matches", [input, pat]) => {
             let s = opt_string(input, ctx)?;
             let p = single_atomic(pat, ctx)?.to_xpath_string();
-            let re = crate::xpath::regex::Regex::compile(&p, "")?;
+            let re = crate::xpath::regex::Regex::compile_with(
+                &p,
+                "",
+                ctx.static_ctx.xpath31,
+            )?;
             Ok(Sequence::from(Atomic::boolean(re.is_match(&s))))
         }
         ("matches", [input, pat, flags]) => {
             let s = opt_string(input, ctx)?;
             let p = single_atomic(pat, ctx)?.to_xpath_string();
             let f = single_atomic(flags, ctx)?.to_xpath_string();
-            let re = crate::xpath::regex::Regex::compile(&p, &f)?;
+            let re = crate::xpath::regex::Regex::compile_with(
+                &p,
+                &f,
+                ctx.static_ctx.xpath31,
+            )?;
             Ok(Sequence::from(Atomic::boolean(re.is_match(&s))))
         }
         ("replace", [input, pat, rep]) => {
             let s = opt_string(input, ctx)?;
             let p = single_atomic(pat, ctx)?.to_xpath_string();
             let r = single_atomic(rep, ctx)?.to_xpath_string();
-            let re = crate::xpath::regex::Regex::compile(&p, "")?;
+            let re = crate::xpath::regex::Regex::compile_with(
+                &p,
+                "",
+                ctx.static_ctx.xpath31,
+            )?;
             Ok(Sequence::from(Atomic::string(&re.replace(&s, &r)?)))
         }
         ("replace", [input, pat, rep, flags]) => {
@@ -3973,7 +4160,11 @@ fn eval_resolved_call<'g>(
             let p = single_atomic(pat, ctx)?.to_xpath_string();
             let r = single_atomic(rep, ctx)?.to_xpath_string();
             let f = single_atomic(flags, ctx)?.to_xpath_string();
-            let re = crate::xpath::regex::Regex::compile(&p, &f)?;
+            let re = crate::xpath::regex::Regex::compile_with(
+                &p,
+                &f,
+                ctx.static_ctx.xpath31,
+            )?;
             Ok(Sequence::from(Atomic::string(&re.replace(&s, &r)?)))
         }
         ("tokenize", [input]) => {
@@ -3986,7 +4177,11 @@ fn eval_resolved_call<'g>(
         ("tokenize", [input, pat]) => {
             let s = opt_string(input, ctx)?;
             let p = single_atomic(pat, ctx)?.to_xpath_string();
-            let re = crate::xpath::regex::Regex::compile(&p, "")?;
+            let re = crate::xpath::regex::Regex::compile_with(
+                &p,
+                "",
+                ctx.static_ctx.xpath31,
+            )?;
             Ok(re
                 .tokenize(&s)?
                 .into_iter()
@@ -3997,7 +4192,11 @@ fn eval_resolved_call<'g>(
             let s = opt_string(input, ctx)?;
             let p = single_atomic(pat, ctx)?.to_xpath_string();
             let f = single_atomic(flags, ctx)?.to_xpath_string();
-            let re = crate::xpath::regex::Regex::compile(&p, &f)?;
+            let re = crate::xpath::regex::Regex::compile_with(
+                &p,
+                &f,
+                ctx.static_ctx.xpath31,
+            )?;
             Ok(re
                 .tokenize(&s)?
                 .into_iter()
@@ -4005,16 +4204,54 @@ fn eval_resolved_call<'g>(
                 .collect())
         }
         ("regex-group", [arg]) => {
-            let idx = single_atomic(arg, ctx)?.to_f64()? as i64;
-            let s = if idx >= 0 {
-                ctx.regex_groups
-                    .get(idx as usize)
-                    .and_then(|o| o.as_deref())
-                    .unwrap_or("")
+            let key = single_atomic(arg, ctx)?;
+            let group = if key.atomic_type().is_numeric() {
+                let index = key.to_f64()?;
+                if index < 0.0 {
+                    None
+                } else {
+                    ctx.regex_groups
+                        .get(index as usize)
+                        .and_then(Option::as_ref)
+                }
             } else {
-                ""
+                let name = key.to_xpath_string();
+                ctx.regex_groups
+                    .iter()
+                    .flatten()
+                    .find(|c| c.name.as_deref() == Some(&name))
             };
-            Ok(Sequence::from(Atomic::string(s)))
+            Ok(Sequence::from(Atomic::string(group.map_or("", |c| &c.value))))
+        }
+        ("regex-groups", []) => {
+            let mut groups = XdmMap::new();
+            for (i, capture) in ctx.regex_groups.iter().enumerate().skip(1) {
+                let Some(c) = capture else {
+                    continue;
+                };
+                let mut record = XdmMap::new();
+                let nr = Atomic::integer(i as i64);
+                let name = c.name.as_deref().map(Atomic::string);
+                record.insert(
+                    Atomic::string("value"),
+                    Sequence::from(Atomic::string(&c.value)),
+                );
+                record.insert(
+                    Atomic::string("position"),
+                    Sequence::from(Atomic::integer(c.position as i64)),
+                );
+                record
+                    .insert(Atomic::string("nr"), Sequence::from(nr.clone()));
+                record.insert(
+                    Atomic::string("name"),
+                    name.clone().map_or_else(Sequence::empty, Sequence::from),
+                );
+                groups.insert(
+                    name.unwrap_or(nr),
+                    Sequence::from(Item::from(record)),
+                );
+            }
+            Ok(Sequence::from(Item::from(groups)))
         }
         ("parse-ietf-date", [arg]) => ietf::parse_date(arg, ctx),
         ("dateTime", [date, time]) => timezone::combine(date, time, ctx),

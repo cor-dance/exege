@@ -1594,3 +1594,122 @@ fn transform_compiles_shadow_match() {
         assert!(evaluate(&expr, &doc).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn date_words_and_regex_assertions() {
+    let strings = pool();
+    let doc = Document::new(&strings);
+    assert_eq!(
+        eval_str(
+            "format-date(xs:date('2001-01-21'), '[DWwo] [Dw] [YW]')",
+            &doc
+        ),
+        "Twenty-First twenty-one TWO THOUSAND ONE"
+    );
+    for expr in [
+        r"matches(' α!', '\bα\b')",
+        r"matches('æβ', 'æ\Bβ')",
+        r"not(matches('abc', 'a\bb'))",
+        r"matches('abc', 'a(?=bc)b(?!x)c')",
+        r"not(matches('abc', 'a(?!bc)b'))",
+        r"matches('abc', 'a(?=(b))\1c')",
+        r"matches('abc', 'a(?<mid>b)c')",
+    ] {
+        assert_eq!(eval_str(expr, &doc), "true", "{expr}");
+    }
+}
+
+#[cfg(all(feature = "xml", feature = "xslt"))]
+#[test]
+fn transform_raw_sequence() {
+    let strings = pool();
+    let doc = Document::parse_xml(&strings, b"<input/>").unwrap();
+    let expr = r#"let $s := parse-xml('<src/>'),
+    $r := transform(map{
+        'stylesheet-text':'<xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+          <xsl:template match="/">
+            <xsl:sequence select="(1, src)"/>
+            <out>abc</out>
+            <xsl:sequence select="map{&quot;num&quot;:2}"/>
+            <xsl:result-document href="other"><xsl:sequence select="3"/></xsl:result-document>
+          </xsl:template>
+        </xsl:stylesheet>',
+        'delivery-format':'raw','base-output-uri':'https://example.org/main','source-node':$s
+    }),$v := $r('https://example.org/main')
+    return ($v[1] instance of xs:integer, $v[2] is $s/src, $v[3]/string(), empty($v[3]/parent::node()), $v[4]?num, $r('https://example.org/other') instance of xs:integer)"#;
+    assert_eq!(eval_str(expr, &doc), "true,true,abc,true,2,true");
+}
+
+#[test]
+fn xpath31_function_compatibility_is_opt_in() {
+    let strings = pool();
+    let doc = Document::new(&strings);
+    let mut sc = StaticContext::new();
+    sc.set_xpath31_compatibility(true);
+    let legacy = DynamicContext::from_doc(&doc).with_static(sc);
+    for (expr, code) in [
+        ("compare(1, 2)", ErrorCode::Xpty0004),
+        ("filter(1, function($x){()})", ErrorCode::Xpty0004),
+        (r"matches('a','\ba')", ErrorCode::Forx0002),
+        ("matches('a','(?=a)')", ErrorCode::Forx0002),
+        ("matches('a','(?<letter>a)')", ErrorCode::Forx0002),
+    ] {
+        let expr = parse(expr).unwrap();
+        assert_eq!(expr.evaluate(&legacy).unwrap_err().code(), code);
+        expr.evaluate(&DynamicContext::from_doc(&doc)).unwrap();
+    }
+}
+
+#[test]
+fn record_conversion_and_instance_tests() {
+    let strings = pool();
+    let doc = Document::new(&strings);
+    let expr = r#"let $f := function($r as record(x as xs:double, y)) { $r },
+        $map := map{'x':1}, $coerced := $f($map)
+        return ($map instance of record(x as xs:double, y),
+                $coerced instance of record(y, x as xs:double),
+                map:contains($coerced,'y'), empty($coerced?y))"#;
+    assert_eq!(eval_str(expr, &doc), "false,true,true,true");
+    assert_eq!(
+        parse("1 instance of record(x,x)").unwrap_err().code(),
+        ErrorCode::Xpst0021
+    );
+    assert_eq!(
+        evaluate("function($r as record(x)) { $r }(map{'x':1,'y':2})", &doc)
+            .unwrap_err()
+            .code(),
+        ErrorCode::Xpty0004
+    );
+}
+
+#[cfg(all(feature = "xml", feature = "xslt"))]
+#[test]
+fn transform_initial_function_and_serialization() {
+    let strings = pool();
+    let doc = Document::new(&strings);
+    let expr = r#"let $sheet := '<xsl:stylesheet version="3.0" xmlns:f="urn:f" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+        <xsl:character-map name="chars">
+          <xsl:output-character character="*" string="star"/>
+          <xsl:output-character character="-" string="minus"/>
+        </xsl:character-map>
+        <xsl:output use-character-maps="chars" cdata-section-elements="a"/>
+        <xsl:function name="f:x" visibility="public">
+          <xsl:param name="n"/>
+          <out><a>abc</a><b>def</b><c>*-</c><xsl:value-of select="$n"/></out>
+        </xsl:function>
+    </xsl:stylesheet>'
+    return transform(map {
+        'stylesheet-text':$sheet,
+        'initial-function':QName('urn:f','x'), 'function-params':[42],
+        'delivery-format':'serialized',
+        'serialization-params': map{
+           'cdata-section-elements': QName('','b'),
+           'use-character-maps':map{'*':'override'}
+        }
+    })?output"#;
+    let result = eval_str(expr, &doc);
+    assert!(result.contains("<![CDATA[abc]]>"), "{result}");
+    assert!(result.contains("<![CDATA[def]]>"), "{result}");
+    assert!(result.contains("overrideminus</c>42"), "{result}");
+    assert!(evaluate(&expr.replace("public", "private"), &doc).is_err());
+}

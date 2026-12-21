@@ -50,6 +50,9 @@ fn group(
         text(doc, parent, &chars[pos..ca])?;
         let el = doc.new_element((FN_NS, "group"))?;
         doc.set_attribute(el, "nr", &n.to_string())?;
+        if let Some(name) = re.group_name(n) {
+            doc.set_attribute(el, "name", name)?;
+        }
         doc.append_child(parent, el)?;
         group(doc, el, re, spans, n, chars)?;
         pos = cb;
@@ -67,7 +70,7 @@ fn analyze(
         Some(f) => opt_string(f, ctx)?,
         None => String::new(),
     };
-    let re = Regex::compile(&pattern, &flags)?;
+    let re = Regex::compile_with(&pattern, &flags, ctx.static_ctx.xpath31)?;
     if re.is_match("") {
         return Err(Error::new(
             ErrorCode::Forx0003,

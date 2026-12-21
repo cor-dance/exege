@@ -51,6 +51,19 @@ pub fn parse(input: &str) -> Result<Expr> {
     Ok(expr)
 }
 
+#[cfg(feature = "xslt")]
+pub(crate) fn sequence_type(input: &str) -> Result<SequenceType> {
+    let mut parser = Parser { tokens: tokenize(input)?, pos: 0 };
+    let ty = parser.parse_sequence_type()?;
+    if !parser.is_eof() {
+        return Err(Error::new(
+            ErrorCode::Xpst0003,
+            "unexpected token after sequence type",
+        ));
+    }
+    Ok(ty)
+}
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -518,6 +531,41 @@ impl Parser {
             self.expect_kw("as")?;
             let ret = self.parse_sequence_type()?;
             return Ok(ItemType::Function { params, ret: Box::new(ret) });
+        }
+        if self.is_kw("record") && self.peek_at(1) == Some(&TokenKind::LParen)
+        {
+            self.pos += 2;
+            let mut fields = Vec::new();
+            if !self.eat(&TokenKind::RParen) {
+                loop {
+                    let Some(
+                        TokenKind::Name(name) | TokenKind::StringLit(name),
+                    ) = self.bump().map(|t| t.kind)
+                    else {
+                        return Err(self.err("expected record field name"));
+                    };
+                    if fields.iter().any(|(n, _)| *n == name) {
+                        return Err(Error::new(
+                            ErrorCode::Xpst0021,
+                            "duplicate record field",
+                        ));
+                    }
+                    let ty = if self.eat_kw("as") {
+                        self.parse_sequence_type()?
+                    } else {
+                        SequenceType::Items {
+                            item: ItemType::AnyItem,
+                            occurrence: Occurrence::ZeroOrMore,
+                        }
+                    };
+                    fields.push((name, ty));
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RParen, "')'")?;
+            }
+            return Ok(ItemType::Record(fields));
         }
         if self.is_kw("map") && self.peek_at(1) == Some(&TokenKind::LParen) {
             self.pos += 2;
@@ -1080,6 +1128,10 @@ impl Parser {
             self.pos += 1; // `::`
             Axis::parse(&name)
                 .ok_or_else(|| self.err(&format!("unknown axis '{name}'")))?
+        } else if self.is_kind_test_ahead()
+            && (self.is_kw("attribute") || self.is_kw("schema-attribute"))
+        {
+            Axis::Attribute
         } else {
             Axis::Child
         };

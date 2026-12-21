@@ -683,7 +683,17 @@ pub fn xml_to_json(
     id: NodeId,
     indent: bool,
 ) -> Result<String> {
-    let mut w = JsonWriter { view, out: String::new(), indent, depth: 0 };
+    xml_to_json_with(view, id, indent, false)
+}
+
+pub(crate) fn xml_to_json_with(
+    view: &TreeView<'_, '_>,
+    id: NodeId,
+    indent: bool,
+    xpath31: bool,
+) -> Result<String> {
+    let mut w =
+        JsonWriter { view, out: String::new(), indent, depth: 0, xpath31 };
     let el = match view.kind(id) {
         Some(XdmNodeKind::Document) => {
             let mut els = w.element_children(id)?.into_iter();
@@ -711,6 +721,7 @@ enum Parent {
 }
 
 struct JsonWriter<'v, 'd, 'g> {
+    xpath31: bool,
     view: &'v TreeView<'d, 'g>,
     out: String,
     indent: bool,
@@ -819,7 +830,7 @@ impl JsonWriter<'_, '_, '_> {
             }
             "number" => {
                 let text = self.text(id)?;
-                let n = json_number(&text)
+                let n = json_number(&text, self.xpath31)
                     .ok_or_else(|| invalid("number is not a finite double"))?;
                 self.out.push_str(&n);
             }
@@ -890,9 +901,14 @@ fn boolean(text: &str) -> Result<bool> {
 /// digits and repairs only what JSON lacks: a leading `+`, extra
 /// leading zeros, and a `.` with no digit on one side. F&O 3.1 wrote
 /// `xs:string(xs:double(.))` instead, so `1E6` became `1.0E6`.
-fn json_number(text: &str) -> Option<String> {
+fn json_number(text: &str, xpath31: bool) -> Option<String> {
     let t = text.trim_matches(is_ws);
-    double(t)?;
+    let number = double(t)?;
+    if xpath31 {
+        return number
+            .is_finite()
+            .then(|| Atomic::double(number).to_xpath_string());
+    }
     let (sign, body) = match t.as_bytes().first()? {
         b'-' => ("-", &t[1..]),
         b'+' => ("", &t[1..]),

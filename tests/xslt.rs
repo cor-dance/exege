@@ -1506,3 +1506,44 @@ fn absent_template_rule_and_group_errors() {
         assert_eq!(sheet.transform(&src).err().unwrap().code().as_str(), code);
     }
 }
+
+#[cfg(feature = "xml")]
+#[test]
+fn declared_sequence_types() {
+    let strings = pool();
+    let source = Document::parse_xml(&strings, b"<a/>").unwrap();
+    for (decl, body, code) in [
+        (
+            "",
+            r#"<xsl:variable name="v" as="xs:integer" select="(1,2)"/>"#,
+            "XTTE0570",
+        ),
+        (
+            r#"<xsl:template name="t" as="xs:integer"><xsl:sequence select="'1'"/></xsl:template>"#,
+            r#"<xsl:call-template name="t"/>"#,
+            "XTTE0505",
+        ),
+        (
+            r#"<xsl:template name="t"><xsl:param name="p" as="xs:boolean"/></xsl:template>"#,
+            r#"<xsl:call-template name="t"><xsl:with-param name="p" select="1"/></xsl:call-template>"#,
+            "XTTE0590",
+        ),
+        (
+            r#"<xsl:function name="f:x" as="xs:string"><xsl:sequence select="1"/></xsl:function>"#,
+            r#"<xsl:sequence select="f:x()"/>"#,
+            "XTTE0780",
+        ),
+    ] {
+        let xml = format!(
+            r#"<xsl:stylesheet version="4.0" xmlns:f="urn:f" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">{decl}<xsl:template match="/"><out>{body}</out></xsl:template></xsl:stylesheet>"#
+        );
+        let sheet = Stylesheet::compile(
+            &Document::parse_xml(&strings, xml.as_bytes()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            sheet.transform(&source).err().unwrap().code().as_str(),
+            code
+        );
+    }
+}

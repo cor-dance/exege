@@ -354,6 +354,7 @@ fn xml_to_json(
         ));
     };
     let view = ctx.view(doc)?;
-    let text = json::xml_to_json(&view, id, indent)?;
+    let text =
+        json::xml_to_json_with(&view, id, indent, ctx.static_ctx.xpath31)?;
     Ok(Sequence::from(Atomic::string(&text)))
 }

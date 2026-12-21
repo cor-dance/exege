@@ -1,5 +1,6 @@
 // F&O fn:transform (https://www.w3.org/TR/xpath-functions-31/#func-transform)
 use super::*;
+use crate::xslt::eval::{Output, Outputs};
 use crate::xslt::{CompileOptions, Stylesheet, TransformOptions};
 
 pub(crate) const MAX_DEPTH: usize = 4;
@@ -62,7 +63,17 @@ pub(super) fn call<'g>(
     {
         return Err(invalid("conflicting initial invocation options"));
     }
-    if get("initial-function").is_some() || get("package-name").is_some() {
+    if let Some(f) = name("initial-function")? {
+        if template.is_some() || mode.is_some() || selection.is_some() {
+            return Err(invalid("conflicting initial function options"));
+        }
+        let args = single_array(
+            get("function-params")
+                .ok_or_else(|| invalid("missing function arguments"))?,
+        )?;
+        opts.initial_function = Some((f, args.members().to_vec()));
+    }
+    if get("package-name").is_some() {
         return Err(Error::new(
             ErrorCode::Foxt0001,
             "unsupported XSLT invocation",
@@ -73,7 +84,8 @@ pub(super) fn call<'g>(
     }
     if let Some(t) = template {
         opts = opts.with_initial_template(t);
-    } else if source.or(selection).is_none() {
+    } else if source.or(selection).is_none() && opts.initial_function.is_none()
+    {
         opts = opts.with_initial_template(OwnedName::new(
             "http://www.w3.org/1999/XSL/Transform",
             "initial-template",
@@ -85,9 +97,11 @@ pub(super) fn call<'g>(
     if let Some(uri) = &base {
         opts = opts.with_base_output_uri(uri);
     }
-    let serialized = match string("delivery-format")?.as_deref() {
+    let format = string("delivery-format")?;
+    let raw = format.as_deref() == Some("raw");
+    let serialized = match format.as_deref() {
         Some("serialized") => true,
-        None | Some("document") => false,
+        None | Some("document" | "raw") => false,
         _ => return Err(invalid("unsupported delivery format")),
     };
     let resolver = Modules(ctx);
@@ -106,7 +120,9 @@ pub(super) fn call<'g>(
                 return Err(invalid("expected QName parameter key"));
             };
             // Node IDs belong to the caller's document set.
-            if !value.iter().all(|item| matches!(item, Item::Atomic(_))) {
+            if (!raw || option == "static-params")
+                && !value.iter().all(|item| matches!(item, Item::Atomic(_)))
+            {
                 return Err(invalid("expected atomic stylesheet parameters"));
             }
             let pair = (q.clone(), value.clone());
@@ -156,19 +172,32 @@ pub(super) fn call<'g>(
         compile = compile.with_base_uri(&uri);
     }
     let sheet = Stylesheet::compile_with(view.document(), &compile)?;
-    let output =
-        run(&sheet, opts, source, selection, get("global-context-item"), ctx)?;
+    let output = run(
+        &sheet,
+        opts,
+        source,
+        selection,
+        get("global-context-item"),
+        ctx,
+        raw,
+    )?;
     let mut result = XdmMap::new();
-    let mut deliver = |uri: Option<&str>, doc: Document<'g>| -> Result<()> {
-        let root = doc.document_node();
-        let id = ctx.docs.store_created(doc, false, uri);
-        let mut value = Sequence::from(Node::dom(id, root));
-        if serialized {
-            let mut args = vec![value];
-            if let Some(params) = get("serialization-params") {
-                args.push(params.clone());
+    let mut deliver = |uri: Option<&str>, output: Output<'g>| -> Result<()> {
+        let mut value = match output {
+            Output::Raw(value) => value,
+            Output::Document(doc) => {
+                let root = doc.document_node();
+                let id = ctx.docs.store_created(doc, false, uri);
+                Sequence::from(Node::dom(id, root))
             }
-            value = serialize::call("serialize", &args, ctx).unwrap()?;
+        };
+        if serialized {
+            value = serialize::transform_result(
+                &value,
+                &sheet,
+                get("serialization-params"),
+                ctx,
+            )?;
         }
         if let Some(post) = get("post-process") {
             let key = uri
@@ -187,13 +216,13 @@ pub(super) fn call<'g>(
         result.insert(key, value);
         Ok(())
     };
-    if output.secondary.is_empty()
-        || output
-            .primary
-            .children(output.primary.document_node())
-            .next()
-            .is_some()
-    {
+    let empty = match &output.primary {
+        Output::Document(doc) => {
+            doc.first_child(doc.document_node()).is_none()
+        }
+        Output::Raw(value) => value.is_empty(),
+    };
+    if !empty || output.secondary.is_empty() {
         deliver(base.as_deref(), output.primary)?;
     }
     for (uri, doc) in output.secondary {
@@ -259,14 +288,34 @@ fn run<'g>(
     selection: Option<&Sequence>,
     global: Option<&Sequence>,
     ctx: &DynamicContext<'_, 'g>,
-) -> Result<crate::xslt::TransformOutput<'g>> {
+    raw: bool,
+) -> Result<Outputs<'g>> {
     let empty;
+    let selection = if let Some(seq) = selection {
+        if raw || seq.iter().all(|i| matches!(i, Item::Atomic(_))) {
+            opts.initial_items = Some(seq.clone());
+            None
+        } else {
+            Some(seq)
+        }
+    } else {
+        None
+    };
+    if !raw
+        && opts.initial_function.as_ref().is_some_and(|(_, args)| {
+            args.iter()
+                .any(|v| v.iter().any(|i| !matches!(i, Item::Atomic(_))))
+        })
+    {
+        return Err(invalid("expected atomic function arguments"));
+    }
     let input = if let Some(s) = source.or(selection).or(global) {
         let Node::Dom { doc, id } = single_node(s)? else {
             return Err(invalid("expected source node"));
         };
         let view = ctx.view(*doc)?;
         opts.source_fragment = view.fragment;
+        opts.source_id = *doc;
         if *id != view.document_node() && source.or(selection).is_some() {
             opts.selection = Some(*id);
         }
@@ -291,7 +340,7 @@ fn run<'g>(
         );
         &empty
     };
-    sheet.transform_full(input, &opts)
+    sheet.run_transform(input, &opts, None, false, raw.then_some(&ctx.docs))
 }
 struct Modules<'a, 'd, 'g>(&'a DynamicContext<'d, 'g>);
 

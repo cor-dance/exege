@@ -463,6 +463,7 @@ fn run_case(
     case: NodeId,
     envs: &Envs,
     base: &Path,
+    xpath31: bool,
 ) -> Verdict {
     if let Some(reason) = unsupported(doc, case) {
         return Skip(reason);
@@ -491,6 +492,7 @@ fn run_case(
             resources: env.resources.clone(),
         }));
     let mut sc = ctx.static_context().clone();
+    sc.set_xpath31_compatibility(xpath31);
     match &env.static_base {
         Some(uri) => sc.set_base_uri(uri.as_deref()),
         None => sc.set_base_uri(Some(&file_url(&base.join("_")))),
@@ -563,7 +565,7 @@ fn catalog_cases() {
     let envs = named_envs(&doc, base);
     let results: Vec<_> = elements(&doc, doc.root().unwrap())
         .filter(|&id| doc.node_name(id) == "test-case")
-        .map(|id| run_case(&strings, &doc, id, &envs, base))
+        .map(|id| run_case(&strings, &doc, id, &envs, base, true))
         .collect();
     assert!(
         matches!(
@@ -620,6 +622,14 @@ fn w3c_catalog() {
         .unwrap_or_else(|_| "target/w3c-tests".into());
     let dir = Path::new(&dir);
     let filter = std::env::var("W3C_SET").ok();
+    let version =
+        std::env::var("W3C_XPATH_VERSION").unwrap_or_else(|_| "3.1".into());
+    let xpath31 = match version.as_str() {
+        "3.1" => true,
+        "4.0" => false,
+        _ => panic!("W3C_XPATH_VERSION must be 3.1 or 4.0"),
+    };
+    eprintln!("XPath {version} function compatibility");
     let strings = GlobalStrings::new(GlobalConfig::new()).unwrap();
     let catalog = read(&strings, &dir.join("catalog.xml"));
     let catalog_envs = named_envs(&catalog, dir);
@@ -648,7 +658,7 @@ fn w3c_catalog() {
             match skip.clone().map(Skip).unwrap_or_else(|| {
                 // A panic fails this case even if it expected an error.
                 catch_unwind(AssertUnwindSafe(|| {
-                    run_case(&strings, &doc, case, &envs, base)
+                    run_case(&strings, &doc, case, &envs, base, xpath31)
                 }))
                 .unwrap_or_else(|_| Fail("panic".into()))
             }) {

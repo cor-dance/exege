@@ -53,6 +53,34 @@ pub(super) fn call(
     })
 }
 
+#[cfg(feature = "xslt")]
+pub(super) fn transform_result(
+    seq: &Sequence,
+    sheet: &crate::xslt::Stylesheet,
+    params: Option<&Sequence>,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Sequence> {
+    let output = sheet.output_properties();
+    let mut p = Params {
+        indent: output.indent(),
+        method: method(output.method()).ok_or_else(|| type_error("method"))?,
+        ..Params::default()
+    };
+    if let Some(params) = params {
+        p.apply_map(single_map(params)?)?;
+    }
+    let names = |q: &OwnedName| {
+        (q.as_name().uri().to_string(), q.as_name().local_name().to_string())
+    };
+    p.cdata.extend(sheet.serialization.cdata.iter().map(names));
+    p.suppress.extend(sheet.serialization.suppress.iter().map(names));
+    // The serializer uses the first replacement for a character.
+    p.char_maps.extend(
+        sheet.serialization.replacements.iter().map(|(k, v)| (*k, v.clone())),
+    );
+    Ok(Sequence::from(Atomic::string(&serialize(seq, &p, ctx)?)))
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Method {
     Xml,
@@ -199,6 +227,10 @@ impl Params {
 
     fn from_map(map: &XdmMap) -> Result<Self> {
         let mut p = Params::default();
+        p.apply_map(map)?;
+        Ok(p)
+    }
+    fn apply_map(&mut self, map: &XdmMap) -> Result<()> {
         for (key, value) in map.entries() {
             let (Atomic::String(name) | Atomic::DerivedString(name, _)) = key
             else {
@@ -206,9 +238,9 @@ impl Params {
             };
             let Some(k) = kind(name) else { continue };
             let val = map_value(name, k, value)?;
-            p.apply(name, val);
+            self.apply(name, val);
         }
-        Ok(p)
+        Ok(())
     }
 
     fn from_element(view: &TreeView<'_, '_>, id: NodeId) -> Result<Self> {

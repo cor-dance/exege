@@ -182,6 +182,8 @@ pub enum ErrorCode {
     Foch0001,
     /// `err:XPST0003`: static syntax error.
     Xpst0003,
+    /// `err:XPST0021`: duplicate field in a record type.
+    Xpst0021,
     /// `err:XPST0008`: undeclared variable reference.
     Xpst0008,
     /// `err:XPST0017`: unknown function or wrong arity.
@@ -260,6 +262,27 @@ pub enum ErrorCode {
     Xtte1000,
     /// `err:XTDE0030`: invalid computed attribute value.
     Xtde0030,
+    /// `err:XTTE0505`: wrong type for template result.
+    Xtte0505,
+    /// `err:XTTE0570`: wrong type for variable value.
+    Xtte0570,
+    /// `err:XTTE0590`: wrong type for template argument or context
+    /// item.
+    Xtte0590,
+    /// `err:XTTE0600`: wrong type for parameter default.
+    Xtte0600,
+    /// `err:XTTE0780`: wrong type for function result.
+    Xtte0780,
+    /// `err:XTTE0790`: wrong type for function argument.
+    Xtte0790,
+    /// `err:XTTE3375`: wrong type for map constructor content.
+    Xtte3375,
+    /// `err:XTSE1580`: duplicate character map.
+    Xtse1580,
+    /// `err:XTSE1590`: unknown character map.
+    Xtse1590,
+    /// `err:XTSE1600`: circular character map reference.
+    Xtse1600,
     /// `err:XTTE0510`: apply-templates without select requires a node.
     Xtte0510,
     /// `err:XTSE0280`: unbound prefix in a stylesheet QName.
@@ -486,6 +509,7 @@ impl ErrorCode {
             "FOCH0002" => ErrorCode::Foch0002,
             "FOCH0003" => ErrorCode::Foch0003,
             "FOCH0001" => ErrorCode::Foch0001,
+            "XPST0021" => ErrorCode::Xpst0021,
             "XPST0003" => ErrorCode::Xpst0003,
             "XPST0008" => ErrorCode::Xpst0008,
             "XPST0017" => ErrorCode::Xpst0017,
@@ -524,6 +548,16 @@ impl ErrorCode {
             "XTTE0990" => ErrorCode::Xtte0990,
             "XTTE1000" => ErrorCode::Xtte1000,
             "XTDE0030" => ErrorCode::Xtde0030,
+            "XTTE0505" => ErrorCode::Xtte0505,
+            "XTTE0570" => ErrorCode::Xtte0570,
+            "XTTE0590" => ErrorCode::Xtte0590,
+            "XTTE0600" => ErrorCode::Xtte0600,
+            "XTTE0780" => ErrorCode::Xtte0780,
+            "XTTE0790" => ErrorCode::Xtte0790,
+            "XTTE3375" => ErrorCode::Xtte3375,
+            "XTSE1580" => ErrorCode::Xtse1580,
+            "XTSE1590" => ErrorCode::Xtse1590,
+            "XTSE1600" => ErrorCode::Xtse1600,
             "XTTE0510" => ErrorCode::Xtte0510,
             "XTSE0280" => ErrorCode::Xtse0280,
             "XTSE0545" => ErrorCode::Xtse0545,
@@ -675,6 +709,7 @@ impl ErrorCode {
             ErrorCode::Foch0002 => "FOCH0002",
             ErrorCode::Foch0003 => "FOCH0003",
             ErrorCode::Foch0001 => "FOCH0001",
+            ErrorCode::Xpst0021 => "XPST0021",
             ErrorCode::Xpst0003 => "XPST0003",
             ErrorCode::Xpst0008 => "XPST0008",
             ErrorCode::Xpst0017 => "XPST0017",
@@ -713,6 +748,16 @@ impl ErrorCode {
             ErrorCode::Xtte0990 => "XTTE0990",
             ErrorCode::Xtte1000 => "XTTE1000",
             ErrorCode::Xtde0030 => "XTDE0030",
+            ErrorCode::Xtte0505 => "XTTE0505",
+            ErrorCode::Xtte0570 => "XTTE0570",
+            ErrorCode::Xtte0590 => "XTTE0590",
+            ErrorCode::Xtte0600 => "XTTE0600",
+            ErrorCode::Xtte0780 => "XTTE0780",
+            ErrorCode::Xtte0790 => "XTTE0790",
+            ErrorCode::Xtte3375 => "XTTE3375",
+            ErrorCode::Xtse1580 => "XTSE1580",
+            ErrorCode::Xtse1590 => "XTSE1590",
+            ErrorCode::Xtse1600 => "XTSE1600",
             ErrorCode::Xtte0510 => "XTTE0510",
             ErrorCode::Xtse0280 => "XTSE0280",
             ErrorCode::Xtse0545 => "XTSE0545",

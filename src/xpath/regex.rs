@@ -91,6 +91,7 @@ pub struct Regex {
     group_count: usize,
     /// The group enclosing each group, 0 for none; index 0 unused.
     parents: Vec<usize>,
+    names: Vec<(Box<str>, usize)>,
 }
 
 /// Char spans of a match's groups, `None` for a group that did not
@@ -113,6 +114,8 @@ enum Node {
     Atom(Atom),
     Quant { inner: Box<Node>, min: usize, max: Option<usize>, greedy: bool },
     Group { index: usize, inner: Box<Node> },
+    Boundary(bool),
+    Lookahead { positive: bool, inner: Box<Node> },
     StartAnchor,
     EndAnchor,
     Backref(usize),
@@ -148,6 +151,14 @@ impl Regex {
     /// # Ok::<(), exege::Error>(())
     /// ```
     pub fn compile(pattern: &str, flags: &str) -> Result<Self> {
+        Self::compile_with(pattern, flags, false)
+    }
+
+    pub(crate) fn compile_with(
+        pattern: &str,
+        flags: &str,
+        xpath31: bool,
+    ) -> Result<Self> {
         let quoted = flags.contains('q');
         let flags = RegexFlags::parse(flags)?;
         if quoted {
@@ -162,6 +173,7 @@ impl Regex {
                 flags,
                 group_count: 0,
                 parents: vec![0],
+                names: Vec::new(),
                 quoted,
             });
         }
@@ -187,11 +199,13 @@ impl Regex {
             });
         }
         let mut p = Parser {
+            xpath31,
             chars,
             pos: 0,
             group_count: 0,
             open: Vec::new(),
             parents: vec![0],
+            names: Vec::new(),
         };
         let expr = p.parse_alt()?;
         if p.pos != p.chars.len() {
@@ -205,6 +219,7 @@ impl Regex {
             flags,
             group_count: p.group_count,
             parents: p.parents,
+            names: p.names,
             quoted,
         })
     }
@@ -334,6 +349,13 @@ impl Regex {
             pos = if end == start { end + 1 } else { end };
         }
         Ok(out)
+    }
+
+    pub(crate) fn group_name(&self, n: usize) -> Option<&str> {
+        self.names
+            .iter()
+            .find(|(_, index)| *index == n)
+            .map(|(name, _)| name.as_ref())
     }
 
     /// The group enclosing group `n`, 0 for none.
@@ -522,6 +544,39 @@ fn match_node(
             }
             cont(pos + len, caps, steps)
         }
+        Node::Boundary(positive) => {
+            let left = pos > 0 && is_word(chars[pos - 1]);
+            let right = chars.get(pos).is_some_and(|c| is_word(*c));
+            if (left != right) == *positive {
+                cont(pos, caps, steps)
+            } else {
+                Ok(None)
+            }
+        }
+        Node::Lookahead { positive, inner } => {
+            let mut captures = caps.to_vec();
+            let matched = match_node(
+                inner,
+                chars,
+                pos,
+                flags,
+                &mut captures,
+                steps,
+                &|end, _, _| Ok(Some(end)),
+            )?
+            .is_some();
+            if matched != *positive {
+                return Ok(None);
+            }
+            if !positive {
+                return cont(pos, caps, steps);
+            }
+            let result = cont(pos, &mut captures, steps)?;
+            if result.is_some() {
+                caps.copy_from_slice(&captures);
+            }
+            Ok(result)
+        }
         Node::StartAnchor => {
             let ok = pos == 0
                 || (flags.multiline
@@ -679,6 +734,10 @@ fn char_eq(a: char, b: char, ci: bool) -> bool {
     ci && a.to_lowercase().eq(b.to_lowercase())
 }
 
+fn is_word(ch: char) -> bool {
+    !matches!(category(ch)[0], b'P' | b'Z' | b'C')
+}
+
 fn atom_matches(atom: &Atom, ch: char, flags: &RegexFlags) -> bool {
     match atom {
         Atom::Literal(l) => char_eq(ch, *l, flags.case_insensitive),
@@ -701,7 +760,7 @@ fn atom_matches(atom: &Atom, ch: char, flags: &RegexFlags) -> bool {
                 ClassItem::Escape(c) => {
                     let hit = match c.to_ascii_lowercase() {
                         's' => matches!(ch, ' ' | '\n' | '\t' | '\r'),
-                        'w' => !matches!(category(ch)[0], b'P' | b'Z' | b'C'),
+                        'w' => is_word(ch),
                         'd' => category(ch) == *b"Nd",
                         'i' => ch == ':' || super::lexer::is_ncname_start(ch),
                         'c' => ch == ':' || super::lexer::is_ncname_char(ch),
@@ -735,8 +794,10 @@ fn syntax(msg: &'static str) -> Error {
 }
 
 struct Parser {
+    xpath31: bool,
     open: Vec<usize>,
     parents: Vec<usize>,
+    names: Vec<(Box<str>, usize)>,
     chars: Vec<char>,
     pos: usize,
     group_count: usize,
@@ -875,10 +936,50 @@ impl Parser {
             '$' => Ok(Node::EndAnchor),
             '.' => Ok(Node::Atom(Atom::Any)),
             '(' => {
-                let non_capturing = self.chars.get(self.pos) == Some(&'?')
-                    && self.chars.get(self.pos + 1) == Some(&':');
-                let index = if non_capturing {
-                    self.pos += 2;
+                let mut lookahead = None;
+                let mut capture = true;
+                if self.chars.get(self.pos) == Some(&'?') {
+                    self.pos += 1;
+                    capture = false;
+                    match self.take()? {
+                        ':' => (),
+                        c @ ('=' | '!') if !self.xpath31 => {
+                            lookahead = Some(c == '=')
+                        }
+                        '<' if !self.xpath31 => {
+                            let start = self.pos;
+                            if !self.take()?.is_ascii_alphabetic() {
+                                return Err(syntax("invalid capture name"));
+                            }
+                            while self
+                                .chars
+                                .get(self.pos)
+                                .is_some_and(|c| c.is_ascii_alphanumeric())
+                            {
+                                self.pos += 1;
+                            }
+                            let name: String =
+                                self.chars[start..self.pos].iter().collect();
+                            if self.take()? != '>'
+                                || self
+                                    .names
+                                    .iter()
+                                    .any(|(n, _)| n.as_ref() == name)
+                            {
+                                return Err(syntax(
+                                    "invalid or duplicate capture name",
+                                ));
+                            }
+                            self.names.push((
+                                name.into_boxed_str(),
+                                self.group_count + 1,
+                            ));
+                            capture = true;
+                        }
+                        _ => return Err(syntax("invalid group prefix")),
+                    }
+                }
+                let index = if !capture {
                     None
                 } else {
                     self.group_count += 1;
@@ -899,7 +1000,13 @@ impl Parser {
                         self.open.pop();
                         Node::Group { index: i, inner: Box::new(inner) }
                     }
-                    None => inner,
+                    None => match lookahead {
+                        Some(positive) => Node::Lookahead {
+                            positive,
+                            inner: Box::new(inner),
+                        },
+                        None => inner,
+                    },
                 })
             }
             '[' => self.parse_class(0).map(Node::Atom),
@@ -922,6 +1029,13 @@ impl Parser {
     }
 
     fn parse_escape_node(&mut self) -> Result<Node> {
+        if let Some(c @ ('b' | 'B')) = self.chars.get(self.pos) {
+            if self.xpath31 {
+                return Err(syntax("word boundaries require XPath 4.0"));
+            }
+            self.pos += 1;
+            return Ok(Node::Boundary(*c == 'b'));
+        }
         if self.chars.get(self.pos).is_some_and(char::is_ascii_digit) {
             let mut n = 0usize;
             while let Some(digit) =

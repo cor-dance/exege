@@ -12,6 +12,7 @@
 //! executable [`Instruction`] and [`Template`] trees.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
@@ -25,7 +26,7 @@ use crate::xdm::{TreeView, XdmNodeKind};
 use crate::xpath::eval::ncname;
 use crate::xpath::{
     BinaryOp, DecimalFormat, DynamicContext, Expr, HostFunctions, NameTest,
-    QNameRef, StaticContext, parse,
+    QNameRef, SequenceType, StaticContext, parse,
 };
 use crate::xslt::avt::ValueTemplate;
 use crate::xslt::pattern::Pattern;
@@ -120,6 +121,7 @@ pub struct MergeKey {
 /// A variable or parameter initializer.
 #[derive(Clone, Debug)]
 pub enum VarValue {
+    Typed(Box<VarValue>, Box<SequenceType>),
     /// Raise this error if no value is supplied by the caller.
     Required(ErrorCode),
     Select(Expr),
@@ -130,6 +132,7 @@ pub enum VarValue {
 /// A compiled `<xsl:param>` or `<xsl:with-param>`.
 #[derive(Clone, Debug)]
 pub struct ParamDecl {
+    pub declared_type: Option<SequenceType>,
     pub name: OwnedName,
     pub default: Option<VarValue>,
     pub tunnel: bool,
@@ -166,6 +169,8 @@ pub struct KeyDecl {
 /// A compiled `<xsl:function>` declaration.
 #[derive(Clone, Debug)]
 pub struct FunctionDecl {
+    pub result_type: Option<SequenceType>,
+    pub exposed: bool,
     pub name: OwnedName,
     pub precedence: usize,
     pub order: usize,
@@ -202,6 +207,8 @@ pub enum NumberLevel {
 /// A compiled `<xsl:template>`.
 #[derive(Clone, Debug)]
 pub struct Template {
+    pub result_type: Option<SequenceType>,
+    pub context_type: Option<SequenceType>,
     pub match_pattern: Option<Pattern>,
     pub name: Option<OwnedName>,
     pub modes: Vec<ModeName>,
@@ -1149,6 +1156,7 @@ impl<'r, 'g> CompileOptions<'r, 'g> {
 /// A compiled global `xsl:variable` or `xsl:param`.
 #[derive(Clone, Debug)]
 pub(crate) struct GlobalDecl {
+    pub declared_type: Option<SequenceType>,
     pub name: OwnedName,
     pub default: Option<VarValue>,
     pub is_param: bool,
@@ -1186,7 +1194,63 @@ pub struct Stylesheet {
     pub(crate) space_rules: Vec<SpaceRule>,
     pub(crate) attribute_sets: Vec<AttributeSetDecl>,
     pub(crate) output: OutputProperties,
+    pub(crate) serialization: Serialization,
     pub(crate) accumulators: Vec<Accumulator>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Serialization {
+    pub cdata: Vec<OwnedName>,
+    pub suppress: Vec<OwnedName>,
+    pub replacements: BTreeMap<char, String>,
+}
+
+struct CharacterMap {
+    name: OwnedName,
+    precedence: usize,
+    uses: Vec<OwnedName>,
+    replacements: BTreeMap<char, String>,
+}
+
+fn resolve_character_map(
+    name: &OwnedName,
+    maps: &[CharacterMap],
+    active: &mut Vec<usize>,
+    cache: &mut [Option<BTreeMap<char, String>>],
+) -> Result<usize> {
+    let (index, map) = maps
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.name == *name)
+        .max_by_key(|(_, m)| m.precedence)
+        .ok_or_else(|| {
+            Error::new(ErrorCode::Xtse1590, "unknown character map")
+        })?;
+    if cache[index].is_some() {
+        return Ok(index);
+    }
+    if active.contains(&index) {
+        return Err(Error::new(
+            ErrorCode::Xtse1600,
+            "circular character map reference",
+        ));
+    }
+    if active.len() >= 64 {
+        return Err(Error::new(
+            ErrorCode::LimitExceeded,
+            "character map nesting limit",
+        ));
+    }
+    active.push(index);
+    let mut chars = BTreeMap::new();
+    for parent in &map.uses {
+        let i = resolve_character_map(parent, maps, active, cache)?;
+        chars.extend(cache[i].as_ref().unwrap().clone());
+    }
+    active.pop();
+    chars.extend(map.replacements.clone());
+    cache[index] = Some(chars);
+    Ok(index)
 }
 
 struct ModeProperty {
@@ -1214,6 +1278,9 @@ struct ModuleCompiler<'r, 'g> {
     space_rules: Vec<SpaceRule>,
     attribute_sets: Vec<AttributeSetDecl>,
     output: OutputProperties,
+    serialization: Serialization,
+    character_maps: Vec<CharacterMap>,
+    use_maps: Vec<OwnedName>,
     accumulators: Vec<Accumulator>,
     /// Every module's `xsl:decimal-format` declarations so far.
     decimal_formats: Vec<NamedFormat>,
@@ -1321,6 +1388,8 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                     prec
                 });
                 self.templates.push(Template {
+                    result_type: None,
+                    context_type: None,
                     match_pattern: Some(Pattern::parse("/")?),
                     name: None,
                     modes: vec![ModeName::Default],
@@ -1620,9 +1689,10 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                 }
                 "variable" => {
                     let order = self.globals.len();
-                    let (vname, val) = compile_var(child, &view, &st, &sc)?;
+                    let (vname, val) = compile_var(child, &view, &st)?;
                     self.globals.push(GlobalDecl {
                         name: vname,
+                        declared_type: None,
                         default: Some(val),
                         is_param: false,
                         precedence: prec,
@@ -1635,6 +1705,7 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                     let p = compile_param(child, &view, &st, &sc)?;
                     self.globals.push(GlobalDecl {
                         name: p.name,
+                        declared_type: p.declared_type,
                         default: p.default,
                         is_param: true,
                         precedence: prec,
@@ -1711,8 +1782,87 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                         self.modes.push((mode, rule));
                     }
                 }
+                "character-map" => {
+                    let raw =
+                        doc.attribute(child, "name").ok_or_else(|| {
+                            Error::new(
+                                ErrorCode::Xtse0010,
+                                "character map needs a name",
+                            )
+                        })?;
+                    let name = resolve_attr_qname(&raw, child, &view)?;
+                    if self
+                        .character_maps
+                        .iter()
+                        .any(|m| m.name == name && m.precedence == prec)
+                    {
+                        return Err(Error::new(
+                            ErrorCode::Xtse1580,
+                            "duplicate character map",
+                        ));
+                    }
+                    let uses = parse_qname_list(
+                        doc.attribute(child, "use-character-maps"),
+                        child,
+                        &view,
+                    )?;
+                    let mut replacements = BTreeMap::new();
+                    for el in view.children(child) {
+                        if view.kind(el) != Some(XdmNodeKind::Element) {
+                            continue;
+                        }
+                        if !is_xsl_element(el, &view, "output-character") {
+                            return Err(Error::new(
+                                ErrorCode::Xtse0010,
+                                "expected xsl:output-character",
+                            ));
+                        }
+                        let invalid = || {
+                            Error::new(
+                                ErrorCode::Xtse0020,
+                                "expected one character and a replacement string",
+                            )
+                        };
+                        let raw = doc
+                            .attribute(el, "character")
+                            .ok_or_else(invalid)?;
+                        let mut chars = raw.chars();
+                        let c = chars.next().ok_or_else(invalid)?;
+                        if chars.next().is_some() {
+                            return Err(invalid());
+                        }
+                        replacements.insert(
+                            c,
+                            doc.attribute(el, "string").ok_or_else(invalid)?,
+                        );
+                    }
+                    self.character_maps.push(CharacterMap {
+                        name,
+                        precedence: prec,
+                        uses,
+                        replacements,
+                    });
+                }
                 "output" => {
                     let doc = view.document();
+                    if doc.attribute(child, "name").is_some() {
+                        continue;
+                    }
+                    self.serialization.cdata.extend(parse_qname_list(
+                        doc.attribute(child, "cdata-section-elements"),
+                        child,
+                        &view,
+                    )?);
+                    self.serialization.suppress.extend(parse_qname_list(
+                        doc.attribute(child, "suppress-indentation"),
+                        child,
+                        &view,
+                    )?);
+                    self.use_maps.extend(parse_qname_list(
+                        doc.attribute(child, "use-character-maps"),
+                        child,
+                        &view,
+                    )?);
                     if let Some(m) = doc.attribute(child, "method") {
                         self.output.method = m.into_boxed_str();
                     }
@@ -1889,6 +2039,9 @@ impl Stylesheet {
             space_rules: Vec::new(),
             attribute_sets: Vec::new(),
             output: OutputProperties::default(),
+            serialization: Serialization::default(),
+            character_maps: Vec::new(),
+            use_maps: Vec::new(),
             accumulators: Vec::new(),
             decimal_formats: Vec::new(),
             aliases: Vec::new(),
@@ -1947,6 +2100,20 @@ impl Stylesheet {
                 ));
             }
         }
+        let maps = &compiler.character_maps;
+        let mut cache = vec![None; maps.len()];
+        let mut active = Vec::new();
+        for map in maps {
+            resolve_character_map(&map.name, maps, &mut active, &mut cache)?;
+        }
+        for name in &compiler.use_maps {
+            let i =
+                resolve_character_map(name, maps, &mut active, &mut cache)?;
+            compiler
+                .serialization
+                .replacements
+                .extend(cache[i].as_ref().unwrap().clone());
+        }
         Ok(Stylesheet {
             version,
             multiple_match: compiler.multiple_match,
@@ -1959,6 +2126,7 @@ impl Stylesheet {
             space_rules: compiler.space_rules,
             attribute_sets: compiler.attribute_sets,
             output: compiler.output,
+            serialization: compiler.serialization,
             accumulators: compiler.accumulators,
         })
     }
@@ -2615,7 +2783,16 @@ fn compile_template(
             "duplicate parameter name",
         ));
     }
+    let context_type = view
+        .children(el)
+        .into_iter()
+        .find(|&c| is_xsl_element(c, view, "context-item"))
+        .map(|c| declared_type(doc, c))
+        .transpose()?
+        .flatten();
     Ok(Template {
+        result_type: declared_type(doc, el)?,
+        context_type,
         match_pattern,
         name,
         modes,
@@ -2628,37 +2805,31 @@ fn compile_template(
     })
 }
 
-fn sequence_value(
-    body: Vec<Instruction>,
-    ty: &str,
-    sc: &StaticContext,
-) -> VarValue {
-    let ty = ty.trim().trim_end_matches(['?', '*', '+']).trim_end();
-    let expanded =
-        ty.strip_prefix("Q{").and_then(|t| t.split_once('}')).or_else(|| {
-            let (prefix, local) = ty.split_once(':')?;
-            Some((sc.namespace_uri(prefix)?, local))
-        });
-    let atomic = expanded.and_then(|(uri, local)| {
-        (uri == "http://www.w3.org/2001/XMLSchema")
-            .then(|| QNameRef::Braced { uri: uri.into(), local: local.into() })
-    });
-    VarValue::Sequence(body, atomic)
+fn declared_type(
+    doc: &Document<'_>,
+    el: NodeId,
+) -> Result<Option<SequenceType>> {
+    doc.attribute(el, "as")
+        .map(|ty| crate::xpath::parser::sequence_type(&ty))
+        .transpose()
 }
 
 fn compile_var(
     el: NodeId,
     view: &TreeView<'_, '_>,
     state: &CompileState,
-    sc: &StaticContext,
 ) -> Result<(OwnedName, VarValue)> {
     let doc = view.document();
     let raw_name = doc.attribute(el, "name").ok_or_else(|| {
         Error::new(ErrorCode::Xtse0010, "xsl:variable missing 'name'")
     })?;
     let name = resolve_attr_qname(&raw_name, el, view)?;
-    let value = binding_value(el, view, state, sc)?
+    let value = binding_value(el, view, state)?
         .unwrap_or_else(|| VarValue::Body(Vec::new()));
+    let value = match declared_type(doc, el)? {
+        Some(ty) => VarValue::Typed(Box::new(value), Box::new(ty)),
+        None => value,
+    };
     Ok((name, value))
 }
 
@@ -2666,7 +2837,6 @@ fn binding_value(
     el: NodeId,
     view: &TreeView<'_, '_>,
     state: &CompileState,
-    sc: &StaticContext,
 ) -> Result<Option<VarValue>> {
     let doc = view.document();
     if !forwards_compatible(el, view) {
@@ -2719,7 +2889,7 @@ fn binding_value(
         return Ok(None);
     }
     Ok(Some(match doc.attribute(el, "as") {
-        Some(ty) => sequence_value(body, &ty, sc),
+        Some(_) => VarValue::Sequence(body, None),
         None => VarValue::Body(body),
     }))
 }
@@ -2735,7 +2905,7 @@ fn compile_param(
         Error::new(ErrorCode::Xtse0010, "xsl:param/with-param missing 'name'")
     })?;
     let name = resolve_attr_qname(&raw_name, el, view)?;
-    let mut default = binding_value(el, view, state, sc)?;
+    let mut default = binding_value(el, view, state)?;
     let parent = view.parent(el);
     let global =
         parent.and_then(|p| view.parent(p)) == Some(view.document_node());
@@ -2778,7 +2948,13 @@ fn compile_param(
             "a global parameter cannot be tunnelled",
         ));
     }
-    Ok(ParamDecl { name, default, tunnel, static_ctx: sc.clone() })
+    Ok(ParamDecl {
+        declared_type: declared_type(doc, el)?,
+        name,
+        default,
+        tunnel,
+        static_ctx: sc.clone(),
+    })
 }
 
 fn compile_body(
@@ -2916,6 +3092,7 @@ fn compile_literal_element(
                 continue;
             }
             with_params.push(ParamDecl {
+                declared_type: None,
                 name: q.to_owned(),
                 tunnel: false,
                 default: Some(VarValue::Select(parse(&doc.content(attr))?)),
@@ -3889,7 +4066,7 @@ fn compile_xsl_instr(
             }
         }
         "variable" => {
-            let (name, value) = compile_var(el, view, &state, &sc)?;
+            let (name, value) = compile_var(el, view, &state)?;
             Instruction::Variable { name, value, static_ctx: sc }
         }
         "copy" => {
@@ -4445,7 +4622,7 @@ fn compile_xsl_instr(
                 static_ctx: sc,
             }
         }
-        // Only first in xsl:template. Its type is not checked.
+        // Only first in xsl:template.
         "context-item" => {
             let first = view.parent(el).filter(|&p| {
                 is_xsl_element(p, view, "template")
@@ -4688,6 +4865,11 @@ fn compile_function(
         ));
     }
     Ok(FunctionDecl {
+        result_type: declared_type(doc, el)?,
+        exposed: matches!(
+            doc.attribute(el, "visibility").as_deref(),
+            Some("public" | "final")
+        ),
         name,
         precedence,
         order,

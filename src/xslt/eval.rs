@@ -66,6 +66,9 @@ pub struct TransformOptions {
     pub(crate) transform_depth: usize,
     pub(crate) source_fragment: bool,
     pub(crate) selection: Option<NodeId>,
+    pub(crate) initial_items: Option<Sequence>,
+    pub(crate) initial_function: Option<(OwnedName, Vec<Sequence>)>,
+    pub(crate) source_id: DocId,
     pub(crate) global_node: Option<NodeId>,
     pub(crate) template_params: Vec<(OwnedName, Sequence)>,
     pub(crate) tunnel_params: Vec<(OwnedName, Sequence)>,
@@ -94,6 +97,9 @@ impl Default for TransformOptions {
             transform_depth: 0,
             source_fragment: false,
             selection: None,
+            initial_items: None,
+            initial_function: None,
+            source_id: DocId(0),
             global_node: None,
             template_params: Vec::new(),
             tunnel_params: Vec::new(),
@@ -365,6 +371,33 @@ pub struct TransformOutput<'g, P = Document<'g>> {
     pub secondary: Vec<(Box<str>, Document<'g>)>,
 }
 
+pub(crate) enum Output<'g> {
+    Document(Document<'g>),
+    Raw(Sequence),
+}
+
+pub(crate) struct Outputs<'g> {
+    pub primary: Output<'g>,
+    pub secondary: Vec<(Box<str>, Output<'g>)>,
+}
+
+impl<'g> Outputs<'g> {
+    fn documents(self) -> TransformOutput<'g> {
+        let document = |value| match value {
+            Output::Document(doc) => doc,
+            Output::Raw(_) => unreachable!("document delivery requested"),
+        };
+        TransformOutput {
+            primary: document(self.primary),
+            secondary: self
+                .secondary
+                .into_iter()
+                .map(|(uri, out)| (uri, document(out)))
+                .collect(),
+        }
+    }
+}
+
 impl Stylesheet {
     fn named_template(&self, name: &OwnedName) -> Result<&Template> {
         let q = name.as_name();
@@ -443,7 +476,8 @@ impl Stylesheet {
         source: &Document<'g>,
         opts: &TransformOptions,
     ) -> Result<TransformOutput<'g>> {
-        self.run_transform(source, opts, None, false)
+        self.run_transform(source, opts, None, false, None)
+            .map(Outputs::documents)
     }
 
     /// Transforms `source` with explicit [`TransformOptions`] and a
@@ -473,7 +507,8 @@ impl Stylesheet {
         opts: &TransformOptions,
         resolver: &dyn DocumentResolver<'g>,
     ) -> Result<TransformOutput<'g>> {
-        self.run_transform(source, opts, Some(resolver), false)
+        self.run_transform(source, opts, Some(resolver), false, None)
+            .map(Outputs::documents)
     }
 
     /// Builds the primary result as an XDM document, allowing text
@@ -507,7 +542,9 @@ impl Stylesheet {
         opts: &TransformOptions,
         resolver: Option<&dyn DocumentResolver<'g>>,
     ) -> Result<TransformOutput<'g, DynamicContext<'g, 'g>>> {
-        let out = self.run_transform(source, opts, resolver, true)?;
+        let out = self
+            .run_transform(source, opts, resolver, true, None)?
+            .documents();
         let docs = DocSet::new();
         let root = out.primary.document_node();
         let id = docs.add_fragment(out.primary);
@@ -518,16 +555,20 @@ impl Stylesheet {
         Ok(TransformOutput { primary, secondary: out.secondary })
     }
 
-    fn run_transform<'g>(
+    pub(crate) fn run_transform<'g>(
         &self,
         source: &Document<'g>,
         opts: &TransformOptions,
         doc_resolver: Option<&dyn DocumentResolver<'g>>,
         fragment: bool,
-    ) -> Result<TransformOutput<'g>> {
+        raw: Option<&DocSet<'_, 'g>>,
+    ) -> Result<Outputs<'g>> {
         let stripped;
         let effective_source = if self.space_rules.iter().any(|r| r.strip) {
-            if opts.selection.is_some() || opts.global_node.is_some() {
+            if raw.is_some()
+                || opts.selection.is_some()
+                || opts.global_node.is_some()
+            {
                 return Err(Error::new(
                     ErrorCode::Foxt0001,
                     "subtree selection with whitespace stripping",
@@ -540,7 +581,7 @@ impl Stylesheet {
         };
 
         let mut dst = Document::new(effective_source.strings());
-        let doc_node = if fragment {
+        let doc_node = if fragment || raw.is_some() {
             fragment_root(&mut dst)?
         } else {
             dst.document_node()
@@ -549,17 +590,31 @@ impl Stylesheet {
             dst: &mut dst,
             stack: vec![Frame {
                 id: doc_node,
-                is_doc: true,
+                is_doc: raw.is_none(),
                 last_atomic: false,
                 has_child: false,
             }],
             simple_content: false,
-            sequence_root: false,
+            sequence_root: raw.is_some(),
+            raw: raw.is_some().then(RawSequence::default),
             node_count: 0,
             max_nodes: opts.max_output_nodes,
         };
 
-        let mut base_ctx = if opts.global_context {
+        let source_id = if raw.is_some() { opts.source_id } else { DocId(0) };
+        let mut base_ctx = if let Some(docs) = raw {
+            let mut ctx = DynamicContext::new(docs.clone());
+            if opts.global_context {
+                let root = Item::from(Node::dom(
+                    source_id,
+                    effective_source.document_node(),
+                ));
+                ctx = ctx
+                    .with_context_item(root.clone())
+                    .with_current_item(root);
+            }
+            ctx
+        } else if opts.global_context {
             DynamicContext::from_doc(effective_source)
         } else {
             let mut docs = DocSet::new();
@@ -570,12 +625,12 @@ impl Stylesheet {
         .with_max_call_depth(opts.max_depth)
         .with_max_sequence_len(opts.max_sequence_len);
         if let Some(node) = opts.global_node {
-            let item = Item::from(Node::dom(DocId(0), node));
+            let item = Item::from(Node::dom(source_id, node));
             base_ctx = base_ctx
                 .with_context_item(item.clone())
                 .with_current_item(item);
         }
-        if opts.source_fragment {
+        if opts.source_fragment && raw.is_none() {
             base_ctx.docs_mut().mark_fragment(DocId(0));
         }
         base_ctx.transform_depth = opts.transform_depth;
@@ -624,7 +679,14 @@ impl Stylesheet {
                     .iter()
                     .find(|(k, _)| k.as_name() == g.name.as_name());
                 if let Some((_, supplied)) = supplied {
-                    globals.push((g.name.clone(), supplied.clone()));
+                    let value = convert_declared(
+                        supplied.clone(),
+                        g.declared_type.as_ref(),
+                        &base_ctx.clone().with_static(g.static_ctx.clone()),
+                        ErrorCode::Xtte0590,
+                    )?;
+                    base_ctx.bind_var(g.name.clone(), value.clone());
+                    globals.push((g.name.clone(), value));
                     continue;
                 }
             }
@@ -658,6 +720,12 @@ impl Stylesheet {
                 }
                 None => Sequence::empty(),
             };
+            let val = convert_declared(
+                val,
+                g.declared_type.as_ref(),
+                &base_ctx.clone().with_static(g.static_ctx.clone()),
+                ErrorCode::Xtte0600,
+            )?;
             base_ctx.bind_var(g.name.clone(), val.clone());
             globals.push((g.name.clone(), val));
         }
@@ -687,9 +755,28 @@ impl Stylesheet {
             active_templates: Vec::new(),
             depth: 0,
             secondary: Vec::new(),
+            raw_secondary: raw.is_some(),
             iteration: None,
         };
-        if let Some(name) = &opts.initial_template {
+        if let Some((name, args)) = &opts.initial_function {
+            let func = self
+                .functions
+                .iter()
+                .filter(|f| {
+                    f.name.as_name() == name.as_name()
+                        && f.arities().contains(&args.len())
+                })
+                .max_by_key(|f| (f.precedence, f.order))
+                .filter(|f| f.exposed)
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Foxt0002,
+                        "initial function must exist and be public",
+                    )
+                })?;
+            let seq = host.eval_user_function(func, args, &base_ctx)?;
+            engine.emit_items(&seq, &base_ctx, &mode, &[], &mut builder)?;
+        } else if let Some(name) = &opts.initial_template {
             let tmpl = self.named_template(name)?;
             engine.run_template(
                 tmpl,
@@ -705,12 +792,24 @@ impl Stylesheet {
             )?;
         } else {
             let root_item = Item::from(Node::dom(
-                DocId(0),
+                source_id,
                 opts.selection
                     .unwrap_or_else(|| effective_source.document_node()),
             ));
+            let items: Vec<_> = match &opts.initial_items {
+                Some(items) => {
+                    if items.len() > opts.max_sequence_len {
+                        return Err(Error::new(
+                            ErrorCode::LimitExceeded,
+                            "initial selection too large",
+                        ));
+                    }
+                    items.iter().cloned().collect()
+                }
+                None => vec![root_item],
+            };
             engine.apply_templates(
-                &[root_item],
+                &items,
                 &mode,
                 &opts.template_params,
                 &opts.tunnel_params,
@@ -718,7 +817,15 @@ impl Stylesheet {
                 &mut builder,
             )?;
         }
-        Ok(TransformOutput { primary: dst, secondary: engine.secondary })
+        let primary = match builder.raw.take() {
+            Some(parts) => Output::Raw(parts.finish(
+                dst,
+                base_ctx.docs(),
+                opts.max_sequence_len,
+            )?),
+            None => Output::Document(dst),
+        };
+        Ok(Outputs { primary, secondary: engine.secondary })
     }
 }
 
@@ -1282,9 +1389,34 @@ impl<'s, 'd, 'g> XsltHost<'s, 'd, 'g> {
                     self,
                 )?
             };
+            let code = if matches!(
+                param.declared_type,
+                Some(crate::xpath::SequenceType::Items {
+                    item: crate::xpath::ItemType::Function { .. },
+                    ..
+                })
+            ) {
+                ErrorCode::Xpty0004
+            } else if i < args.len() {
+                ErrorCode::Xtte0790
+            } else {
+                ErrorCode::Xtte0600
+            };
+            let val = convert_declared(
+                val,
+                param.declared_type.as_ref(),
+                &fctx,
+                code,
+            )?;
             fctx.bind_var(param.name.clone(), val);
         }
-        eval_seq_body(&func.body, &mut fctx, self)
+        let result = eval_seq_body(&func.body, &mut fctx, self)?;
+        convert_declared(
+            result,
+            func.result_type.as_ref(),
+            &fctx.with_static(func.static_ctx.clone()),
+            ErrorCode::Xtte0780,
+        )
     }
 }
 
@@ -1297,6 +1429,7 @@ const XSLT_FUNCTIONS: &[(&str, &[usize])] = &[
     ("current-group", &[0]),
     ("current-grouping-key", &[0]),
     ("regex-group", &[1]),
+    ("regex-groups", &[0]),
     ("system-property", &[1]),
     ("available-system-properties", &[0]),
     ("function-available", &[1, 2]),
@@ -1476,11 +1609,56 @@ struct Frame {
     has_child: bool,
 }
 
+// A sequence constructor interleaves constructed nodes with arbitrary
+// XDM items. Keep each insertion point until the tree is complete.
+#[derive(Default)]
+struct RawSequence(Vec<(Option<NodeId>, Sequence)>);
+
+impl RawSequence {
+    fn finish<'g>(
+        self,
+        mut doc: Document<'g>,
+        docs: &DocSet<'_, 'g>,
+        limit: usize,
+    ) -> Result<Sequence> {
+        let root = doc.root().unwrap();
+        let nodes: Vec<_> =
+            doc.attributes(root).chain(doc.children(root)).collect();
+        let mut len = nodes.len();
+        for (_, seq) in &self.0 {
+            len = len.saturating_add(seq.len());
+        }
+        if len > limit {
+            return Err(Error::new(
+                ErrorCode::LimitExceeded,
+                "result sequence too large",
+            ));
+        }
+        for &id in &nodes {
+            doc.unlink(id);
+        }
+        let doc_id = (!nodes.is_empty()).then(|| docs.add_created(doc));
+        let mut parts = self.0.into_iter().peekable();
+        let mut out = Sequence::empty();
+        for anchor in core::iter::once(None).chain(nodes.into_iter().map(Some))
+        {
+            if let Some(id) = anchor {
+                out.push(Item::from(Node::dom(doc_id.unwrap(), id)));
+            }
+            while parts.peek().is_some_and(|(after, _)| *after == anchor) {
+                out = out.concat(parts.next().unwrap().1);
+            }
+        }
+        Ok(out)
+    }
+}
+
 struct ResultBuilder<'r, 'g> {
     dst: &'r mut Document<'g>,
     stack: Vec<Frame>,
     simple_content: bool,
     sequence_root: bool,
+    raw: Option<RawSequence>,
     node_count: usize,
     max_nodes: usize,
 }
@@ -1716,7 +1894,8 @@ struct Engine<'s, 'd, 'g, 'h> {
     host: &'h XsltHost<'s, 'd, 'g>,
     active_templates: Vec<Option<ActiveTemplate>>,
     depth: usize,
-    secondary: Vec<(Box<str>, Document<'g>)>,
+    secondary: Vec<(Box<str>, Output<'g>)>,
+    raw_secondary: bool,
     /// Set by `xsl:next-iteration` or `xsl:break`, which come last, so
     /// the bodies around them stop until `xsl:iterate` reads it.
     iteration: Option<Step>,
@@ -1936,13 +2115,29 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                 &tmpl.static_ctx,
             );
             tctx = tctx.with_call_depth(self.depth);
+            if let (Some(ty), Some(item)) =
+                (&tmpl.context_type, tctx.context_item())
+            {
+                if !crate::xpath::eval::matches_sequence_type(
+                    &Sequence::one(item.clone()),
+                    ty,
+                    &tctx,
+                )? {
+                    return Err(Error::new(
+                        ErrorCode::Xtte0590,
+                        "template context item has wrong type",
+                    ));
+                }
+            }
             for param in &tmpl.params {
                 let pool =
                     if param.tunnel { tunnel_params } else { passed_params };
+                let mut code = ErrorCode::Xtte0600;
                 let val = if let Some((_, supplied)) = pool
                     .iter()
                     .find(|(k, _)| k.as_name() == param.name.as_name())
                 {
+                    code = ErrorCode::Xtte0590;
                     supplied.clone()
                 } else if let Some(def) = &param.default {
                     let mut pctx =
@@ -1959,9 +2154,32 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                 } else {
                     Sequence::empty()
                 };
+                let val = convert_declared(
+                    val,
+                    param.declared_type.as_ref(),
+                    &tctx.clone().with_static(param.static_ctx.clone()),
+                    code,
+                )?;
                 tctx.bind_var(param.name.clone(), val);
             }
-            self.exec_body(&tmpl.body, &tctx, mode, tunnel_params, builder)
+            if let Some(ty) = &tmpl.result_type {
+                let seq = self.capture_body(
+                    &tmpl.body,
+                    &tctx,
+                    mode,
+                    tunnel_params,
+                    builder.max_nodes.saturating_sub(builder.node_count),
+                )?;
+                let seq = convert_declared(
+                    seq,
+                    Some(ty),
+                    &tctx.clone().with_static(tmpl.static_ctx.clone()),
+                    ErrorCode::Xtte0505,
+                )?;
+                self.emit_items(&seq, &tctx, mode, tunnel_params, builder)
+            } else {
+                self.exec_body(&tmpl.body, &tctx, mode, tunnel_params, builder)
+            }
         })();
         self.active_templates.pop();
         self.depth -= 1;
@@ -2578,6 +2796,14 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     let ictx =
                         local_ctx.clone().with_static(static_ctx.clone());
                     let seq = select.evaluate_with_host(&ictx, self.host)?;
+                    let seq = if matches!(instr, Instruction::CopyOf { .. })
+                        && builder.stack.len() == 1
+                        && builder.raw.is_some()
+                    {
+                        self.copy_items(&seq, &ictx, builder)?
+                    } else {
+                        seq
+                    };
                     self.emit_items(
                         &seq,
                         &ictx,
@@ -2606,7 +2832,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     )?;
                 }
                 Instruction::Document(body) => {
-                    self.exec_body(
+                    self.emit_document(
                         body,
                         &local_ctx,
                         mode,
@@ -2865,6 +3091,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         }],
                         simple_content: false,
                         sequence_root: false,
+                        raw: None,
                         node_count: 0,
                         max_nodes: rem_nodes,
                     };
@@ -2978,63 +3205,44 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     let fl = flags.evaluate_with_host(&ictx, self.host)?;
                     let re = crate::xpath::regex::Regex::compile(&pat, &fl)?;
                     let chars: Vec<char> = input.chars().collect();
-                    let matches = re.find_all(&input)?;
-                    let mut cursor = 0usize;
-                    for m in matches {
-                        if m.start == m.end {
-                            return Err(Error::new(
-                                ErrorCode::Forx0003,
-                                "xsl:analyze-string regex matched empty string",
-                            ));
+                    let mut segments = Vec::new();
+                    let mut cursor = 0;
+                    for spans in re.find_spans(&input)? {
+                        let Some((start, end)) = spans[0] else {
+                            continue;
+                        };
+                        if start > cursor {
+                            segments.push((cursor, start, None));
                         }
-                        if m.start > cursor {
-                            let non: String =
-                                chars[cursor..m.start].iter().collect();
-                            let nctx = local_ctx
-                                .with_focus(
-                                    Item::from(Atomic::string(&non)),
-                                    1,
-                                    1,
-                                )
-                                .with_regex_groups(Vec::new());
-                            self.exec_body(
-                                non_matching,
-                                &nctx,
-                                mode,
-                                tunnel_params,
-                                builder,
-                            )?;
-                        }
-                        let matched_str: String =
-                            chars[m.start..m.end].iter().collect();
-                        let mctx = local_ctx
-                            .with_focus(
-                                Item::from(Atomic::string(&matched_str)),
-                                1,
-                                1,
-                            )
-                            .with_regex_groups(m.groups);
-                        self.exec_body(
-                            matching,
-                            &mctx,
-                            mode,
-                            tunnel_params,
-                            builder,
-                        )?;
-                        cursor = m.end;
+                        segments.push((start, end, Some(spans)));
+                        cursor = end;
                     }
                     if cursor < chars.len() {
-                        let tail: String = chars[cursor..].iter().collect();
-                        let nctx = local_ctx
-                            .with_focus(
-                                Item::from(Atomic::string(&tail)),
-                                1,
-                                1,
-                            )
-                            .with_regex_groups(Vec::new());
+                        segments.push((cursor, chars.len(), None));
+                    }
+                    let size = segments.len();
+                    for (i, (start, end, spans)) in
+                        segments.into_iter().enumerate()
+                    {
+                        let text: String = chars[start..end].iter().collect();
+                        let focus = local_ctx.with_focus(
+                            Item::from(Atomic::string(&text)),
+                            i + 1,
+                            size,
+                        );
+                        let (body, ctx) = match spans {
+                            Some(s) => (
+                                matching,
+                                focus.with_captures(&re, &chars, &s),
+                            ),
+                            None => (
+                                non_matching,
+                                focus.with_regex_groups(Vec::new()),
+                            ),
+                        };
                         self.exec_body(
-                            non_matching,
-                            &nctx,
+                            body,
+                            &ctx,
                             mode,
                             tunnel_params,
                             builder,
@@ -3073,19 +3281,25 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     output_ctx.output_uri =
                         Some(Some(Rc::from(absolute.as_str())));
                     let mut sec_doc = Document::new(self.source.strings());
-                    let doc_node = sec_doc.document_node();
+                    let raw = self.raw_secondary;
+                    let doc_node = if raw {
+                        fragment_root(&mut sec_doc)?
+                    } else {
+                        sec_doc.document_node()
+                    };
                     let rem =
                         builder.max_nodes.saturating_sub(builder.node_count);
                     let mut sec_builder = ResultBuilder {
                         dst: &mut sec_doc,
                         stack: vec![Frame {
                             id: doc_node,
-                            is_doc: true,
+                            is_doc: !raw,
                             last_atomic: false,
                             has_child: false,
                         }],
                         simple_content: false,
-                        sequence_root: false,
+                        sequence_root: raw,
+                        raw: raw.then(RawSequence::default),
                         node_count: 0,
                         max_nodes: rem,
                     };
@@ -3106,7 +3320,15 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     builder.node_count = builder
                         .node_count
                         .saturating_add(sec_builder.node_count);
-                    self.secondary.push((uri.into_boxed_str(), sec_doc));
+                    let value = match sec_builder.raw.take() {
+                        Some(parts) => Output::Raw(parts.finish(
+                            sec_doc,
+                            output_ctx.docs(),
+                            self.host.max_sequence_len,
+                        )?),
+                        None => Output::Document(sec_doc),
+                    };
+                    self.secondary.push((uri.into_boxed_str(), value));
                 }
             }
         }
@@ -3173,9 +3395,13 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
             Item::Node(Node::Dom { doc, id }) => {
                 let view = ctx.view(*doc)?;
                 match view.kind(*id) {
-                    Some(XdmNodeKind::Document) => {
-                        self.exec_body(body, ctx, mode, tunnel_params, builder)
-                    }
+                    Some(XdmNodeKind::Document) => self.emit_document(
+                        body,
+                        ctx,
+                        mode,
+                        tunnel_params,
+                        builder,
+                    ),
                     Some(XdmNodeKind::Element) => {
                         let name = view
                             .node_name(*id)
@@ -3261,6 +3487,12 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                 }
                 None => Sequence::empty(),
             };
+            let val = convert_declared(
+                val,
+                p.declared_type.as_ref(),
+                &ctx.clone().with_static(p.static_ctx.clone()),
+                ErrorCode::Xtte0570,
+            )?;
             if p.tunnel {
                 tunnel.push((p.name.clone(), val));
             } else {
@@ -3272,6 +3504,114 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
 
     /// Adds the items of `seq` to the result: nodes are copied, atomic
     /// values become text.
+    fn copy_items(
+        &self,
+        seq: &Sequence,
+        ctx: &DynamicContext<'_, 'g>,
+        builder: &mut ResultBuilder<'_, 'g>,
+    ) -> Result<Sequence> {
+        if seq.len() > self.host.max_sequence_len {
+            return Err(Error::new(
+                ErrorCode::LimitExceeded,
+                "copy sequence too large",
+            ));
+        }
+        let mut copies = Sequence::empty();
+        for item in seq.iter() {
+            let Item::Node(Node::Dom { doc, id }) = item else {
+                copies.push(item.clone());
+                continue;
+            };
+            let view = ctx.view(*doc)?;
+            let mut dst = Document::new(self.source.strings());
+            builder.charge_node()?;
+            let node = if view.kind(*id) == Some(XdmNodeKind::Document) {
+                let root = fragment_root(&mut dst)?;
+                for child in view.children(*id) {
+                    let node = dst.import(view.document(), child, true)?;
+                    dst.append_child(root, node)?;
+                }
+                let id = dst.document_node();
+                Node::dom(ctx.docs().add_fragment(dst), id)
+            } else {
+                let node = dst.import(view.document(), *id, true)?;
+                Node::dom(ctx.docs().add_created(dst), node)
+            };
+            copies.push(Item::from(node));
+        }
+        Ok(copies)
+    }
+
+    fn emit_document(
+        &mut self,
+        body: &[Instruction],
+        ctx: &DynamicContext<'d, 'g>,
+        mode: &ModeName,
+        tunnels: &[(OwnedName, Sequence)],
+        builder: &mut ResultBuilder<'_, 'g>,
+    ) -> Result<()> {
+        if builder.stack.len() != 1 || builder.raw.is_none() {
+            return self.exec_body(body, ctx, mode, tunnels, builder);
+        }
+        let mut doc = Document::new(self.source.strings());
+        let id = fragment_root(&mut doc)?;
+        let mut temp = ResultBuilder {
+            dst: &mut doc,
+            stack: vec![Frame {
+                id,
+                is_doc: true,
+                last_atomic: false,
+                has_child: false,
+            }],
+            simple_content: false,
+            sequence_root: false,
+            raw: None,
+            node_count: 0,
+            max_nodes: builder.max_nodes.saturating_sub(builder.node_count),
+        };
+        self.exec_body(body, ctx, mode, tunnels, &mut temp)?;
+        builder.node_count += temp.node_count;
+        let root = doc.document_node();
+        let id = ctx.docs().add_fragment(doc);
+        self.emit_items(
+            &Sequence::from(Node::dom(id, root)),
+            ctx,
+            mode,
+            tunnels,
+            builder,
+        )
+    }
+
+    fn capture_body(
+        &mut self,
+        body: &[Instruction],
+        ctx: &DynamicContext<'d, 'g>,
+        mode: &ModeName,
+        tunnel_params: &[(OwnedName, Sequence)],
+        max_nodes: usize,
+    ) -> Result<Sequence> {
+        let mut tmp_doc = Document::new(self.source.strings());
+        let wrapper = tmp_doc.new_element("_exege_tmp")?;
+        tmp_doc.set_root(wrapper)?;
+        let mut tmp_builder = ResultBuilder {
+            dst: &mut tmp_doc,
+            stack: vec![Frame {
+                id: wrapper,
+                is_doc: false,
+                last_atomic: false,
+                has_child: false,
+            }],
+            simple_content: false,
+            sequence_root: true,
+            raw: Some(RawSequence::default()),
+            node_count: 0,
+            max_nodes,
+        };
+        self.exec_body(body, ctx, mode, tunnel_params, &mut tmp_builder)?;
+        let parts = tmp_builder.raw.take().unwrap();
+        parts.finish(tmp_doc, ctx.docs(), self.host.max_sequence_len)
+    }
+
     fn emit_items(
         &mut self,
         seq: &Sequence,
@@ -3280,6 +3620,13 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
         tunnel_params: &[(OwnedName, Sequence)],
         builder: &mut ResultBuilder<'_, 'g>,
     ) -> Result<()> {
+        if builder.stack.len() == 1 {
+            if let Some(raw) = &mut builder.raw {
+                let anchor = builder.dst.last_child(builder.stack[0].id);
+                raw.0.push((anchor, seq.clone()));
+                return Ok(());
+            }
+        }
         for item in seq.iter() {
             match item {
                 Item::Node(Node::Dom { doc, id }) => {
@@ -3371,6 +3718,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                 }],
                 simple_content: false,
                 sequence_root: false,
+                raw: None,
                 node_count: 0,
                 max_nodes: builder
                     .max_nodes
@@ -3492,6 +3840,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
             }],
             simple_content: false,
             sequence_root: false,
+            raw: None,
             node_count: 0,
             max_nodes: builder.max_nodes.saturating_sub(builder.node_count),
         };
@@ -3540,47 +3889,13 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
             }],
             simple_content: true,
             sequence_root: false,
+            raw: None,
             node_count: 0,
             max_nodes: self.host.max_output_nodes,
         };
         self.exec_body(body, ctx, &ModeName::Default, &[], &mut tmp_builder)?;
         Ok(tmp_doc.content(wrapper))
     }
-}
-
-fn body_constructs_nodes(body: &[Instruction]) -> bool {
-    body.iter().any(|i| match i {
-        Instruction::LiteralElement { .. }
-        | Instruction::Element { .. }
-        | Instruction::Copy { .. }
-        | Instruction::CopyOf { .. }
-        | Instruction::Comment { .. }
-        | Instruction::ProcessingInstruction { .. }
-        | Instruction::Document(_)
-        | Instruction::Namespace { .. } => true,
-        Instruction::SequenceBody(body)
-        | Instruction::If { body, .. }
-        | Instruction::WherePopulated(body)
-        | Instruction::Break(body)
-        | Instruction::Iterate { body, .. }
-        | Instruction::SourceDocument { body, .. } => {
-            body_constructs_nodes(body)
-        }
-        Instruction::Choose { when, otherwise } => {
-            when.iter().any(|(_, b, _)| body_constructs_nodes(b))
-                || body_constructs_nodes(otherwise)
-        }
-        Instruction::ForEach { body, .. }
-        | Instruction::ForEachGroup { body, .. } => {
-            body_constructs_nodes(body)
-        }
-        _ => false,
-    })
-}
-
-fn body_is_sequence(body: &[Instruction]) -> bool {
-    !body.is_empty()
-        && body.iter().all(|i| matches!(i, Instruction::Sequence { .. }))
 }
 
 fn catch_matches(errors: &[Box<str>], code: ErrorCode) -> bool {
@@ -3989,6 +4304,7 @@ fn eval_seq_body<'d, 'g>(
                     }],
                     simple_content: false,
                     sequence_root: false,
+                    raw: None,
                     node_count: 0,
                     max_nodes: host.max_output_nodes,
                 };
@@ -3999,6 +4315,7 @@ fn eval_seq_body<'d, 'g>(
                     active_templates: Vec::new(),
                     depth: ctx.call_depth(),
                     secondary: Vec::new(),
+                    raw_secondary: false,
                     iteration: None,
                 };
                 engine.exec_body(
@@ -4039,22 +4356,6 @@ fn eval_seq_body<'d, 'g>(
                 }
             }
             other => {
-                let mut tmp_doc = Document::new(host.source.strings());
-                let wrapper = tmp_doc.new_element("_exege_tmp")?;
-                tmp_doc.set_root(wrapper)?;
-                let mut tmp_builder = ResultBuilder {
-                    dst: &mut tmp_doc,
-                    stack: vec![Frame {
-                        id: wrapper,
-                        is_doc: false,
-                        last_atomic: false,
-                        has_child: false,
-                    }],
-                    simple_content: false,
-                    sequence_root: true,
-                    node_count: 0,
-                    max_nodes: host.max_output_nodes,
-                };
                 let mut engine = Engine {
                     sheet: host.sheet,
                     source: host.source,
@@ -4062,30 +4363,16 @@ fn eval_seq_body<'d, 'g>(
                     active_templates: Vec::new(),
                     depth: ctx.call_depth(),
                     secondary: Vec::new(),
+                    raw_secondary: false,
                     iteration: None,
                 };
-                engine.exec_body(
+                out = out.concat(engine.capture_body(
                     core::slice::from_ref(other),
                     ctx,
                     &ModeName::Default,
                     &[],
-                    &mut tmp_builder,
-                )?;
-                // The construction wrapper is never part of the XDM
-                // result.
-                let nodes: Vec<_> = tmp_doc
-                    .attributes(wrapper)
-                    .chain(tmp_doc.children(wrapper))
-                    .collect();
-                if !nodes.is_empty() {
-                    for &node in &nodes {
-                        tmp_doc.unlink(node);
-                    }
-                    let doc = ctx.docs().add_created(tmp_doc);
-                    for node in nodes {
-                        out.push(Item::Node(Node::dom(doc, node)));
-                    }
-                }
+                    host.max_output_nodes,
+                )?);
             }
         }
     }
@@ -4600,7 +4887,7 @@ fn merge_maps<'g>(
     for item in seq.iter() {
         let Item::Map(m) = item else {
             return Err(Error::new(
-                ErrorCode::Xpty0004,
+                ErrorCode::Xtte3375,
                 "xsl:map content must be maps",
             ));
         };
@@ -4645,6 +4932,25 @@ fn merge_maps<'g>(
     Ok(out)
 }
 
+fn convert_declared(
+    value: Sequence,
+    ty: Option<&crate::xpath::SequenceType>,
+    ctx: &DynamicContext<'_, '_>,
+    code: ErrorCode,
+) -> Result<Sequence> {
+    if ty.is_none() {
+        return Ok(value);
+    }
+    crate::xpath::eval::function_conversion(&value, ty, ctx).map_err(|e| {
+        match e.code() {
+            ErrorCode::Xpty0004
+            | ErrorCode::Forg0001
+            | ErrorCode::Foty0013 => Error::new(code, e.detail().to_string()),
+            _ => e,
+        }
+    })
+}
+
 fn eval_var_value<'d, 'g>(
     sheet: &Stylesheet,
     value: &VarValue,
@@ -4656,6 +4962,10 @@ fn eval_var_value<'d, 'g>(
     temp.output_uri = None;
     let ctx = &mut temp;
     match value {
+        VarValue::Typed(inner, ty) => {
+            let val = eval_var_value(sheet, inner, ctx, source, host)?;
+            convert_declared(val, Some(ty), ctx, ErrorCode::Xtte0570)
+        }
         VarValue::Required(code) => {
             Err(Error::new(*code, "missing required parameter"))
         }
@@ -4684,50 +4994,27 @@ fn eval_var_value<'d, 'g>(
             Ok(out)
         }
         VarValue::Body(body) => {
-            if body_is_sequence(body) {
-                let mut sctx = ctx.clone();
-                let res = eval_seq_body(body, &mut sctx, host)?;
-                *ctx = sctx;
-                return Ok(res);
+            // Without as or select a nonempty constructor builds a
+            // temporary document, even if it only emits atomic values.
+            if body.is_empty() {
+                return Ok(Sequence::from(Atomic::string("")));
             }
-            if body_constructs_nodes(body) {
-                let mut tmp_doc = Document::new(source.strings());
-                let doc_node = fragment_root(&mut tmp_doc)?;
-                let mut tmp_builder = ResultBuilder {
-                    dst: &mut tmp_doc,
-                    stack: vec![Frame {
-                        id: doc_node,
-                        is_doc: true,
-                        last_atomic: false,
-                        has_child: false,
-                    }],
-                    simple_content: false,
-                    sequence_root: false,
-                    node_count: 0,
-                    max_nodes: host.max_output_nodes,
-                };
-                let mut engine = Engine {
-                    sheet,
-                    source,
-                    host,
-                    active_templates: Vec::new(),
-                    depth: ctx.call_depth(),
-                    secondary: Vec::new(),
-                    iteration: None,
-                };
-                engine.exec_body(
-                    body,
-                    ctx,
-                    &ModeName::Default,
-                    &[],
-                    &mut tmp_builder,
-                )?;
-                // Shared by every clone of the context, so the tree
-                // outlives a function call that made it.
-                let root = tmp_doc.document_node();
-                let doc_id = ctx.docs().add_fragment(tmp_doc);
-                return Ok(Sequence::one(Item::Node(Node::dom(doc_id, root))));
-            }
+            let mut tmp_doc = Document::new(source.strings());
+            let doc_node = fragment_root(&mut tmp_doc)?;
+            let mut tmp_builder = ResultBuilder {
+                dst: &mut tmp_doc,
+                stack: vec![Frame {
+                    id: doc_node,
+                    is_doc: true,
+                    last_atomic: false,
+                    has_child: false,
+                }],
+                simple_content: false,
+                sequence_root: false,
+                raw: None,
+                node_count: 0,
+                max_nodes: host.max_output_nodes,
+            };
             let mut engine = Engine {
                 sheet,
                 source,
@@ -4735,10 +5022,21 @@ fn eval_var_value<'d, 'g>(
                 active_templates: Vec::new(),
                 depth: ctx.call_depth(),
                 secondary: Vec::new(),
+                raw_secondary: false,
                 iteration: None,
             };
-            let text = engine.eval_body_text(body, ctx)?;
-            Ok(Sequence::from(Atomic::string(&text)))
+            engine.exec_body(
+                body,
+                ctx,
+                &ModeName::Default,
+                &[],
+                &mut tmp_builder,
+            )?;
+            // Shared by every clone of the context, so the tree
+            // outlives a function call that made it.
+            let root = tmp_doc.document_node();
+            let doc_id = ctx.docs().add_fragment(tmp_doc);
+            Ok(Sequence::from(Node::dom(doc_id, root)))
         }
     }
 }

@@ -54,9 +54,14 @@ fn subtype(a: &SequenceType, b: &SequenceType) -> bool {
         (_, AnyItem) => true,
         (Atomic(a), Atomic(b)) => atomic_subtype(a.local(), b.local()),
         (Node(_), Node(NodeTest::AnyNode)) => true,
-        (Map { .. }, AnyMap) | (Array(_), AnyArray) => true,
+        (Map { .. } | Record(_), AnyMap) | (Array(_), AnyArray) => true,
         (
-            Map { .. } | AnyMap | Array(_) | AnyArray | Function { .. },
+            Map { .. }
+            | Record(_)
+            | AnyMap
+            | Array(_)
+            | AnyArray
+            | Function { .. },
             AnyFunction,
         ) => true,
         (Map { key: k, value: v }, Map { key: l, value: w }) => {

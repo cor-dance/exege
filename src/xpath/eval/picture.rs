@@ -223,6 +223,25 @@ fn english(n: u64, ordinal: bool) -> String {
     text
 }
 
+fn english_picture(value: u64, token: &str, ordinal: bool) -> String {
+    let mut s = english(value, ordinal);
+    if token == "W" {
+        s.make_ascii_uppercase();
+    }
+    if token == "Ww" {
+        let mut capital = true;
+        s = s
+            .chars()
+            .map(|c| {
+                let ch = if capital { c.to_ascii_uppercase() } else { c };
+                capital = c == ' ' || c == '-';
+                ch
+            })
+            .collect();
+    }
+    s
+}
+
 pub(super) fn integer(
     args: &[Sequence],
     ctx: &DynamicContext<'_, '_>,
@@ -248,22 +267,7 @@ pub(super) fn integer(
     let words =
         matches!(token, "w" | "W" | "Ww") && raw.parse::<u64>().is_ok();
     let mut out = if words {
-        let mut s = english(raw.parse().unwrap(), modifier.starts_with('o'));
-        if token == "W" {
-            s.make_ascii_uppercase();
-        }
-        if token == "Ww" {
-            let mut capital = true;
-            s = s
-                .chars()
-                .map(|c| {
-                    let ch = if capital { c.to_ascii_uppercase() } else { c };
-                    capital = c == ' ' || c == '-';
-                    ch
-                })
-                .collect();
-        }
-        s
+        english_picture(raw.parse().unwrap(), token, modifier.starts_with('o'))
     } else if token
         .chars()
         .any(|c| crate::xpath::regex::zero_digit(c).is_some())
@@ -452,6 +456,10 @@ fn component(dt: &exi::DateTime, marker: &str) -> Result<String> {
         'f' => 0,
         _ => return Err(date_error()),
     };
+    if key != 'f' && matches!(token, "w" | "W" | "Ww") {
+        let text = english_picture(value, token, ordinal);
+        return Ok(format!("{text:<min$}"));
+    }
     if matches!(token, "N" | "n" | "Nn") && matches!(key, 'F' | 'M') {
         let names: &[&str] = if key == 'F' {
             &[

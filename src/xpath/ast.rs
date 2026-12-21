@@ -252,6 +252,7 @@ pub enum ItemType {
     AnyFunction,
     Function { params: Vec<SequenceType>, ret: Box<SequenceType> },
     AnyMap,
+    Record(Vec<(Box<str>, SequenceType)>),
     Map { key: QNameRef, value: Box<SequenceType> },
     AnyArray,
     Array(Box<SequenceType>),
