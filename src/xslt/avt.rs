@@ -138,18 +138,18 @@ impl ValueTemplate {
         self.evaluate_inner(ctx, None)
     }
 
-    pub(crate) fn evaluate_with_host(
+    pub(crate) fn evaluate_with_host<'g>(
         &self,
-        ctx: &DynamicContext<'_, '_>,
-        host: &dyn HostFunctions,
+        ctx: &DynamicContext<'_, 'g>,
+        host: &dyn HostFunctions<'g>,
     ) -> Result<String> {
         self.evaluate_inner(ctx, Some(host))
     }
 
-    fn evaluate_inner(
+    fn evaluate_inner<'g>(
         &self,
-        ctx: &DynamicContext<'_, '_>,
-        host: Option<&dyn HostFunctions>,
+        ctx: &DynamicContext<'_, 'g>,
+        host: Option<&dyn HostFunctions<'g>>,
     ) -> Result<String> {
         let mut out = String::new();
         for part in &self.parts {

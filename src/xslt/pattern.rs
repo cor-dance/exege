@@ -128,22 +128,22 @@ impl Pattern {
         self.matched_priority_inner(node, ctx, static_ctx, None)
     }
 
-    pub(crate) fn matched_priority_with_host(
+    pub(crate) fn matched_priority_with_host<'g>(
         &self,
         node: &Node,
-        ctx: &DynamicContext<'_, '_>,
+        ctx: &DynamicContext<'_, 'g>,
         static_ctx: &StaticContext,
-        host: &dyn HostFunctions,
+        host: &dyn HostFunctions<'g>,
     ) -> Result<Option<f64>> {
         self.matched_priority_inner(node, ctx, static_ctx, Some(host))
     }
 
-    fn matched_priority_inner(
+    fn matched_priority_inner<'g>(
         &self,
         node: &Node,
-        ctx: &DynamicContext<'_, '_>,
+        ctx: &DynamicContext<'_, 'g>,
         static_ctx: &StaticContext,
-        host: Option<&dyn HostFunctions>,
+        host: Option<&dyn HostFunctions<'g>>,
     ) -> Result<Option<f64>> {
         let view = ctx.view(node.doc_id())?;
         let mut best: Option<f64> = None;
@@ -298,17 +298,22 @@ fn compute_default_priority(rooted: bool, steps: &[PatternStep]) -> f64 {
             NameTest::Wildcard => -0.5,
         },
         NodeTest::ProcessingInstruction(Some(_)) => 0.0,
+        // XSLT 3.0 §6.5: element(E, T) is 0.25, element(*, T) is 0.
+        NodeTest::Typed { test, .. } => match **test {
+            NodeTest::Element(Some(_)) | NodeTest::Attribute(Some(_)) => 0.25,
+            _ => 0.0,
+        },
         _ => -0.5,
     }
 }
 
-fn branch_matches(
+fn branch_matches<'g>(
     branch: &PatternBranch,
     node: &Node,
     view: &TreeView<'_, '_>,
-    ctx: &DynamicContext<'_, '_>,
+    ctx: &DynamicContext<'_, 'g>,
     sc: &StaticContext,
-    host: Option<&dyn HostFunctions>,
+    host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<bool> {
     if branch.steps.is_empty() {
         return Ok(branch.rooted
@@ -327,15 +332,15 @@ fn branch_matches(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn match_step_at(
+fn match_step_at<'g>(
     steps: &[PatternStep],
     rooted: bool,
     idx: usize,
     node: &Node,
     view: &TreeView<'_, '_>,
-    ctx: &DynamicContext<'_, '_>,
+    ctx: &DynamicContext<'_, 'g>,
     sc: &StaticContext,
-    host: Option<&dyn HostFunctions>,
+    host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<bool> {
     let step = &steps[idx];
     if !match_node_test(step.axis, &step.test, node, view, sc) {
@@ -394,13 +399,13 @@ fn parent_of(node: &Node, view: &TreeView<'_, '_>) -> Option<Node> {
     }
 }
 
-fn predicates_match(
+fn predicates_match<'g>(
     step: &PatternStep,
     node: &Node,
     view: &TreeView<'_, '_>,
-    ctx: &DynamicContext<'_, '_>,
+    ctx: &DynamicContext<'_, 'g>,
     sc: &StaticContext,
-    host: Option<&dyn HostFunctions>,
+    host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<bool> {
     // Sibling peers matching this step's NodeTest supply positional
     // context for numeric predicates like `item[1]`.

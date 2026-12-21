@@ -84,11 +84,12 @@ relationship to `exi`, and what is still open.
 
 ## Features
 
-Default: `std`, `xslt`.
+Default: `std`, `xml`, `xslt`.
 
 | Feature | Adds |
 |---|---|
-| `std` | Enables `exi/std` and standard library conveniences |
+| `std` | Enables `exi/std`, standard library conveniences, and `math:*` |
+| `xml` | Enables `exi/xml` for `fn:parse-xml` |
 | `xslt` | Enables the XSLT 4.0 compiler and transformer (`src/xslt/`) |
 
 XQuery will layer onto XPath as a feature once designed.

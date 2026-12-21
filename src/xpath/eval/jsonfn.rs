@@ -1,0 +1,345 @@
+// JSON functions and text resources (F&O 4.0 §14.8 and §17.5).
+//
+// | Function | Notes |
+// |---|---|
+// | `parse-json`, `json-doc` | Options `liberal`, `duplicates`, `escape`, `fallback`, `null`, `number-parser` |
+// | `json-to-xml` | Options `liberal`, `duplicates` (default `retain`, no `use-last`), `escape`, `fallback`, `validate` |
+// | `xml-to-json` | Option `indent` |
+// | `unparsed-text`, `-lines`, `-available` | Through the context's `TextResolver` |
+//
+// Option values of the wrong type raise XPTY0004 and unknown values
+// FOJS0005. Unknown option keys are ignored (§17.5.1). `escape` with
+// `fallback` is FOJS0005, because the fallback is never called when
+// escapes are kept. `validate` needs a schema-aware processor, which
+// this is not, so `validate: true()` raises FOJS0004.
+use super::*;
+use crate::xpath::json::{self, Duplicates, Json, JsonOptions};
+
+/// Runs a JSON or text resource function, or returns `None` for any
+/// other name.
+pub(super) fn call<'g>(
+    local: &str,
+    vals: &[Sequence],
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
+) -> Option<Result<Sequence>> {
+    Some(match (local, vals) {
+        ("parse-json", [text] | [text, _]) => {
+            parse_json(text, vals.get(1), ctx, host)
+        }
+        ("json-doc", [href] | [href, _]) => text_arg(href, None, ctx)
+            .and_then(|text| match text {
+                Some(text) => parse_json(
+                    &Sequence::from(Atomic::string(&text)),
+                    vals.get(1),
+                    ctx,
+                    host,
+                ),
+                None => Ok(Sequence::empty()),
+            }),
+        ("json-to-xml", [text] | [text, _]) => {
+            json_to_xml(text, vals.get(1), ctx, host)
+        }
+        ("xml-to-json", [node] | [node, _]) => {
+            xml_to_json(node, vals.get(1), ctx)
+        }
+        ("unparsed-text", [href] | [href, _]) => {
+            text_arg(href, vals.get(1), ctx).map(|t| match t {
+                Some(t) => Sequence::from(Atomic::string(&t)),
+                None => Sequence::empty(),
+            })
+        }
+        ("unparsed-text-lines", [href] | [href, _]) => {
+            text_arg(href, vals.get(1), ctx).map(|t| {
+                lines(&t.unwrap_or_default())
+                    .map(|l| Item::from(Atomic::string(l)))
+                    .collect()
+            })
+        }
+        ("unparsed-text-available", [href] | [href, _]) => {
+            let ok = matches!(text_arg(href, vals.get(1), ctx), Ok(Some(_)));
+            Ok(Sequence::from(Atomic::boolean(ok)))
+        }
+        _ => return None,
+    })
+}
+
+/// Splits text into lines at CRLF, CR or LF. A final line ending
+/// does not start another line.
+fn lines(text: &str) -> impl Iterator<Item = &str> {
+    let text = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix(['\n', '\r']))
+        .unwrap_or(text);
+    let mut rest = (!text.is_empty()).then_some(text);
+    core::iter::from_fn(move || {
+        let s = rest?;
+        match s.find(['\r', '\n']) {
+            Some(i) => {
+                let skip = if s[i..].starts_with("\r\n") { 2 } else { 1 };
+                rest = Some(&s[i + skip..]);
+                Some(&s[..i])
+            }
+            None => {
+                rest = None;
+                Some(s)
+            }
+        }
+    })
+}
+
+/// Fetches the text named by `href` through the context's resolver.
+/// An empty `href` gives `None`.
+fn text_arg(
+    href: &Sequence,
+    encoding: Option<&Sequence>,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Option<String>> {
+    if href.is_empty() {
+        return Ok(None);
+    }
+    let uri = single_atomic(href, ctx)?.to_xpath_string();
+    let encoding = match encoding {
+        Some(e) if !e.is_empty() => {
+            Some(single_atomic(e, ctx)?.to_xpath_string())
+        }
+        _ => None,
+    };
+    // §14.8.1: a fragment identifier makes the URI invalid.
+    if uri.contains('#') {
+        return Err(Error::new(
+            ErrorCode::Fout1170,
+            format!("fragment in text URI {uri}"),
+        ));
+    }
+    let Some(resolver) = &ctx.text else {
+        return Err(Error::new(
+            ErrorCode::Fout1170,
+            format!("no text resolver for {uri}"),
+        ));
+    };
+    let text = resolver.text(&uri, encoding.as_deref())?;
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+    if let Some(c) = text.chars().find(|&c| !is_xml_char(c)) {
+        return Err(Error::new(
+            ErrorCode::Fout1190,
+            format!("U+{:04X} is not an XML character", c as u32),
+        ));
+    }
+    Ok(Some(text.into()))
+}
+
+fn is_xml_char(c: char) -> bool {
+    matches!(c as u32, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..)
+}
+
+/// The options map, or `None` when absent or empty.
+fn options(seq: Option<&Sequence>) -> Result<Option<&XdmMap>> {
+    match seq {
+        None => Ok(None),
+        Some(s) if s.is_empty() => Ok(None),
+        Some(s) => single_map(s).map(Some),
+    }
+}
+
+fn get<'m>(map: Option<&'m XdmMap>, key: &str) -> Option<&'m Sequence> {
+    map?.get(&Atomic::string(key))
+}
+
+fn type_error(key: &str, want: &str) -> Error {
+    Error::new(ErrorCode::Xpty0004, format!("option '{key}' must be {want}"))
+}
+
+fn bool_option(map: Option<&XdmMap>, key: &str) -> Result<Option<bool>> {
+    let Some(seq) = get(map, key) else {
+        return Ok(None);
+    };
+    match seq.first().and_then(Item::as_atomic) {
+        Some(Atomic::Boolean(b)) if seq.len() == 1 => Ok(Some(*b)),
+        _ => Err(type_error(key, "an xs:boolean")),
+    }
+}
+
+fn function_option<'m>(
+    map: Option<&'m XdmMap>,
+    key: &str,
+) -> Result<Option<&'m Item>> {
+    let Some(seq) = get(map, key) else {
+        return Ok(None);
+    };
+    match seq.first() {
+        Some(item @ (Item::Map(_) | Item::Array(_))) if seq.len() == 1 => {
+            Ok(Some(item))
+        }
+        Some(item @ Item::Function(f)) if seq.len() == 1 && f.arity() == 1 => {
+            Ok(Some(item))
+        }
+        _ => Err(type_error(key, "a function with one argument")),
+    }
+}
+
+/// Reads the options shared by `parse-json` and `json-to-xml`.
+fn json_options(
+    map: Option<&XdmMap>,
+    default: Duplicates,
+) -> Result<(JsonOptions, Option<&Item>)> {
+    let mut opts =
+        JsonOptions { duplicates: default, ..JsonOptions::default() };
+    if let Some(b) = bool_option(map, "liberal")? {
+        opts.liberal = b;
+    }
+    if let Some(b) = bool_option(map, "escape")? {
+        opts.escape = b;
+    }
+    if let Some(seq) = get(map, "duplicates") {
+        let name = match seq.first().and_then(Item::as_atomic) {
+            Some(Atomic::String(s) | Atomic::UntypedAtomic(s))
+                if seq.len() == 1 =>
+            {
+                s.clone()
+            }
+            _ => return Err(type_error("duplicates", "an xs:string")),
+        };
+        opts.duplicates = Duplicates::from_name(&name).ok_or_else(|| {
+            Error::new(
+                ErrorCode::Fojs0005,
+                format!("unknown duplicates option '{name}'"),
+            )
+        })?;
+    }
+    let fallback = function_option(map, "fallback")?;
+    if opts.escape && fallback.is_some() {
+        return Err(Error::new(
+            ErrorCode::Fojs0005,
+            "escape and fallback cannot be used together",
+        ));
+    }
+    Ok((opts, fallback))
+}
+
+/// Parses `text` with `opts`, calling `fallback` as an XPath function.
+fn parse_with<'g>(
+    text: &str,
+    opts: &JsonOptions,
+    fallback: Option<&Item>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
+) -> Result<Json> {
+    let mut call = |escape: &str| -> Result<String> {
+        let Some(f) = fallback else {
+            return Ok(String::from("\u{FFFD}"));
+        };
+        let arg = Sequence::from(Atomic::string(escape));
+        let out = eval_call_item(f, &[arg], ctx, host)?;
+        match out.first().and_then(Item::as_atomic) {
+            Some(Atomic::String(s) | Atomic::UntypedAtomic(s))
+                if out.len() == 1 =>
+            {
+                Ok(s.to_string())
+            }
+            _ => Err(type_error("fallback", "a function returning xs:string")),
+        }
+    };
+    json::parse(text, opts, &mut call)
+}
+
+fn input_text(
+    text: &Sequence,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Option<String>> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(single_atomic(text, ctx)?.to_xpath_string()))
+}
+
+fn parse_json<'g>(
+    text: &Sequence,
+    options_seq: Option<&Sequence>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
+) -> Result<Sequence> {
+    let map = options(options_seq)?;
+    let (opts, fallback) = json_options(map, Duplicates::UseFirst)?;
+    if opts.duplicates == Duplicates::Retain {
+        return Err(Error::new(
+            ErrorCode::Fojs0005,
+            "parse-json cannot retain duplicate keys",
+        ));
+    }
+    let number_parser = function_option(map, "number-parser")?;
+    let null = get(map, "null").cloned().unwrap_or_default();
+    let Some(text) = input_text(text, ctx)? else {
+        return Ok(Sequence::empty());
+    };
+    let json = parse_with(&text, &opts, fallback, ctx, host)?;
+    let mut number = |n: &str| match number_parser {
+        None => json::double_value(n),
+        Some(f) => {
+            let arg = Sequence::from(Atomic::UntypedAtomic(n.into()));
+            eval_call_item(f, &[arg], ctx, host)
+        }
+    };
+    json::to_sequence(&json, &mut number, &null)
+}
+
+fn json_to_xml<'g>(
+    text: &Sequence,
+    options_seq: Option<&Sequence>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
+) -> Result<Sequence> {
+    let map = options(options_seq)?;
+    let (opts, fallback) = json_options(map, Duplicates::Retain)?;
+    // The XML form can repeat keys, so it has no use-last (§17.5.3).
+    if opts.duplicates == Duplicates::UseLast {
+        return Err(Error::new(
+            ErrorCode::Fojs0005,
+            "json-to-xml has no use-last option",
+        ));
+    }
+    if bool_option(map, "validate")? == Some(true) {
+        return Err(Error::new(
+            ErrorCode::Fojs0004,
+            "validation needs a schema-aware processor",
+        ));
+    }
+    let Some(text) = input_text(text, ctx)? else {
+        return Ok(Sequence::empty());
+    };
+    let json = parse_with(&text, &opts, fallback, ctx, host)?;
+    let strings = ctx.docs.strings().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Xpty0004,
+            "no string pool for new documents; see DocSet::with_strings",
+        )
+    })?;
+    let doc = json::to_document(&json, strings, opts.escape)?;
+    let node = doc.document_node();
+    let id = ctx.docs.add_created(doc);
+    Ok(Sequence::from(Node::dom(id, node)))
+}
+
+fn xml_to_json(
+    node: &Sequence,
+    options_seq: Option<&Sequence>,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Sequence> {
+    let map = options(options_seq)?;
+    let indent = bool_option(map, "indent")?.unwrap_or(false);
+    if node.is_empty() {
+        return Ok(Sequence::empty());
+    }
+    let Some(Item::Node(n)) = single_item(node).ok() else {
+        return Err(Error::new(ErrorCode::Xpty0004, "expected a node"));
+    };
+    let Some((doc, id)) = n.as_dom() else {
+        return Err(Error::new(
+            ErrorCode::Fojs0006,
+            "a namespace node is not JSON",
+        ));
+    };
+    let view = ctx.view(doc)?;
+    let text = json::xml_to_json(&view, id, indent)?;
+    Ok(Sequence::from(Atomic::string(&text)))
+}

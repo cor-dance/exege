@@ -7,17 +7,19 @@
 #![cfg(feature = "xslt")]
 
 use exege::xdm::{DocSet, Sequence, TreeView, XdmNodeKind};
-use exege::xpath::{DynamicContext, parse};
+use exege::xpath::{DynamicContext, TextResolver, parse};
 use exege::xslt::{
     CompileOptions, MemoryDocResolver, MemoryResolver, Stylesheet,
     TransformOptions, TransformOutput, XSL_NS,
 };
+use exege::{Error, ErrorCode};
 use exi::OwnedName;
 use exi::dom::{Document, NodeId, NodeKind};
 use exi::strings::{GlobalConfig, GlobalStrings};
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 #[derive(Debug)]
 enum Issue {
@@ -54,6 +56,26 @@ fn load(base: &Path, dir: &Path, file: &str) -> Check<Vec<u8>> {
         return Err(Skip("outside catalog".into()));
     }
     fs::read(path).map_err(|e| Fail(format!("{file}: {e}")))
+}
+
+/// Text files next to the stylesheet, for `unparsed-text`.
+struct Texts {
+    base: PathBuf,
+    dir: PathBuf,
+}
+
+impl TextResolver for Texts {
+    fn text(&self, uri: &str, _: Option<&str>) -> exege::Result<String> {
+        let missing = |msg: String| Error::new(ErrorCode::Fout1170, msg);
+        if uri.contains(':') {
+            return Err(missing(format!("not a local file: {uri}")));
+        }
+        let data = load(&self.base, &self.dir, uri)
+            .map_err(|_| missing(format!("no file {uri}")))?;
+        let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
+        String::from_utf8(data.to_vec())
+            .map_err(|_| Error::new(ErrorCode::Fout1190, "not UTF-8"))
+    }
 }
 
 fn xml<'g>(pool: &'g GlobalStrings, data: &[u8]) -> Check<Document<'g>> {
@@ -347,6 +369,10 @@ impl<'g> Set<'_, 'g> {
         // Dynamic URIs must be supplied by the environment.
         let dir =
             self.dir.join(Path::new(&path).parent().unwrap_or(Path::new("")));
+        opts = opts.with_text_resolver(Rc::new(Texts {
+            base: self.base.to_path_buf(),
+            dir: dir.clone(),
+        }));
         let view = TreeView::new(&style);
         let mut pending = vec![style.document_node()];
         while let Some(el) = pending.pop() {
@@ -429,6 +455,7 @@ impl<'g> Set<'_, 'g> {
             return match actual {
                 Err(e)
                     if code == e.code().as_str()
+                        || user_code(e) == Some(code.as_str())
                         || code == "*"
                             && !matches!(
                                 e.code(),
@@ -690,4 +717,14 @@ fn run_catalog() {
     );
     assert!(total.iter().sum::<usize>() > 0, "no matching cases");
     assert_eq!(total[1], 0);
+}
+
+/// The code of an error raised by `fn:error`, written as the catalog
+/// writes it: a local name in the `err` namespace, otherwise an EQName.
+fn user_code(e: &exege::Error) -> Option<&str> {
+    let name = e.name()?;
+    Some(
+        name.strip_prefix("Q{http://www.w3.org/2005/xqt-errors}")
+            .unwrap_or(name),
+    )
 }

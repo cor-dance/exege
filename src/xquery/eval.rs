@@ -314,12 +314,12 @@ struct XQHost<'q, 'd, 'g, 'o> {
     opts: &'o QueryOptions,
 }
 
-impl HostFunctions for XQHost<'_, '_, '_, '_> {
+impl<'g> HostFunctions<'g> for XQHost<'_, '_, 'g, '_> {
     fn call(
         &self,
         name: &OwnedName,
         args: &[Sequence],
-        ctx: &DynamicContext<'_, '_>,
+        ctx: &DynamicContext<'_, 'g>,
     ) -> Option<Result<Sequence>> {
         let f: &FunctionDecl = self.query.functions.iter().find(|fd| {
             fd.name.as_name() == name.as_name()

@@ -1106,25 +1106,28 @@ impl Parser {
                     NodeTest::Document(Some(Box::new(inner)))
                 }
             }
-            "element" => {
-                let nt = if self.peek_kind() == Some(&TokenKind::RParen)
-                    || self.eat(&TokenKind::Star)
-                {
-                    None
-                } else {
-                    Some(NameTest::Name(self.parse_qname()?))
+            "element" | "attribute" => {
+                // XPath 4.0 allows wildcards such as `p:*` here.
+                let nt = match self.peek_kind() {
+                    Some(TokenKind::RParen) => None,
+                    _ => match self.parse_name_test()? {
+                        NameTest::Wildcard => None,
+                        nt => Some(nt),
+                    },
                 };
-                NodeTest::Element(nt)
-            }
-            "attribute" => {
-                let nt = if self.peek_kind() == Some(&TokenKind::RParen)
-                    || self.eat(&TokenKind::Star)
-                {
-                    None
+                let test = if name.as_ref() == "element" {
+                    NodeTest::Element(nt)
                 } else {
-                    Some(NameTest::Name(self.parse_qname()?))
+                    NodeTest::Attribute(nt)
                 };
-                NodeTest::Attribute(nt)
+                if self.eat(&TokenKind::Comma) {
+                    let type_name = self.parse_qname()?;
+                    // `?` (nillable) changes nothing for untyped nodes.
+                    self.eat(&TokenKind::Question);
+                    NodeTest::Typed { test: Box::new(test), type_name }
+                } else {
+                    test
+                }
             }
             other => {
                 return Err(self.err(&format!("unknown kind test '{other}'")));

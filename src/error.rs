@@ -15,8 +15,12 @@
 //! wraps errors returned by [`exi`].
 
 use alloc::borrow::Cow;
+use alloc::boxed::Box;
 use alloc::format;
 use core::fmt;
+
+/// The namespace of the W3C error codes.
+const ERR_NS: &str = "http://www.w3.org/2005/xqt-errors";
 
 /// A W3C error code or an [`exi`] error wrapper.
 ///
@@ -75,6 +79,23 @@ pub enum ErrorCode {
     Fodf1280,
     /// `err:FOJS0001`: JSON syntax error in `fn:parse-json`.
     Fojs0001,
+    /// `err:FOJS0003`: duplicate keys in JSON input.
+    Fojs0003,
+    /// `err:FOJS0004`: JSON validation needs a schema-aware processor.
+    Fojs0004,
+    /// `err:FOJS0005`: invalid JSON options.
+    Fojs0005,
+    /// `err:FOJS0006`: invalid XML representation of JSON.
+    Fojs0006,
+    /// `err:FOJS0007`: bad JSON escape sequence.
+    Fojs0007,
+    /// `err:FOUT1170`: invalid URI for `fn:unparsed-text`, or no
+    /// resource at it.
+    Fout1170,
+    /// `err:FOUT1190`: cannot decode a text resource.
+    Fout1190,
+    /// `err:FOUT1200`: cannot detect a text resource's encoding.
+    Fout1200,
     /// `err:FORX0001`: invalid regular expression flags.
     Forx0001,
     /// `err:FORX0002`: invalid regular expression syntax.
@@ -85,6 +106,10 @@ pub enum ErrorCode {
     Forx0004,
     /// `err:FOAY0001`: array index out of bounds.
     Foay0001,
+    /// `err:FOAY0002`: negative array length.
+    Foay0002,
+    /// `err:FODC0006`: string passed to `fn:parse-xml` is not XML.
+    Fodc0006,
     /// `err:FOCA0002`: invalid lexical value.
     Foca0002,
     /// `err:FOCA0005`: NaN supplied as a duration factor.
@@ -143,9 +168,91 @@ pub enum ErrorCode {
     LimitExceeded,
     /// An error returned by [`exi`].
     Exi,
+    /// A code outside this list, such as one raised by `fn:error`.
+    /// [`Error::name`] holds it.
+    User,
 }
 
 impl ErrorCode {
+    /// Finds the code for a name in the `err` namespace, such as
+    /// `"FORG0001"`. Codes this crate does not define give `None`.
+    ///
+    /// ```
+    /// use exege::ErrorCode;
+    /// assert_eq!(ErrorCode::from_name("XPTY0004"), Some(ErrorCode::Xpty0004));
+    /// assert_eq!(ErrorCode::from_name("USER0001"), None);
+    /// ```
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "FOER0000" => ErrorCode::Foer0000,
+            "FORG0001" => ErrorCode::Forg0001,
+            "FORG0003" => ErrorCode::Forg0003,
+            "FORG0004" => ErrorCode::Forg0004,
+            "FORG0005" => ErrorCode::Forg0005,
+            "FORG0006" => ErrorCode::Forg0006,
+            "FORG0008" => ErrorCode::Forg0008,
+            "FORG0010" => ErrorCode::Forg0010,
+            "FOTY0012" => ErrorCode::Foty0012,
+            "FOTY0013" => ErrorCode::Foty0013,
+            "FOTY0014" => ErrorCode::Foty0014,
+            "XPTY0004" => ErrorCode::Xpty0004,
+            "FOAR0001" => ErrorCode::Foar0001,
+            "FOAR0002" => ErrorCode::Foar0002,
+            "FODC0002" => ErrorCode::Fodc0002,
+            "FODT0001" => ErrorCode::Fodt0001,
+            "FODT0002" => ErrorCode::Fodt0002,
+            "FODT0003" => ErrorCode::Fodt0003,
+            "FOFD1350" => ErrorCode::Fofd1350,
+            "FOFD1340" => ErrorCode::Fofd1340,
+            "FODF1280" => ErrorCode::Fodf1280,
+            "FODF1310" => ErrorCode::Fodf1310,
+            "FOJS0001" => ErrorCode::Fojs0001,
+            "FOJS0003" => ErrorCode::Fojs0003,
+            "FOJS0004" => ErrorCode::Fojs0004,
+            "FOJS0005" => ErrorCode::Fojs0005,
+            "FOJS0006" => ErrorCode::Fojs0006,
+            "FOJS0007" => ErrorCode::Fojs0007,
+            "FOUT1170" => ErrorCode::Fout1170,
+            "FOUT1190" => ErrorCode::Fout1190,
+            "FOUT1200" => ErrorCode::Fout1200,
+            "FORX0001" => ErrorCode::Forx0001,
+            "FORX0002" => ErrorCode::Forx0002,
+            "FORX0003" => ErrorCode::Forx0003,
+            "FORX0004" => ErrorCode::Forx0004,
+            "FOAY0001" => ErrorCode::Foay0001,
+            "FOAY0002" => ErrorCode::Foay0002,
+            "FODC0006" => ErrorCode::Fodc0006,
+            "FOCA0002" => ErrorCode::Foca0002,
+            "FOCA0005" => ErrorCode::Foca0005,
+            "FOCH0002" => ErrorCode::Foch0002,
+            "FOCH0001" => ErrorCode::Foch0001,
+            "XPST0003" => ErrorCode::Xpst0003,
+            "XPST0008" => ErrorCode::Xpst0008,
+            "XPST0017" => ErrorCode::Xpst0017,
+            "XPST0081" => ErrorCode::Xpst0081,
+            "XPST0080" => ErrorCode::Xpst0080,
+            "XPDY0002" => ErrorCode::Xpdy0002,
+            "XPDY0050" => ErrorCode::Xpdy0050,
+            "XTSE0010" => ErrorCode::Xtse0010,
+            "XTSE0020" => ErrorCode::Xtse0020,
+            "XTSE0090" => ErrorCode::Xtse0090,
+            "XTSE0150" => ErrorCode::Xtse0150,
+            "XTSE0165" => ErrorCode::Xtse0165,
+            "XTSE0180" => ErrorCode::Xtse0180,
+            "XTSE0200" => ErrorCode::Xtse0200,
+            "XTSE0210" => ErrorCode::Xtse0210,
+            "XTSE0340" => ErrorCode::Xtse0340,
+            "XTSE0740" => ErrorCode::Xtse0740,
+            "XTDE0540" => ErrorCode::Xtde0540,
+            "XTDE0555" => ErrorCode::Xtde0555,
+            "XTDE0040" => ErrorCode::Xtde0040,
+            "XTDE0410" => ErrorCode::Xtde0410,
+            "XTDE1260" => ErrorCode::Xtde1260,
+            "XTMM9000" => ErrorCode::Xtmm9000,
+            _ => return None,
+        })
+    }
+
     /// Returns the specification code string, such as `"FORG0001"`.
     ///
     /// ```
@@ -178,11 +285,21 @@ impl ErrorCode {
             ErrorCode::Fodf1280 => "FODF1280",
             ErrorCode::Fodf1310 => "FODF1310",
             ErrorCode::Fojs0001 => "FOJS0001",
+            ErrorCode::Fojs0003 => "FOJS0003",
+            ErrorCode::Fojs0004 => "FOJS0004",
+            ErrorCode::Fojs0005 => "FOJS0005",
+            ErrorCode::Fojs0006 => "FOJS0006",
+            ErrorCode::Fojs0007 => "FOJS0007",
+            ErrorCode::Fout1170 => "FOUT1170",
+            ErrorCode::Fout1190 => "FOUT1190",
+            ErrorCode::Fout1200 => "FOUT1200",
             ErrorCode::Forx0001 => "FORX0001",
             ErrorCode::Forx0002 => "FORX0002",
             ErrorCode::Forx0003 => "FORX0003",
             ErrorCode::Forx0004 => "FORX0004",
             ErrorCode::Foay0001 => "FOAY0001",
+            ErrorCode::Foay0002 => "FOAY0002",
+            ErrorCode::Fodc0006 => "FODC0006",
             ErrorCode::Foca0002 => "FOCA0002",
             ErrorCode::Foca0005 => "FOCA0005",
             ErrorCode::Foch0002 => "FOCH0002",
@@ -212,6 +329,7 @@ impl ErrorCode {
             ErrorCode::Xtmm9000 => "XTMM9000",
             ErrorCode::LimitExceeded => "LIMIT_EXCEEDED",
             ErrorCode::Exi => "EXI",
+            ErrorCode::User => "USER",
         }
     }
 }
@@ -235,6 +353,7 @@ impl fmt::Display for ErrorCode {
 pub struct Error {
     code: ErrorCode,
     detail: Cow<'static, str>,
+    name: Option<Box<str>>,
 }
 
 impl Error {
@@ -246,7 +365,47 @@ impl Error {
     /// assert_eq!(err.code(), ErrorCode::Foar0001);
     /// ```
     pub fn new(code: ErrorCode, detail: impl Into<Cow<'static, str>>) -> Self {
-        Error { code, detail: detail.into() }
+        Error { code, detail: detail.into(), name: None }
+    }
+
+    /// Creates an error for the code `{uri}local`, as `fn:error` does.
+    /// A code this crate defines in the `err` namespace keeps its
+    /// [`ErrorCode`]; any other is [`ErrorCode::User`].
+    ///
+    /// ```
+    /// use exege::{Error, ErrorCode};
+    /// let err = Error::named("http://www.w3.org/2005/xqt-errors", "FORG0001", "");
+    /// assert_eq!(err.code(), ErrorCode::Forg0001);
+    /// let err = Error::named("urn:app", "late", "too late");
+    /// assert_eq!(err.code(), ErrorCode::User);
+    /// assert_eq!(err.name(), Some("Q{urn:app}late"));
+    /// assert_eq!(err.to_string(), "Q{urn:app}late: too late");
+    /// ```
+    pub fn named(
+        uri: &str,
+        local: &str,
+        detail: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        let known = (uri == ERR_NS).then(|| ErrorCode::from_name(local));
+        match known.flatten() {
+            Some(code) => Error::new(code, detail),
+            None => Error {
+                code: ErrorCode::User,
+                detail: detail.into(),
+                name: Some(format!("Q{{{uri}}}{local}").into()),
+            },
+        }
+    }
+
+    /// Returns the code of an [`ErrorCode::User`] error as an EQName.
+    ///
+    /// ```
+    /// use exege::{Error, ErrorCode};
+    /// assert_eq!(Error::new(ErrorCode::Foer0000, "").name(), None);
+    /// assert_eq!(Error::named("", "E1", "").name(), Some("Q{}E1"));
+    /// ```
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
     }
 
     /// Returns the error's code.
@@ -276,6 +435,12 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.code {
             ErrorCode::Exi => write!(f, "EXI: {}", self.detail),
+            ErrorCode::User => write!(
+                f,
+                "{}: {}",
+                self.name.as_deref().unwrap_or("USER"),
+                self.detail
+            ),
             code => write!(f, "err:{code}: {}", self.detail),
         }
     }

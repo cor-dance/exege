@@ -46,5 +46,7 @@ pub use ast::{
     Axis, BinaryOp, Expr, ItemType, LookupKey, NameTest, NodeTest, Occurrence,
     QNameRef, SequenceType, SingleType, Step, UnaryOp,
 };
-pub use eval::{DynamicContext, HostFunctions, StaticContext, evaluate};
+pub use eval::{
+    DynamicContext, HostFunctions, StaticContext, TextResolver, evaluate,
+};
 pub use parser::parse;

@@ -40,25 +40,45 @@ pub(super) fn lookup(
 
 fn available(uri: &str, local: &str, n: usize) -> bool {
     match uri {
-        MAP_NS => matches!(
-            (local, n),
-            ("size" | "keys" | "merge" | "entries", 1)
-                | ("contains" | "get" | "remove" | "for-each" | "filter", 2)
-                | ("put", 3)
-        ),
-        ARRAY_NS => matches!(
-            (local, n),
-            ("size" | "head" | "tail" | "flatten" | "reverse" | "members", 1)
-                | ("get" | "append" | "for-each" | "filter", 2)
-                | ("sort", 1..=3)
-                | ("fold-left" | "fold-right", 3)
-        ),
+        MAP_NS => {
+            matches!(
+                (local, n),
+                ("size" | "keys" | "merge" | "entries", 1)
+                    | (
+                        "contains" | "get" | "remove" | "for-each" | "filter",
+                        2
+                    )
+                    | ("put", 3)
+            ) || collections::map_available(local, n)
+        }
+        ARRAY_NS => {
+            matches!(
+                (local, n),
+                (
+                    "size"
+                        | "head"
+                        | "tail"
+                        | "flatten"
+                        | "reverse"
+                        | "members",
+                    1
+                ) | ("get" | "append" | "for-each" | "filter", 2)
+                    | ("sort", 1..=3)
+                    | ("fold-left" | "fold-right", 3)
+            ) || collections::array_available(local, n)
+        }
+        #[cfg(feature = "std")]
+        mathfn::MATH_NS => mathfn::available(local, n),
         XS_NS => n == 1 && cast::constructor(local),
+        FN_NS if nodefn::available(local, n) => true,
         FN_NS => match local {
             #[cfg(all(feature = "std", not(target_os = "unknown")))]
             "current-date" | "current-dateTime" | "current-time" => n == 0,
-            "position" | "last" | "error" | "true" | "false"
-            | "implicit-timezone" => n == 0,
+            "error" => n <= 3,
+            "random-number-generator" => n <= 1,
+            "position" | "last" | "true" | "false" | "implicit-timezone" => {
+                n == 0
+            }
             "root" | "string" | "string-length" | "normalize-space"
             | "number" | "name" | "local-name" | "namespace-uri" | "data" => {
                 n <= 1
@@ -84,7 +104,6 @@ fn available(uri: &str, local: &str, n: usize) -> bool {
             | "string-to-codepoints"
             | "function-name"
             | "function-arity"
-            | "parse-json"
             | "parse-ietf-date"
             | "year-from-dateTime"
             | "year-from-date"
@@ -123,7 +142,14 @@ fn available(uri: &str, local: &str, n: usize) -> bool {
             | "sum"
             | "adjust-date-to-timezone"
             | "adjust-time-to-timezone"
-            | "adjust-dateTime-to-timezone" => matches!(n, 1 | 2),
+            | "adjust-dateTime-to-timezone"
+            | "parse-json"
+            | "json-doc"
+            | "json-to-xml"
+            | "xml-to-json"
+            | "unparsed-text"
+            | "unparsed-text-lines"
+            | "unparsed-text-available" => matches!(n, 1 | 2),
             "sort" | "tokenize" => matches!(n, 1..=3),
             "concat" => n >= 2,
             "format-integer" | "format-number" => matches!(n, 2 | 3),
@@ -136,9 +162,8 @@ fn available(uri: &str, local: &str, n: usize) -> bool {
             | "ends-with" | "substring-before" | "substring-after"
             | "compare" | "contains-token" | "deep-equal" | "index-of"
             | "matches" => matches!(n, 2 | 3),
-            "insert-before" | "fold-left" | "fold-right" | "for-each-pair" => {
-                n == 3
-            }
+            "insert-before" | "fold-left" | "fold-right" | "for-each-pair"
+            | "translate" => n == 3,
             "replace" => matches!(n, 3 | 4),
             _ => false,
         },

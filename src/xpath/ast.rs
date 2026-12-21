@@ -147,6 +147,14 @@ pub enum NodeTest {
     Element(Option<NameTest>),
     Attribute(Option<NameTest>),
     NamespaceNode,
+    /// `element(N, T)` or `attribute(N, T)`: `test` with a type
+    /// annotation. Without schema awareness, elements are `xs:untyped`
+    /// and attributes `xs:untypedAtomic`, so `T` must be one of those
+    /// or a type they derive from.
+    Typed {
+        test: Box<NodeTest>,
+        type_name: QNameRef,
+    },
 }
 
 /// A single axis step with zero or more predicates.

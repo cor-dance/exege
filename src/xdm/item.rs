@@ -20,6 +20,7 @@
 //! - XPath 4.0 §2.4.3: Effective Boolean Value (`fn:boolean`).
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::any::Any;
@@ -304,6 +305,50 @@ impl Node {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct XdmMap {
     entries: Vec<(Atomic, Sequence)>,
+    /// Entry positions by [`key_hash`], so lookups do not scan every
+    /// entry. [`Atomic::same_key`] still decides equality.
+    index: BTreeMap<u64, Vec<usize>>,
+}
+
+/// A hash that agrees with [`Atomic::same_key`]: keys that are the
+/// same key hash alike. Numbers of every type hash by their `xs:double`
+/// value, so `1`, `1.0` and `1e0` meet; strings, untyped atomics and
+/// URIs hash by their text. Durations share one hash, and any other
+/// type one per type, which is correct but slower.
+fn key_hash(key: &Atomic) -> u64 {
+    // FNV-1a, which needs no `std`.
+    let fnv = |tag: u8, bytes: &[u8]| {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ u64::from(tag);
+        for &b in bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    };
+    match key {
+        Atomic::String(s) | Atomic::UntypedAtomic(s) | Atomic::AnyUri(s) => {
+            fnv(1, s.as_bytes())
+        }
+        Atomic::Boolean(b) => fnv(2, &[u8::from(*b)]),
+        Atomic::QName(q) => {
+            let q = q.as_name();
+            fnv(3, q.uri().as_bytes()) ^ fnv(4, q.local_name().as_bytes())
+        }
+        k if k.atomic_type().is_numeric() => {
+            let v = k.to_f64().unwrap_or(0.0);
+            let v = if v.is_nan() {
+                f64::NAN
+            } else if v == 0.0 {
+                0.0
+            } else {
+                v
+            };
+            fnv(5, &v.to_bits().to_le_bytes())
+        }
+        // Every duration subtype compares by value, so they share one
+        // hash, and so do the date and time types and the binaries.
+        Atomic::Duration(_) => fnv(6, &[]),
+        k => fnv(7, &[k.atomic_type() as u8]),
+    }
 }
 
 impl XdmMap {
@@ -314,7 +359,7 @@ impl XdmMap {
     /// assert!(XdmMap::new().is_empty());
     /// ```
     pub fn new() -> Self {
-        XdmMap { entries: Vec::new() }
+        XdmMap::default()
     }
 
     /// Returns the number of entries.
@@ -349,7 +394,7 @@ impl XdmMap {
     /// );
     /// ```
     pub fn get(&self, key: &Atomic) -> Option<&Sequence> {
-        self.entries.iter().find(|(k, _)| k.same_key(key)).map(|(_, v)| v)
+        self.position(key).map(|i| &self.entries[i].1)
     }
 
     /// Tests whether `key` is present using [`Atomic::same_key`].
@@ -360,7 +405,7 @@ impl XdmMap {
     /// assert!(m.contains_key(&Atomic::float(f32::NAN)));
     /// ```
     pub fn contains_key(&self, key: &Atomic) -> bool {
-        self.entries.iter().any(|(k, _)| k.same_key(key))
+        self.position(key).is_some()
     }
 
     /// Inserts or replaces the entry matching `key` in place.
@@ -377,13 +422,24 @@ impl XdmMap {
     /// );
     /// ```
     pub fn insert(&mut self, key: Atomic, value: Sequence) {
-        if let Some((_, slot)) =
-            self.entries.iter_mut().find(|(k, _)| k.same_key(&key))
-        {
-            *slot = value;
-        } else {
-            self.entries.push((key, value));
+        match self.position(&key) {
+            Some(i) => self.entries[i].1 = value,
+            None => {
+                self.index
+                    .entry(key_hash(&key))
+                    .or_default()
+                    .push(self.entries.len());
+                self.entries.push((key, value));
+            }
         }
+    }
+
+    fn position(&self, key: &Atomic) -> Option<usize> {
+        self.index
+            .get(&key_hash(key))?
+            .iter()
+            .copied()
+            .find(|&i| self.entries[i].0.same_key(key))
     }
 
     /// Returns a new map with `(key, value)` inserted or replaced.

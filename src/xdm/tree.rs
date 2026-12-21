@@ -32,13 +32,16 @@
 //!   `exi::Value`, or opt into [`AtomizationMode::Typed`] to expose
 //!   schema-informed EXI types directly.
 
+use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::{Cell, OnceCell};
 use core::cmp::Ordering;
 
 use exi::dom::{Document, NodeId, NodeKind};
+use exi::strings::GlobalStrings;
 use exi::{GlobalName, Name, Value};
 
 use crate::xdm::atomic::{Atomic, exi_value_to_f64};
@@ -1062,6 +1065,63 @@ impl<'g> DocEntry<'_, 'g> {
 #[derive(Clone, Default)]
 pub struct DocSet<'d, 'g> {
     docs: Vec<DocEntry<'d, 'g>>,
+    created: Rc<Created<'g>>,
+    strings: Option<&'g GlobalStrings>,
+}
+
+/// First [`DocId`] of documents made by [`DocSet::add_created`].
+const CREATED_BASE: u32 = 1 << 31;
+
+/// Size of the first chunk of [`Created`]; each next chunk doubles.
+const FIRST_CHUNK: usize = 8;
+
+/// Documents built during evaluation, such as by `fn:json-to-xml`.
+///
+/// Functions see the context by shared reference, so this store is
+/// shared by every clone of a [`DocSet`] and only ever grows. A
+/// document never moves once added, so references to it stay valid.
+/// Chunks of [`OnceCell`]s give that without `unsafe`.
+#[derive(Default)]
+struct Created<'g> {
+    len: Cell<usize>,
+    first: OnceCell<Box<Chunk<'g>>>,
+}
+
+struct Chunk<'g> {
+    docs: Vec<OnceCell<Document<'g>>>,
+    next: OnceCell<Box<Chunk<'g>>>,
+}
+
+impl<'g> Chunk<'g> {
+    fn new(size: usize) -> Box<Self> {
+        let docs = (0..size).map(|_| OnceCell::new()).collect();
+        Box::new(Chunk { docs, next: OnceCell::new() })
+    }
+}
+
+impl<'g> Created<'g> {
+    /// Returns the cell for `index`, adding chunks if `grow`.
+    fn cell(
+        &self,
+        mut index: usize,
+        grow: bool,
+    ) -> Option<&OnceCell<Document<'g>>> {
+        let mut size = FIRST_CHUNK;
+        let mut slot = &self.first;
+        loop {
+            let chunk = match slot.get() {
+                Some(chunk) => chunk,
+                None if grow => slot.get_or_init(|| Chunk::new(size)),
+                None => return None,
+            };
+            if index < size {
+                return chunk.docs.get(index);
+            }
+            index -= size;
+            size *= 2;
+            slot = &chunk.next;
+        }
+    }
 }
 
 impl<'d, 'g> DocSet<'d, 'g> {
@@ -1073,7 +1133,7 @@ impl<'d, 'g> DocSet<'d, 'g> {
     /// assert!(docs.get(DocId(0)).is_none());
     /// ```
     pub fn new() -> Self {
-        DocSet { docs: Vec::new() }
+        DocSet::default()
     }
 
     /// Creates a document set containing `doc` at `DocId(0)`.
@@ -1089,7 +1149,11 @@ impl<'d, 'g> DocSet<'d, 'g> {
     /// # Ok::<(), exi::Error>(())
     /// ```
     pub fn from_doc(doc: &'d Document<'g>) -> Self {
-        DocSet { docs: vec![DocEntry::Borrowed(doc)] }
+        DocSet {
+            docs: vec![DocEntry::Borrowed(doc)],
+            created: Rc::default(),
+            strings: Some(doc.strings()),
+        }
     }
 
     /// Adds a borrowed document and returns its assigned [`DocId`].
@@ -1107,6 +1171,7 @@ impl<'d, 'g> DocSet<'d, 'g> {
     /// # Ok::<(), exi::Error>(())
     /// ```
     pub fn add(&mut self, doc: &'d Document<'g>) -> DocId {
+        self.strings.get_or_insert(doc.strings());
         let id = DocId(self.docs.len() as u32);
         self.docs.push(DocEntry::Borrowed(doc));
         id
@@ -1130,6 +1195,7 @@ impl<'d, 'g> DocSet<'d, 'g> {
     /// # Ok::<(), exi::Error>(())
     /// ```
     pub fn add_owned(&mut self, doc: Document<'g>) -> DocId {
+        self.strings.get_or_insert(doc.strings());
         let id = DocId(self.docs.len() as u32);
         self.docs.push(DocEntry::Owned(Rc::new(doc)));
         id
@@ -1150,7 +1216,67 @@ impl<'d, 'g> DocSet<'d, 'g> {
     /// # Ok::<(), exi::Error>(())
     /// ```
     pub fn get_doc(&self, id: DocId) -> Option<&Document<'g>> {
-        self.docs.get(id.0 as usize).map(DocEntry::as_doc)
+        match id.0.checked_sub(CREATED_BASE) {
+            Some(index) => self.created.cell(index as usize, false)?.get(),
+            None => self.docs.get(id.0 as usize).map(DocEntry::as_doc),
+        }
+    }
+
+    /// Sets the string pool for documents built during evaluation.
+    /// Adding any document also sets it.
+    ///
+    /// ```
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::DocSet;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// assert!(DocSet::new().strings().is_none());
+    /// assert!(DocSet::new().with_strings(&strings).strings().is_some());
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn with_strings(mut self, strings: &'g GlobalStrings) -> Self {
+        self.strings = Some(strings);
+        self
+    }
+
+    /// Returns the string pool new documents are built in, if known.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::DocSet;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let doc = Document::new(&strings);
+    /// assert!(DocSet::from_doc(&doc).strings().is_some());
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn strings(&self) -> Option<&'g GlobalStrings> {
+        self.strings
+    }
+
+    /// Adds a document built during evaluation, such as the result of
+    /// `fn:json-to-xml`, and returns its [`DocId`].
+    ///
+    /// This takes `&self`: every clone of this set shares these
+    /// documents, so a function can return nodes to its caller.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::DocSet;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let docs = DocSet::new();
+    /// let copy = docs.clone();
+    /// let id = copy.add_created(Document::new(&strings));
+    /// assert!(docs.get_doc(id).is_some());
+    /// assert_ne!(copy.add_created(Document::new(&strings)), id);
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn add_created(&self, doc: Document<'g>) -> DocId {
+        let index = self.created.len.get();
+        self.created.len.set(index + 1);
+        let cell = self.created.cell(index, true).unwrap();
+        let _ = cell.set(doc);
+        DocId(CREATED_BASE + index as u32)
     }
 
     /// Returns a [`TreeView`] for `id`, or `None` if unknown.

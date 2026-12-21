@@ -27,14 +27,21 @@
 //!   and `xs:` constructors under `http://www.w3.org/2001/XMLSchema`.
 
 mod cast;
+mod collections;
 mod functions;
 mod ietf;
+mod jsonfn;
+#[cfg(feature = "std")]
+mod mathfn;
+mod nodefn;
 mod numeric;
 mod picture;
+mod rng;
 mod timezone;
 
 use alloc::boxed::Box;
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -74,7 +81,7 @@ const ARRAY_NS: &str = "http://www.w3.org/2005/xpath-functions/array";
 /// use exi::OwnedName;
 ///
 /// struct DoubleFn;
-/// impl HostFunctions for DoubleFn {
+/// impl HostFunctions<'_> for DoubleFn {
 ///     fn call(
 ///         &self,
 ///         name: &OwnedName,
@@ -95,15 +102,48 @@ const ARRAY_NS: &str = "http://www.w3.org/2005/xpath-functions/array";
 /// assert_eq!(seq.first().unwrap().as_atomic().unwrap().to_f64()?, 42.0);
 /// # Ok::<(), exege::Error>(())
 /// ```
-pub trait HostFunctions {
+pub trait HostFunctions<'g> {
     /// Attempts to evaluate `name(args)` in `ctx`. Return `None` to
     /// fall through to [`ErrorCode::Xpst0017`].
     fn call(
         &self,
         name: &OwnedName,
         args: &[Sequence],
-        ctx: &DynamicContext<'_, '_>,
+        ctx: &DynamicContext<'_, 'g>,
     ) -> Option<Result<Sequence>>;
+}
+
+/// Supplies text resources for `fn:unparsed-text` and `fn:json-doc`.
+///
+/// The core has no file system or network access, so hosts resolve
+/// URIs themselves, including relative ones.
+///
+/// ```
+/// use exege::xdm::{DocSet, Sequence};
+/// use exege::xpath::{parse, DynamicContext, TextResolver};
+/// use exege::{Error, ErrorCode, Result};
+/// use std::rc::Rc;
+///
+/// struct One;
+/// impl TextResolver for One {
+///     fn text(&self, uri: &str, _encoding: Option<&str>) -> Result<String> {
+///         match uri {
+///             "data.json" => Ok("[1, 2]".into()),
+///             _ => Err(Error::new(ErrorCode::Fout1170, "not found")),
+///         }
+///     }
+/// }
+///
+/// let ctx = DynamicContext::new(DocSet::new()).with_text_resolver(Rc::new(One));
+/// let seq = parse("json-doc('data.json')?2")?.evaluate(&ctx)?;
+/// assert_eq!(seq.first().unwrap().as_atomic().unwrap().to_xpath_string(), "2");
+/// # Ok::<(), exege::Error>(())
+/// ```
+pub trait TextResolver {
+    /// Returns the text at `uri`, decoded from `encoding` if given.
+    /// Fail with [`ErrorCode::Fout1170`] when there is none, and with
+    /// [`ErrorCode::Fout1190`] when it cannot be decoded.
+    fn text(&self, uri: &str, encoding: Option<&str>) -> Result<String>;
 }
 
 /// Static context for namespace resolution during XPath evaluation.
@@ -326,6 +366,7 @@ pub struct DynamicContext<'d, 'g> {
     max_call_depth: usize,
     max_sequence_len: usize,
     regex_groups: Vec<Option<Box<str>>>,
+    text: Option<Rc<dyn TextResolver + 'd>>,
 }
 
 impl<'d, 'g> DynamicContext<'d, 'g> {
@@ -355,6 +396,7 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
             max_sequence_len: DEFAULT_MAX_SEQUENCE_LEN,
             regex_groups: Vec::new(),
+            text: None,
         }
     }
 
@@ -391,6 +433,7 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
             max_sequence_len: DEFAULT_MAX_SEQUENCE_LEN,
             regex_groups: Vec::new(),
+            text: None,
         }
     }
 
@@ -557,6 +600,31 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
         self
     }
 
+    /// Sets the resolver for `fn:unparsed-text` and `fn:json-doc`.
+    /// Without one they raise [`ErrorCode::Fout1170`].
+    ///
+    /// ```
+    /// use exege::xdm::DocSet;
+    /// use exege::xpath::{parse, DynamicContext};
+    /// use exege::ErrorCode;
+    /// let ctx = DynamicContext::new(DocSet::new());
+    /// let err = parse("unparsed-text('a.txt')")?.evaluate(&ctx).unwrap_err();
+    /// assert_eq!(err.code(), ErrorCode::Fout1170);
+    /// # Ok::<(), exege::Error>(())
+    /// ```
+    pub fn with_text_resolver(
+        mut self,
+        resolver: Rc<dyn TextResolver + 'd>,
+    ) -> Self {
+        self.text = Some(resolver);
+        self
+    }
+
+    #[cfg_attr(not(feature = "xslt"), allow(dead_code))]
+    pub(crate) fn text_resolver(&self) -> Option<Rc<dyn TextResolver + 'd>> {
+        self.text.clone()
+    }
+
     /// Sets the maximum sequence length allowed for range expressions.
     ///
     /// ```
@@ -640,8 +708,21 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
         self.vars.clear();
     }
 
-    #[cfg_attr(not(feature = "xslt"), allow(dead_code))]
-    pub(crate) fn docs(&self) -> &DocSet<'d, 'g> {
+    /// Returns the documents this context can reach, including those
+    /// built during evaluation.
+    ///
+    /// ```
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::DocSet;
+    /// use exege::xpath::{parse, DynamicContext};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let ctx = DynamicContext::new(DocSet::new().with_strings(&strings));
+    /// let seq = parse("json-to-xml('[]')")?.evaluate(&ctx)?;
+    /// let node = seq.first().unwrap().as_node().unwrap();
+    /// assert!(ctx.docs().get_doc(node.doc_id()).is_some());
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    pub fn docs(&self) -> &DocSet<'d, 'g> {
         &self.docs
     }
 
@@ -796,7 +877,7 @@ impl Expr {
     /// use exi::OwnedName;
     ///
     /// struct Answer;
-    /// impl HostFunctions for Answer {
+    /// impl HostFunctions<'_> for Answer {
     ///     fn call(
     ///         &self,
     ///         name: &OwnedName,
@@ -816,19 +897,19 @@ impl Expr {
     /// assert_eq!(seq.first().unwrap().as_atomic(), Some(&Atomic::integer(42)));
     /// # Ok::<(), exege::Error>(())
     /// ```
-    pub fn evaluate_with_host(
+    pub fn evaluate_with_host<'g>(
         &self,
-        ctx: &DynamicContext<'_, '_>,
-        host: &dyn HostFunctions,
+        ctx: &DynamicContext<'_, 'g>,
+        host: &dyn HostFunctions<'g>,
     ) -> Result<Sequence> {
         eval_expr(self, ctx, Some(host))
     }
 }
 
-fn eval_expr(
+fn eval_expr<'g>(
     expr: &Expr,
-    ctx: &DynamicContext<'_, '_>,
-    host: Option<&dyn HostFunctions>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
     match expr {
         Expr::Literal(a) => Ok(Sequence::from(a.clone())),
@@ -1071,11 +1152,11 @@ fn item_function_arity(item: &Item) -> Result<usize> {
     }
 }
 
-fn eval_call_item(
+fn eval_call_item<'g>(
     callee: &Item,
     args: &[Sequence],
-    ctx: &DynamicContext<'_, '_>,
-    host: Option<&dyn HostFunctions>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
     let call_ctx = ctx.enter_call()?;
     match callee {
@@ -1377,11 +1458,11 @@ fn matches_atomic_type(atom: &Atomic, uri: &str, local: &str) -> bool {
     }
 }
 
-fn eval_lookup(
+fn eval_lookup<'g>(
     seq: &Sequence,
     key: &LookupKey,
-    ctx: &DynamicContext<'_, '_>,
-    host: Option<&dyn HostFunctions>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
     let mut out = Sequence::empty();
     for item in seq.iter() {
@@ -1455,11 +1536,11 @@ fn array_get_1based(arr: &XdmArray, index: i64) -> Result<Sequence> {
     Ok(arr.get((index - 1) as usize).cloned().unwrap_or_default())
 }
 
-fn eval_for(
+fn eval_for<'g>(
     bindings: &[(QNameRef, Expr)],
     body: &Expr,
-    ctx: &DynamicContext<'_, '_>,
-    host: Option<&dyn HostFunctions>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
     if bindings.is_empty() {
         return eval_expr(body, ctx, host);
@@ -1476,12 +1557,12 @@ fn eval_for(
     Ok(out)
 }
 
-fn eval_quantified(
+fn eval_quantified<'g>(
     every: bool,
     bindings: &[(QNameRef, Expr)],
     satisfies: &Expr,
-    ctx: &DynamicContext<'_, '_>,
-    host: Option<&dyn HostFunctions>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<bool> {
     if bindings.is_empty() {
         return eval_expr(satisfies, ctx, host)?.effective_boolean_value();
@@ -1504,11 +1585,11 @@ fn eval_quantified(
     Ok(every)
 }
 
-fn eval_path(
+fn eval_path<'g>(
     base: &Expr,
     step: &Expr,
-    ctx: &DynamicContext<'_, '_>,
-    host: Option<&dyn HostFunctions>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
     let base_seq = eval_expr(base, ctx, host)?;
     let len = base_seq.len();
@@ -1552,10 +1633,10 @@ fn eval_path(
     }
 }
 
-fn eval_step(
+fn eval_step<'g>(
     step: &Step,
-    ctx: &DynamicContext<'_, '_>,
-    host: Option<&dyn HostFunctions>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
     let node = ctx.require_context_node()?;
     let view = ctx.view(node.doc_id())?;
@@ -1589,12 +1670,12 @@ fn eval_step(
     }
 }
 
-fn apply_predicates(
+fn apply_predicates<'g>(
     mut seq: Sequence,
     predicates: &[Expr],
     _reverse: bool,
-    ctx: &DynamicContext<'_, '_>,
-    host: Option<&dyn HostFunctions>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
     for pred in predicates {
         let size = seq.len();
@@ -1757,6 +1838,26 @@ pub(crate) fn match_node_test(
                 }),
             }
         }
+        NodeTest::Typed { test, type_name } => {
+            let Ok(t) = sc.resolve_element_name(type_name) else {
+                return false;
+            };
+            let t = t.as_name();
+            let element = matches!(**test, NodeTest::Element(_));
+            let fits = t.uri() == XS_NS
+                && if element {
+                    matches!(t.local_name(), "untyped" | "anyType")
+                } else {
+                    matches!(
+                        t.local_name(),
+                        "untypedAtomic"
+                            | "anyAtomicType"
+                            | "anySimpleType"
+                            | "anyType"
+                    )
+                };
+            fits && match_node_test(axis, test, node, view, sc)
+        }
         NodeTest::Element(name_test) => {
             let Node::Dom { id, .. } = node else {
                 return false;
@@ -1859,12 +1960,12 @@ fn sort_and_dedup_nodes(nodes: &mut Vec<Node>, ctx: &DynamicContext<'_, '_>) {
     nodes.dedup();
 }
 
-fn eval_binary(
+fn eval_binary<'g>(
     op: BinaryOp,
     left: &Expr,
     right: &Expr,
-    ctx: &DynamicContext<'_, '_>,
-    host: Option<&dyn HostFunctions>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
     match op {
         BinaryOp::Or => {
@@ -1979,12 +2080,12 @@ fn eval_binary(
     }
 }
 
-fn eval_arith(
+fn eval_arith<'g>(
     op: BinaryOp,
     left: &Expr,
     right: &Expr,
-    ctx: &DynamicContext<'_, '_>,
-    host: Option<&dyn HostFunctions>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
     let l = eval_expr(left, ctx, host)?;
     let r = eval_expr(right, ctx, host)?;
@@ -2045,12 +2146,12 @@ fn eval_arith(
     numeric::arith(op, &la, &ra).map(Sequence::from)
 }
 
-fn eval_general_cmp(
+fn eval_general_cmp<'g>(
     op: BinaryOp,
     left: &Expr,
     right: &Expr,
-    ctx: &DynamicContext<'_, '_>,
-    host: Option<&dyn HostFunctions>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
     let l = ctx
         .docs
@@ -2068,12 +2169,12 @@ fn eval_general_cmp(
     Ok(Sequence::from(Atomic::boolean(false)))
 }
 
-fn eval_value_cmp(
+fn eval_value_cmp<'g>(
     op: BinaryOp,
     left: &Expr,
     right: &Expr,
-    ctx: &DynamicContext<'_, '_>,
-    host: Option<&dyn HostFunctions>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
     let l = eval_expr(left, ctx, host)?;
     let r = eval_expr(right, ctx, host)?;
@@ -2323,11 +2424,11 @@ fn extract_nodes(seq: &Sequence) -> Result<Vec<Node>> {
     Ok(out)
 }
 
-fn eval_call(
+fn eval_call<'g>(
     name: &QNameRef,
     args: &[Expr],
-    ctx: &DynamicContext<'_, '_>,
-    host: Option<&dyn HostFunctions>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
     let qn = ctx.static_ctx.resolve_function_name(name)?;
     let mut vals = Vec::with_capacity(args.len());
@@ -2337,11 +2438,11 @@ fn eval_call(
     eval_resolved_call(&qn, &vals, ctx, host)
 }
 
-fn eval_resolved_call(
+fn eval_resolved_call<'g>(
     qn: &OwnedName,
     vals: &[Sequence],
-    ctx: &DynamicContext<'_, '_>,
-    host: Option<&dyn HostFunctions>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
     let uri = qn.as_name().uri();
     let local = qn.as_name().local_name();
@@ -2355,6 +2456,13 @@ fn eval_resolved_call(
     if uri == ARRAY_NS {
         return eval_array_fn(local, vals, ctx, host);
     }
+    #[cfg(feature = "std")]
+    if uri == mathfn::MATH_NS {
+        return mathfn::call(local, vals, ctx);
+    }
+    if uri == rng::INTERNAL_NS {
+        return rng::internal_call(local, vals, ctx);
+    }
     if uri != FN_NS {
         if let Some(res) = host.and_then(|h| h.call(qn, vals, ctx)) {
             return res;
@@ -2365,6 +2473,15 @@ fn eval_resolved_call(
         ));
     }
 
+    if let Some(res) = jsonfn::call(local, vals, ctx, host) {
+        return res;
+    }
+    if let Some(res) = nodefn::call(local, vals, ctx) {
+        return res;
+    }
+    if local == "random-number-generator" && vals.len() <= 1 {
+        return rng::call(vals, ctx);
+    }
     match (local, vals) {
         ("position" | "last", []) if ctx.position == 0 => {
             Err(Error::new(ErrorCode::Xpdy0002, "focus is absent"))
@@ -2390,7 +2507,28 @@ fn eval_resolved_call(
             Ok(Sequence::from(Atomic::integer(ctx.position as i64)))
         }
         ("last", []) => Ok(Sequence::from(Atomic::integer(ctx.size as i64))),
-        ("error", []) => Err(Error::new(ErrorCode::Foer0000, "fn:error()")),
+        ("error", [] | [_] | [_, _] | [_, _, _]) => {
+            // F&O 4.0 §3.1.1: an absent code means FOER0000.
+            let detail = match vals.get(1) {
+                Some(d) if !d.is_empty() => {
+                    single_atomic(d, ctx)?.to_xpath_string()
+                }
+                _ => String::from("fn:error()"),
+            };
+            match vals.first().filter(|c| !c.is_empty()) {
+                None => Err(Error::new(ErrorCode::Foer0000, detail)),
+                Some(code) => match single_atomic(code, ctx)? {
+                    Atomic::QName(q) => {
+                        let q = q.as_name();
+                        Err(Error::named(q.uri(), q.local_name(), detail))
+                    }
+                    _ => Err(Error::new(
+                        ErrorCode::Xpty0004,
+                        "fn:error code must be an xs:QName",
+                    )),
+                },
+            }
+        }
         ("trace", [input] | [input, _]) => {
             if let Some(label) = vals.get(1) {
                 if !matches!(
@@ -3082,13 +3220,6 @@ fn eval_resolved_call(
             };
             Ok(Sequence::from(Atomic::string(s)))
         }
-        ("parse-json", [arg]) => {
-            if arg.is_empty() {
-                return Ok(Sequence::empty());
-            }
-            let s = single_atomic(arg, ctx)?.to_xpath_string();
-            crate::xpath::json::parse_json(&s)
-        }
         ("parse-ietf-date", [arg]) => ietf::parse_date(arg, ctx),
         ("dateTime", [date, time]) => timezone::combine(date, time, ctx),
         ("implicit-timezone", []) => timezone::offset(0),
@@ -3187,11 +3318,11 @@ fn single_item(seq: &Sequence) -> Result<&Item> {
     Ok(seq.first().unwrap())
 }
 
-fn eval_map_fn(
+fn eval_map_fn<'g>(
     local: &str,
     vals: &[Sequence],
-    ctx: &DynamicContext<'_, '_>,
-    host: Option<&dyn HostFunctions>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
     match (local, vals) {
         ("size", [m]) => {
@@ -3289,18 +3420,20 @@ fn eval_map_fn(
                 })
                 .collect())
         }
-        _ => Err(Error::new(
-            ErrorCode::Xpst0017,
-            format!("unknown function map:{local}/{}", vals.len()),
-        )),
+        _ => collections::map_call(local, vals, ctx).unwrap_or_else(|| {
+            Err(Error::new(
+                ErrorCode::Xpst0017,
+                format!("unknown function map:{local}/{}", vals.len()),
+            ))
+        }),
     }
 }
 
-fn eval_array_fn(
+fn eval_array_fn<'g>(
     local: &str,
     vals: &[Sequence],
-    ctx: &DynamicContext<'_, '_>,
-    host: Option<&dyn HostFunctions>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
     match (local, vals) {
         ("size", [a]) => {
@@ -3415,18 +3548,22 @@ fn eval_array_fn(
                 })
                 .collect())
         }
-        _ => Err(Error::new(
-            ErrorCode::Xpst0017,
-            format!("unknown function array:{local}/{}", vals.len()),
-        )),
+        _ => collections::array_call(local, vals, ctx, host).unwrap_or_else(
+            || {
+                Err(Error::new(
+                    ErrorCode::Xpst0017,
+                    format!("unknown function array:{local}/{}", vals.len()),
+                ))
+            },
+        ),
     }
 }
 
-fn sort_with_keys(
+fn sort_with_keys<'g>(
     items: &mut [Item],
     key_fn: Option<&Item>,
-    ctx: &DynamicContext<'_, '_>,
-    host: Option<&dyn HostFunctions>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<()> {
     let mut keyed: Vec<(Vec<Atomic>, Item)> = Vec::with_capacity(items.len());
     for it in items.iter() {
@@ -3446,11 +3583,11 @@ fn sort_with_keys(
     Ok(())
 }
 
-fn sort_seqs_with_keys(
+fn sort_seqs_with_keys<'g>(
     members: &mut [Sequence],
     key_fn: Option<&Item>,
-    ctx: &DynamicContext<'_, '_>,
-    host: Option<&dyn HostFunctions>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<()> {
     let mut keyed: Vec<(Vec<Atomic>, Sequence)> =
         Vec::with_capacity(members.len());

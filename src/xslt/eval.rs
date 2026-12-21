@@ -17,6 +17,7 @@
 
 use alloc::boxed::Box;
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -31,6 +32,7 @@ use crate::xdm::{
 };
 use crate::xpath::{
     DynamicContext, Expr, HostFunctions, NameTest, QNameRef, StaticContext,
+    TextResolver,
 };
 use crate::xslt::compile::{
     DocumentResolver, GroupSpec, Instruction, ModeName, NumberLevel,
@@ -57,6 +59,7 @@ const DEFAULT_MAX_SEQUENCE_LEN: usize = 1_000_000;
 /// ```
 #[derive(Clone, Debug)]
 pub struct TransformOptions {
+    text: Option<TextSource>,
     params: Vec<(OwnedName, Sequence)>,
     initial_mode: Option<OwnedName>,
     initial_template: Option<OwnedName>,
@@ -70,6 +73,7 @@ pub struct TransformOptions {
 impl Default for TransformOptions {
     fn default() -> Self {
         TransformOptions {
+            text: None,
             params: Vec::new(),
             initial_mode: None,
             initial_template: None,
@@ -82,7 +86,51 @@ impl Default for TransformOptions {
     }
 }
 
+/// The resolver for `fn:unparsed-text` and `fn:json-doc`.
+#[derive(Clone)]
+struct TextSource(Rc<dyn TextResolver>);
+
+impl core::fmt::Debug for TextSource {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("TextResolver")
+    }
+}
+
 impl TransformOptions {
+    /// Sets the resolver for `fn:unparsed-text` and `fn:json-doc`.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xpath::TextResolver;
+    /// use exege::xslt::{Stylesheet, TransformOptions};
+    /// use std::rc::Rc;
+    ///
+    /// struct Fixed;
+    /// impl TextResolver for Fixed {
+    ///     fn text(&self, _: &str, _: Option<&str>) -> exege::Result<String> {
+    ///         Ok(r#"{"n": 3}"#.into())
+    ///     }
+    /// }
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    ///   <xsl:template match="/"><n><xsl:value-of select="json-doc('n.json')?n"/></n></xsl:template>
+    /// </xsl:stylesheet>"#;
+    /// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+    /// let opts = TransformOptions::new().with_text_resolver(Rc::new(Fixed));
+    /// let src = Document::parse_xml(&strings, b"<r/>")?;
+    /// let out = sheet.transform_with(&src, &opts)?;
+    /// assert_eq!(out.to_xml()?, "<n>3</n>");
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    pub fn with_text_resolver(
+        mut self,
+        resolver: Rc<dyn TextResolver>,
+    ) -> Self {
+        self.text = Some(TextSource(resolver));
+        self
+    }
+
     /// Creates default transform options (`Untyped` atomization,
     /// default mode, no stylesheet parameters).
     ///
@@ -436,6 +484,9 @@ impl Stylesheet {
         .with_atomization(opts.atomization)
         .with_max_call_depth(opts.max_depth)
         .with_max_sequence_len(opts.max_sequence_len);
+        if let Some(TextSource(text)) = &opts.text {
+            base_ctx = base_ctx.with_text_resolver(text.clone());
+        }
         let mut ext_docs: Vec<(Box<str>, DocId)> = Vec::new();
         if let Some(res) = doc_resolver {
             for (uri, doc) in res.preloaded() {
@@ -595,12 +646,12 @@ struct XsltHost<'s, 'd, 'g> {
     max_sequence_len: usize,
 }
 
-impl HostFunctions for XsltHost<'_, '_, '_> {
+impl<'g> HostFunctions<'g> for XsltHost<'_, '_, 'g> {
     fn call(
         &self,
         name: &OwnedName,
         args: &[Sequence],
-        ctx: &DynamicContext<'_, '_>,
+        ctx: &DynamicContext<'_, 'g>,
     ) -> Option<Result<Sequence>> {
         // `fn:key($name, $values)`
         if name.as_name().is(FN_NS, "key") && args.len() == 2 {
@@ -725,7 +776,7 @@ impl<'s, 'd, 'g> XsltHost<'s, 'd, 'g> {
         &self,
         func: &crate::xslt::compile::FunctionDecl,
         args: &[Sequence],
-        caller: &DynamicContext<'_, '_>,
+        caller: &DynamicContext<'_, 'g>,
     ) -> Result<Sequence> {
         let next_depth = caller.call_depth().saturating_add(1);
         if next_depth > self.max_depth {
@@ -740,6 +791,9 @@ impl<'s, 'd, 'g> XsltHost<'s, 'd, 'g> {
             .with_max_call_depth(self.max_depth)
             .with_max_sequence_len(self.max_sequence_len)
             .with_call_depth(next_depth);
+        if let Some(text) = caller.text_resolver() {
+            fctx = fctx.with_text_resolver(text);
+        }
         for (k, v) in self.globals {
             fctx.bind_var(k.clone(), v.clone());
         }
@@ -2826,8 +2880,10 @@ fn eval_var_value<'d, 'g>(
                     &[],
                     &mut tmp_builder,
                 )?;
-                let doc_id = ctx.docs_mut().add_owned(tmp_doc);
-                let root = ctx.docs().get_doc(doc_id).unwrap().document_node();
+                // Shared by every clone of the context, so the tree
+                // outlives a function call that made it.
+                let root = tmp_doc.document_node();
+                let doc_id = ctx.docs().add_created(tmp_doc);
                 return Ok(Sequence::one(Item::Node(Node::dom(doc_id, root))));
             }
             let mut engine = Engine {
@@ -2846,12 +2902,12 @@ fn eval_var_value<'d, 'g>(
 
 type GroupEntry = (Option<Atomic>, Vec<Item>);
 
-fn compute_groups(
+fn compute_groups<'g>(
     items: &[Item],
     spec: &GroupSpec,
-    ctx: &DynamicContext<'_, '_>,
+    ctx: &DynamicContext<'_, 'g>,
     source: &Document<'_>,
-    host: &XsltHost<'_, '_, '_>,
+    host: &XsltHost<'_, '_, 'g>,
 ) -> Result<Vec<GroupEntry>> {
     let size = items.len();
     let docs = DocSet::from_doc(source);
@@ -2949,11 +3005,11 @@ fn compute_groups(
     Ok(groups)
 }
 
-fn sort_groups(
+fn sort_groups<'g>(
     groups: &mut [GroupEntry],
     sorts: &[SortKey],
-    ctx: &DynamicContext<'_, '_>,
-    host: &XsltHost<'_, '_, '_>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: &XsltHost<'_, '_, 'g>,
 ) -> Result<()> {
     if sorts.is_empty() || groups.len() <= 1 {
         return Ok(());
@@ -2996,13 +3052,13 @@ fn sort_groups(
     Ok(())
 }
 
-fn compute_numbers(
+fn compute_numbers<'g>(
     value: Option<&Expr>,
     count: Option<&Pattern>,
     from: Option<&Pattern>,
     level: NumberLevel,
-    ctx: &DynamicContext<'_, '_>,
-    host: &XsltHost<'_, '_, '_>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: &XsltHost<'_, '_, 'g>,
 ) -> Result<Vec<u64>> {
     if let Some(vexpr) = value {
         let seq = vexpr.evaluate_with_host(ctx, host)?;
@@ -3256,11 +3312,11 @@ fn join_seq(
 type SortKeyValue = (Option<f64>, String);
 type SortEntry = (Vec<SortKeyValue>, Item);
 
-fn sort_items(
+fn sort_items<'g>(
     items: &mut [Item],
     sorts: &[SortKey],
-    ctx: &DynamicContext<'_, '_>,
-    host: &XsltHost<'_, '_, '_>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: &XsltHost<'_, '_, 'g>,
 ) -> Result<()> {
     if sorts.is_empty() || items.len() <= 1 {
         return Ok(());
