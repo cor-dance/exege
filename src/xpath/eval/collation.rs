@@ -111,6 +111,17 @@ fn unsupported(uri: &str) -> Error {
     Error::new(ErrorCode::Foch0002, format!("unsupported collation {uri}"))
 }
 
+/// True for a call that leaves out its last argument, a collation.
+pub(super) fn takes_default(local: &str, n: usize) -> bool {
+    match local {
+        "contains" | "starts-with" | "ends-with" | "substring-before"
+        | "substring-after" | "compare" | "deep-equal" | "index-of"
+        | "contains-token" => n == 2,
+        "distinct-values" | "min" | "max" | "sort" | "collation-key" => n == 1,
+        _ => false,
+    }
+}
+
 pub(super) fn resolve_arg(
     arg: &Sequence,
     ctx: &DynamicContext<'_, '_>,

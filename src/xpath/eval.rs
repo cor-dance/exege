@@ -28,7 +28,6 @@
 
 mod analyze;
 mod cast;
-#[cfg(feature = "xslt")]
 pub(crate) use cast::ncname;
 mod collation;
 mod collections;
@@ -41,16 +40,19 @@ mod nodefn;
 mod numeric;
 mod picture;
 mod rng;
-mod serialize;
+mod scope;
+pub(crate) mod serialize;
 mod signatures;
 mod timezone;
 #[cfg(feature = "xslt")]
 pub(crate) mod transform;
 mod uri;
-#[cfg(feature = "xslt")]
+#[cfg(any(feature = "xslt", feature = "xquery"))]
 pub(crate) use functions::available as function_available;
 #[cfg(feature = "xslt")]
-pub(crate) use uri::{base_uri, resolve_ref};
+pub(crate) use uri::base_uri;
+#[cfg(any(feature = "xslt", feature = "xquery"))]
+pub(crate) use uri::resolve_ref;
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -126,6 +128,23 @@ pub trait HostFunctions<'g> {
         args: &[Sequence],
         ctx: &DynamicContext<'_, 'g>,
     ) -> Option<Result<Sequence>>;
+
+    /// The value of a variable that `ctx` does not bind, such as a
+    /// global that is evaluated on first use. The default has none.
+    fn variable(
+        &self,
+        _name: &OwnedName,
+        _ctx: &DynamicContext<'_, 'g>,
+    ) -> Option<Result<Sequence>> {
+        None
+    }
+
+    /// The function item for a function of the host's own. Without one
+    /// (the default), a reference is resolved by [`Self::call`] when
+    /// it is invoked.
+    fn function(&self, _name: &OwnedName, _arity: usize) -> Option<Item> {
+        None
+    }
 }
 
 /// Supplies text resources for `fn:unparsed-text` and `fn:json-doc`.
@@ -177,8 +196,13 @@ pub trait TextResolver {
 #[derive(Clone, Debug)]
 pub struct StaticContext {
     xpath31: bool,
-    namespaces: Vec<(Box<str>, Box<str>)>,
-    default_element_ns: Box<str>,
+    /// Shared, like the formats below.
+    namespaces: Rc<Vec<(Box<str>, Box<str>)>>,
+    default_element_ns: Rc<str>,
+    default_collation: Option<Rc<str>>,
+    /// Variables a query may use without declaring them.
+    #[cfg(feature = "xquery")]
+    pub(crate) variables: Rc<Vec<OwnedName>>,
     /// Shared, because the evaluator clones static contexts often.
     decimal_formats: Rc<Vec<(Option<OwnedName>, DecimalFormat)>>,
     base_uri: Option<Rc<str>>,
@@ -200,7 +224,7 @@ impl StaticContext {
     /// ```
     pub fn new() -> Self {
         StaticContext {
-            namespaces: vec![
+            namespaces: Rc::new(vec![
                 ("xml".into(), XML_NS.into()),
                 ("xs".into(), XS_NS.into()),
                 ("fn".into(), FN_NS.into()),
@@ -208,7 +232,10 @@ impl StaticContext {
                 ("array".into(), ARRAY_NS.into()),
                 #[cfg(feature = "std")]
                 ("math".into(), mathfn::MATH_NS.into()),
-            ],
+            ]),
+            default_collation: None,
+            #[cfg(feature = "xquery")]
+            variables: Rc::default(),
             default_element_ns: "".into(),
             decimal_formats: Rc::new(vec![(None, DecimalFormat::new())]),
             xpath31: false,
@@ -226,13 +253,78 @@ impl StaticContext {
     /// assert_eq!(sc.namespace_uri("p"), Some("urn:p"));
     /// ```
     pub fn bind_namespace(&mut self, prefix: &str, uri: &str) {
-        if let Some((_, slot)) =
-            self.namespaces.iter_mut().find(|(p, _)| p.as_ref() == prefix)
-        {
-            *slot = uri.into();
-        } else {
-            self.namespaces.push((prefix.into(), uri.into()));
+        let list = Rc::make_mut(&mut self.namespaces);
+        match list.iter_mut().find(|(p, _)| p.as_ref() == prefix) {
+            Some((_, slot)) => *slot = uri.into(),
+            None => list.push((prefix.into(), uri.into())),
         }
+    }
+
+    /// Removes the binding of `prefix`.
+    #[cfg(feature = "xquery")]
+    pub(crate) fn unbind_namespace(&mut self, prefix: &str) {
+        Rc::make_mut(&mut self.namespaces)
+            .retain(|(p, _)| p.as_ref() != prefix);
+    }
+
+    /// Lets an XQuery query use the variable `name` without declaring
+    /// it. The dynamic context supplies its value.
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, DocSet, Sequence};
+    /// use exege::xpath::{DynamicContext, StaticContext};
+    /// use exege::xquery::Query;
+    /// use exi::OwnedName;
+    /// let mut sc = StaticContext::new();
+    /// sc.declare_variable(OwnedName::new("", "n"));
+    /// let q = Query::compile_with("$n + 1", &sc, None)?;
+    /// let mut ctx = DynamicContext::new(DocSet::new());
+    /// ctx.bind_var(OwnedName::new("", "n"), Sequence::from(Atomic::integer(1)));
+    /// let v = q.evaluate_in(&ctx)?;
+    /// assert_eq!(v.first().unwrap().as_atomic(), Some(&Atomic::integer(2)));
+    /// # Ok::<(), exege::Error>(())
+    /// ```
+    #[cfg(feature = "xquery")]
+    pub fn declare_variable(&mut self, name: OwnedName) {
+        Rc::make_mut(&mut self.variables).push(name);
+    }
+
+    #[cfg(feature = "xquery")]
+    pub(crate) fn is_xpath31(&self) -> bool {
+        self.xpath31
+    }
+
+    /// Sets the collation that string functions and comparisons use
+    /// when a call names none. A collation this crate does not
+    /// support fails.
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, DocSet};
+    /// use exege::xpath::{parse, DynamicContext, StaticContext};
+    /// let mut sc = StaticContext::new();
+    /// sc.set_default_collation(
+    ///     "http://www.w3.org/2005/xpath-functions/collation/html-ascii-case-insensitive",
+    /// )?;
+    /// let ctx = DynamicContext::new(DocSet::new()).with_static(sc);
+    /// let same = parse("'A' eq 'a'")?.evaluate(&ctx)?;
+    /// assert_eq!(same.first().unwrap().as_atomic(), Some(&Atomic::boolean(true)));
+    /// # Ok::<(), exege::Error>(())
+    /// ```
+    pub fn set_default_collation(&mut self, uri: &str) -> Result<()> {
+        collation::Collation::resolve(uri)?;
+        self.default_collation =
+            (uri != collation::CODEPOINT).then(|| uri.into());
+        Ok(())
+    }
+
+    /// Returns the default collation's URI.
+    ///
+    /// ```
+    /// use exege::xpath::StaticContext;
+    /// assert!(StaticContext::new().default_collation().ends_with("/codepoint"));
+    /// ```
+    pub fn default_collation(&self) -> &str {
+        self.default_collation.as_deref().unwrap_or(collation::CODEPOINT)
     }
 
     /// Returns the URI bound to `prefix`, if any.
@@ -495,7 +587,7 @@ pub struct DynamicContext<'d, 'g> {
     current_grouping_key: Option<Atomic>,
     position: usize,
     size: usize,
-    vars: Vec<(OwnedName, Sequence)>,
+    vars: scope::Vars,
     static_ctx: StaticContext,
     atomization: AtomizationMode,
     call_depth: usize,
@@ -504,6 +596,13 @@ pub struct DynamicContext<'d, 'g> {
     regex_groups: Rc<[Option<Capture>]>,
     environment: Option<Rc<BTreeMap<String, String>>>,
     text: Option<Rc<dyn TextResolver + 'd>>,
+    collections: Rc<Vec<(Option<Box<str>>, Sequence)>>,
+    /// The third argument of the last `fn:error` call, which
+    /// `catch` binds to `$err:value`.
+    #[cfg(feature = "xquery")]
+    error_value: Rc<core::cell::RefCell<Sequence>>,
+    #[cfg(feature = "xquery")]
+    modules: Option<Rc<dyn crate::xquery::ModuleResolver + 'd>>,
 }
 
 impl<'d, 'g> DynamicContext<'d, 'g> {
@@ -530,7 +629,7 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
             current_grouping_key: None,
             position: 0,
             size: 0,
-            vars: Vec::new(),
+            vars: scope::Vars::default(),
             static_ctx: StaticContext::new(),
             atomization: AtomizationMode::Untyped,
             call_depth: 0,
@@ -539,6 +638,11 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
             regex_groups: Rc::default(),
             environment: None,
             text: None,
+            collections: Rc::default(),
+            #[cfg(feature = "xquery")]
+            error_value: Rc::default(),
+            #[cfg(feature = "xquery")]
+            modules: None,
         }
     }
 
@@ -572,7 +676,7 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
             current_grouping_key: None,
             position: 1,
             size: 1,
-            vars: Vec::new(),
+            vars: scope::Vars::default(),
             static_ctx: StaticContext::new(),
             atomization: AtomizationMode::Untyped,
             call_depth: 0,
@@ -581,6 +685,11 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
             regex_groups: Rc::default(),
             environment: None,
             text: None,
+            collections: Rc::default(),
+            #[cfg(feature = "xquery")]
+            error_value: Rc::default(),
+            #[cfg(feature = "xquery")]
+            modules: None,
         }
     }
 
@@ -726,13 +835,7 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
     /// # Ok::<(), exege::Error>(())
     /// ```
     pub fn bind_var(&mut self, name: OwnedName, value: Sequence) {
-        if let Some((_, slot)) =
-            self.vars.iter_mut().find(|(k, _)| k.as_name() == name.as_name())
-        {
-            *slot = value;
-        } else {
-            self.vars.push((name, value));
-        }
+        self.vars.bind(name, value);
     }
 
     /// Returns the current context item, if any.
@@ -815,6 +918,72 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
     #[cfg_attr(not(feature = "xslt"), allow(dead_code))]
     pub(crate) fn text_resolver(&self) -> Option<Rc<dyn TextResolver + 'd>> {
         self.text.clone()
+    }
+
+    /// Makes `items` available to `fn:collection` at `uri`, or as the
+    /// default collection when `uri` is `None`.
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, DocSet, Sequence};
+    /// use exege::xpath::{parse, DynamicContext};
+    /// let ctx = DynamicContext::new(DocSet::new())
+    ///     .with_collection(Some("urn:c"), Sequence::from(Atomic::integer(1)));
+    /// assert_eq!(parse("collection('urn:c')")?.evaluate(&ctx)?.len(), 1);
+    /// # Ok::<(), exege::Error>(())
+    /// ```
+    pub fn with_collection(
+        mut self,
+        uri: Option<&str>,
+        items: Sequence,
+    ) -> Self {
+        Rc::make_mut(&mut self.collections).push((uri.map(Into::into), items));
+        self
+    }
+
+    /// Sets the resolver `fn:load-xquery-module` finds modules with.
+    ///
+    /// ```
+    /// use exege::xdm::DocSet;
+    /// use exege::xpath::{parse, DynamicContext};
+    /// use std::rc::Rc;
+    /// let modules = vec![(
+    ///     "urn:m".to_string(),
+    ///     "module namespace m = 'urn:m'; declare variable $m:v := 7;".to_string(),
+    /// )];
+    /// let ctx = DynamicContext::new(DocSet::new())
+    ///     .with_module_resolver(Rc::new(modules));
+    /// let v = parse("load-xquery-module('urn:m')?variables?*")?.evaluate(&ctx)?;
+    /// assert_eq!(v.first().unwrap().as_atomic().unwrap().to_xpath_string(), "7");
+    /// # Ok::<(), exege::Error>(())
+    /// ```
+    #[cfg(feature = "xquery")]
+    pub fn with_module_resolver(
+        mut self,
+        resolver: Rc<dyn crate::xquery::ModuleResolver + 'd>,
+    ) -> Self {
+        self.modules = Some(resolver);
+        self
+    }
+
+    #[cfg(feature = "xquery")]
+    pub(crate) fn module_resolver(
+        &self,
+    ) -> Option<Rc<dyn crate::xquery::ModuleResolver + 'd>> {
+        self.modules.clone()
+    }
+
+    fn find_collection(&self, uri: Option<&str>) -> Option<&Sequence> {
+        let absolute = uri.and_then(|u| {
+            uri::resolve_ref(u, self.static_ctx.base_uri()).ok()
+        });
+        self.collections
+            .iter()
+            .find(|(u, _)| {
+                u.as_deref() == uri
+                    || (absolute.is_some()
+                        && u.as_deref() == absolute.as_deref())
+            })
+            .map(|(_, items)| items)
     }
 
     /// Sets the maximum sequence length allowed for range expressions.
@@ -996,20 +1165,35 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
         c
     }
 
+    #[cfg(feature = "xquery")]
+    pub(crate) fn var(&self, name: &OwnedName) -> Option<Sequence> {
+        self.vars.get(name).cloned()
+    }
+
+    #[cfg(feature = "xquery")]
+    pub(crate) fn with_static_rc(
+        mut self,
+        static_ctx: &Rc<StaticContext>,
+    ) -> Self {
+        self.static_ctx = static_ctx.as_ref().clone();
+        self
+    }
+
+    #[cfg(feature = "xquery")]
+    pub(crate) fn take_error_value(&self) -> Sequence {
+        self.error_value.take()
+    }
+
     fn lookup_var(&self, name: &OwnedName) -> Result<Sequence> {
-        self.vars
-            .iter()
-            .find(|(k, _)| k.as_name() == name.as_name())
-            .map(|(_, v)| v.clone())
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Xpst0008,
-                    format!(
-                        "undeclared variable ${}",
-                        name.as_name().local_name()
-                    ),
-                )
-            })
+        self.vars.get(name).cloned().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Xpst0008,
+                format!(
+                    "undeclared variable ${}",
+                    name.as_name().local_name()
+                ),
+            )
+        })
     }
 
     fn require_context_item(&self) -> Result<&Item> {
@@ -1050,7 +1234,7 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
         }
     }
 
-    #[cfg(any(feature = "xslt", feature = "xquery"))]
+    #[cfg(feature = "xslt")]
     pub(crate) fn item_f64(&self, item: &Item) -> Result<f64> {
         match item {
             Item::Atomic(a) => a.to_f64(),
@@ -1142,24 +1326,42 @@ impl Expr {
     }
 }
 
-fn eval_expr<'g>(
+pub(crate) fn eval_expr<'g>(
     expr: &Expr,
     ctx: &DynamicContext<'_, 'g>,
     host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
     match expr {
+        #[cfg(feature = "xquery")]
+        Expr::XQuery(e) => crate::xquery::eval::eval(e, ctx, host),
         Expr::Literal(a) => Ok(Sequence::from(a.clone())),
         Expr::ContextItem => {
             Ok(Sequence::from(ctx.require_context_item()?.clone()))
         }
         Expr::Root => {
             let node = ctx.require_context_node()?;
-            let view = ctx.view(node.doc_id())?;
-            Ok(Sequence::from(Node::dom(node.doc_id(), view.document_node())))
+            let root = root_node(node, ctx)?;
+            let kind = match &root {
+                Node::Dom { doc, id } => ctx.view(*doc)?.kind(*id),
+                Node::Namespace(_) => None,
+            };
+            if kind != Some(XdmNodeKind::Document) {
+                return Err(Error::new(
+                    ErrorCode::Xpdy0050,
+                    "the root of this tree is not a document node",
+                ));
+            }
+            Ok(Sequence::from(root))
         }
         Expr::VarRef(q) => {
             let name = ctx.static_ctx.resolve_var_name(q)?;
-            ctx.lookup_var(&name)
+            if let Some(value) = ctx.vars.get(&name) {
+                return Ok(value.clone());
+            }
+            match host.and_then(|h| h.variable(&name, ctx)) {
+                Some(value) => value,
+                None => ctx.lookup_var(&name),
+            }
         }
         Expr::Sequence(items) => {
             let mut out = Sequence::empty();
@@ -1308,6 +1510,9 @@ fn eval_expr<'g>(
         Expr::NamedFunctionRef { name, arity } => {
             let qn = ctx.static_ctx.resolve_function_name(name)?;
             let q = qn.as_name();
+            if let Some(f) = host.and_then(|h| h.function(&qn, *arity)) {
+                return Ok(Sequence::one(f));
+            }
             // Host functions are resolved by the host on invocation.
             if (host.is_none() || matches!(q.uri(), XS_NS | MAP_NS | ARRAY_NS))
                 && !functions::available(q.uri(), q.local_name(), *arity)
@@ -1338,7 +1543,7 @@ fn eval_expr<'g>(
                 Callable::Inline {
                     params: resolved,
                     ret: ret.clone(),
-                    body: body.as_ref().clone(),
+                    body: body.clone(),
                     closure_vars: ctx.vars.clone(),
                     static_ctx: ctx.static_ctx.clone(),
                 },
@@ -1395,8 +1600,8 @@ enum Callable {
     Inline {
         params: Vec<(OwnedName, Option<SequenceType>)>,
         ret: Option<SequenceType>,
-        body: Expr,
-        closure_vars: Vec<(OwnedName, Sequence)>,
+        body: Rc<Expr>,
+        closure_vars: scope::Vars,
         static_ctx: StaticContext,
     },
     Named {
@@ -1424,7 +1629,7 @@ fn item_function_arity(item: &Item) -> Result<usize> {
     }
 }
 
-fn eval_call_item<'g>(
+pub(crate) fn eval_call_item<'g>(
     callee: &Item,
     args: &[Sequence],
     ctx: &DynamicContext<'_, 'g>,
@@ -1454,6 +1659,12 @@ fn eval_call_item<'g>(
             array_get_1based(a, idx)
         }
         Item::Function(f) => {
+            #[cfg(feature = "xquery")]
+            if let Some(f) =
+                f.downcast_ref::<crate::xquery::program::DeclaredFunction>()
+            {
+                return f.call(args, &call_ctx);
+            }
             let Some(callable) = f.downcast_ref::<Callable>() else {
                 return Err(Error::new(
                     ErrorCode::Xpty0004,
@@ -1503,7 +1714,7 @@ fn eval_call_item<'g>(
                         Some((item, pos, size)) => {
                             call_ctx.with_focus(item.clone(), *pos, *size)
                         }
-                        None => call_ctx.clone(),
+                        None => call_ctx.without_focus(),
                     };
                     inner.static_ctx = static_ctx.clone();
                     eval_resolved_call(name, args, &inner, host)
@@ -1592,6 +1803,21 @@ fn eval_cast_single(
     eval_xs_cast(qn.as_name().local_name(), core::slice::from_ref(seq), ctx)
 }
 
+/// The topmost ancestor of `node`: a document node, or the top of a
+/// tree without one.
+fn root_node(node: &Node, ctx: &DynamicContext<'_, '_>) -> Result<Node> {
+    let doc = node.doc_id();
+    let view = ctx.view(doc)?;
+    let mut top = match node {
+        Node::Dom { id, .. } => *id,
+        Node::Namespace(ns) => ns.parent(),
+    };
+    while let Some(p) = view.parent(top) {
+        top = p;
+    }
+    Ok(Node::dom(doc, top))
+}
+
 // Prefix resolution is static, including in branches never evaluated.
 pub(crate) fn validate_names(expr: &Expr, ctx: &StaticContext) -> Result<()> {
     let name = |q: &QNameRef| -> Result<()> {
@@ -1608,6 +1834,9 @@ pub(crate) fn validate_names(expr: &Expr, ctx: &StaticContext) -> Result<()> {
     let visit = |e: &Expr| validate_names(e, ctx);
     match expr {
         Expr::Literal(_) | Expr::ContextItem | Expr::Root => Ok(()),
+        // The XQuery parser resolves names itself.
+        #[cfg(feature = "xquery")]
+        Expr::XQuery(_) => Ok(()),
         Expr::VarRef(q) | Expr::NamedFunctionRef { name: q, .. } => name(q),
         Expr::FunctionCall { name: q, args }
         | Expr::Arrow { name: q, args, .. } => {
@@ -1763,7 +1992,10 @@ fn validate_atomic_type(q: &QNameRef, ctx: &StaticContext) -> Result<()> {
     ))
 }
 
-fn validate_type(ty: &SequenceType, ctx: &StaticContext) -> Result<()> {
+pub(crate) fn validate_type(
+    ty: &SequenceType,
+    ctx: &StaticContext,
+) -> Result<()> {
     let SequenceType::Items { item, .. } = ty else { return Ok(()) };
     match item {
         ItemType::Atomic(q) => validate_atomic_type(q, ctx),
@@ -1892,6 +2124,15 @@ pub(crate) fn function_conversion(
         let mut result = Sequence::empty();
         for a in ctx.docs.atomize_sequence(value, ctx.atomization)? {
             let atom = match a {
+                Atomic::UntypedAtomic(_)
+                    if matches!(local, "QName" | "NOTATION") =>
+                {
+                    return Err(Error::new(
+                        ErrorCode::Xpty0117,
+                        "xs:untypedAtomic does not convert to a \
+                         namespace-sensitive type",
+                    ));
+                }
                 Atomic::UntypedAtomic(_)
                     if !matches!(local, "anyAtomicType" | "untypedAtomic") =>
                 {
@@ -2339,6 +2580,12 @@ fn axis_nodes(axis: Axis, node: &Node, view: &TreeView<'_, '_>) -> Vec<Node> {
             .parent(*id)
             .map(|p| vec![Node::dom(doc_id, p)])
             .unwrap_or_default(),
+        // The holder of a constructed namespace node is not its parent.
+        (Axis::Parent | Axis::Ancestor, Node::Namespace(_))
+            if view.is_holder() =>
+        {
+            Vec::new()
+        }
         (Axis::Parent, Node::Namespace(ns)) => {
             vec![Node::dom(doc_id, ns.parent())]
         }
@@ -2893,7 +3140,7 @@ fn eval_general_cmp<'g>(
         .atomize_sequence(&eval_expr(right, ctx, host)?, ctx.atomization)?;
     for a in &l {
         for b in &r {
-            if atomic_comparison(op, a, b, true)? {
+            if collated_comparison(op, a, b, true, ctx)? {
                 return Ok(Sequence::from(Atomic::boolean(true)));
             }
         }
@@ -2925,7 +3172,7 @@ fn eval_value_cmp<'g>(
     let (Some(a), Some(b)) = (value(left)?, value(right)?) else {
         return Ok(Sequence::empty());
     };
-    let ok = atomic_comparison(op, &a, &b, false)?;
+    let ok = collated_comparison(op, &a, &b, false, ctx)?;
     Ok(Sequence::from(Atomic::boolean(ok)))
 }
 
@@ -2956,6 +3203,75 @@ pub(crate) fn equal_values(a: &Atomic, b: &Atomic) -> bool {
         }
         _ => a.same_key(b),
     }
+}
+
+/// Orders strings by a collation. It has nothing to say about other
+/// values.
+#[cfg(feature = "xquery")]
+pub(crate) struct Collated(collation::Collation);
+
+#[cfg(feature = "xquery")]
+impl Collated {
+    /// Uses the collation `uri`, or else the default collation.
+    pub(crate) fn new(
+        uri: Option<&str>,
+        ctx: &DynamicContext<'_, '_>,
+    ) -> Result<Self> {
+        let uri = uri.unwrap_or(ctx.static_ctx.default_collation());
+        collation::Collation::resolve(uri).map(Collated)
+    }
+
+    fn text(a: &Atomic) -> Option<&str> {
+        match a {
+            Atomic::String(s)
+            | Atomic::DerivedString(s, _)
+            | Atomic::AnyUri(s)
+            | Atomic::UntypedAtomic(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Compares two strings; `None` if either is something else.
+    pub(crate) fn compare(&self, a: &Atomic, b: &Atomic) -> Option<Ordering> {
+        Some(self.0.compare(Self::text(a)?, Self::text(b)?))
+    }
+
+    /// A key that strings share when they are equal.
+    pub(crate) fn key(&self, a: &Atomic) -> Option<Vec<u8>> {
+        Self::text(a).map(|s| self.0.key(s))
+    }
+}
+
+/// [`atomic_comparison`], with strings under the default collation.
+fn collated_comparison(
+    op: BinaryOp,
+    a: &Atomic,
+    b: &Atomic,
+    general: bool,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<bool> {
+    use Atomic::{AnyUri, DerivedString, String as Str, UntypedAtomic};
+    match (a, b) {
+        (UntypedAtomic(s), Atomic::QName(_)) if general => {
+            let a = cast::qname(s.trim(), None, ctx)?;
+            return atomic_comparison(op, &a, b, general);
+        }
+        (Atomic::QName(_), UntypedAtomic(s)) if general => {
+            let b = cast::qname(s.trim(), None, ctx)?;
+            return atomic_comparison(op, a, &b, general);
+        }
+        _ => {}
+    }
+    if let (
+        Some(uri),
+        Str(x) | DerivedString(x, _) | AnyUri(x) | UntypedAtomic(x),
+        Str(y) | DerivedString(y, _) | AnyUri(y) | UntypedAtomic(y),
+    ) = (&ctx.static_ctx.default_collation, a, b)
+    {
+        let order = collation::Collation::resolve(uri)?.compare(x, y);
+        return Ok(matches_cmp(op, order));
+    }
+    atomic_comparison(op, a, b, general)
 }
 
 fn atomic_comparison(
@@ -3038,7 +3354,7 @@ fn matches_cmp(op: BinaryOp, ord: Ordering) -> bool {
     }
 }
 
-fn compare_atomic(
+pub(crate) fn compare_atomic(
     a: &Atomic,
     b: &Atomic,
     general: bool,
@@ -3177,7 +3493,7 @@ fn parse_bool(s: &str) -> Result<bool> {
     }
 }
 
-fn single_atomic(
+pub(crate) fn single_atomic(
     seq: &Sequence,
     ctx: &DynamicContext<'_, '_>,
 ) -> Result<Atomic> {
@@ -3311,6 +3627,26 @@ fn eval_resolved_call<'g>(
     let uri = qn.as_name().uri();
     let local = qn.as_name().local_name();
 
+    if let Some(collation) = &ctx.static_ctx.default_collation {
+        if uri == FN_NS && collation::takes_default(local, vals.len()) {
+            let mut full = vals.to_vec();
+            full.push(Sequence::from(Atomic::string(collation)));
+            return eval_resolved_call(qn, &full, ctx, host);
+        }
+    }
+    if let (
+        [arg],
+        Some((_, ty @ ("dateTime" | "date" | "time" | "duration"))),
+    ) = (vals, local.split_once("-from-"))
+    {
+        if uri == FN_NS && !arg.is_empty() {
+            let atom = single_atomic(arg, ctx)?;
+            if matches!(atom, Atomic::UntypedAtomic(_)) {
+                let arg = Sequence::from(cast::convert(atom, ty, ctx)?);
+                return eval_resolved_call(qn, &[arg], ctx, host);
+            }
+        }
+    }
     if uri == XS_NS {
         return eval_xs_cast(local, vals, ctx);
     }
@@ -3337,6 +3673,10 @@ fn eval_resolved_call<'g>(
         ));
     }
 
+    #[cfg(feature = "xquery")]
+    if local == "load-xquery-module" && matches!(vals.len(), 1 | 2) {
+        return crate::xquery::program::load_module(vals, ctx);
+    }
     if let Some(res) = jsonfn::call(local, vals, ctx, host) {
         return res;
     }
@@ -3387,6 +3727,8 @@ fn eval_resolved_call<'g>(
         }
         ("last", []) => Ok(Sequence::from(Atomic::integer(ctx.size as i64))),
         ("error", [] | [_] | [_, _] | [_, _, _]) => {
+            #[cfg(feature = "xquery")]
+            ctx.error_value.replace(vals.get(2).cloned().unwrap_or_default());
             // F&O 4.0 §3.1.1: an absent code means FOER0000.
             let detail = match vals.get(1) {
                 Some(d) if !d.is_empty() => {
@@ -3434,16 +3776,13 @@ fn eval_resolved_call<'g>(
         ("false", []) => Ok(Sequence::from(Atomic::boolean(false))),
         ("root", []) => {
             let node = ctx.require_context_node()?;
-            let view = ctx.view(node.doc_id())?;
-            Ok(Sequence::from(Node::dom(node.doc_id(), view.document_node())))
+            Ok(Sequence::from(root_node(node, ctx)?))
         }
         ("root", [arg]) => {
             if arg.is_empty() {
                 return Ok(Sequence::empty());
             }
-            let node = single_node(arg)?;
-            let view = ctx.view(node.doc_id())?;
-            Ok(Sequence::from(Node::dom(node.doc_id(), view.document_node())))
+            Ok(Sequence::from(root_node(single_node(arg)?, ctx)?))
         }
         ("boolean", [arg]) => {
             Ok(Sequence::from(Atomic::boolean(arg.effective_boolean_value()?)))
@@ -3560,12 +3899,33 @@ fn eval_resolved_call<'g>(
             if let Some(uri) = vals.first().filter(|arg| !arg.is_empty()) {
                 string_arg(uri, ctx)?;
             }
-            host.and_then(|h| h.call(qn, vals, ctx)).unwrap_or_else(|| {
-                Err(Error::new(ErrorCode::Fodc0002, "collection unavailable"))
-            })
+            if let Some(found) = host.and_then(|h| h.call(qn, vals, ctx)) {
+                return found;
+            }
+            let uri = vals.first().and_then(Sequence::first);
+            let uri = uri.map(|u| ctx.item_string(u)).transpose()?;
+            if let Some(u) = &uri {
+                uri::resolve_ref(u, ctx.static_ctx.base_uri()).map_err(
+                    |_| Error::new(ErrorCode::Fodc0004, "invalid URI"),
+                )?;
+            }
+            let items =
+                ctx.find_collection(uri.as_deref()).ok_or_else(|| {
+                    Error::new(ErrorCode::Fodc0002, "collection unavailable")
+                })?;
+            if local == "collection" {
+                return Ok(items.clone());
+            }
+            let mut out = Sequence::empty();
+            for node in items.iter().filter_map(Item::as_node) {
+                if let Some(u) = ctx.view(node.doc_id())?.document().url() {
+                    out.push(Item::from(Atomic::any_uri(u)));
+                }
+            }
+            Ok(out)
         }
         ("function-lookup", [name, arity]) => {
-            functions::lookup(name, arity, ctx)
+            functions::lookup(name, arity, ctx, host)
         }
         (
             "local-name-from-QName"
@@ -4108,19 +4468,22 @@ fn eval_resolved_call<'g>(
             Ok(out)
         }
         ("sort", [input]) => {
+            let col = sort_collation(&Sequence::empty(), ctx)?;
             let mut items: Vec<Item> = input.iter().cloned().collect();
-            sort_with_keys(&mut items, None, ctx, host)?;
+            sort_with_keys(&mut items, None, &col, ctx, host)?;
             Ok(items.into_iter().collect())
         }
-        ("sort", [input, _collation]) => {
+        ("sort", [input, collation]) => {
+            let col = sort_collation(collation, ctx)?;
             let mut items: Vec<Item> = input.iter().cloned().collect();
-            sort_with_keys(&mut items, None, ctx, host)?;
+            sort_with_keys(&mut items, None, &col, ctx, host)?;
             Ok(items.into_iter().collect())
         }
-        ("sort", [input, _collation, key_fn]) => {
+        ("sort", [input, collation, key_fn]) => {
+            let col = sort_collation(collation, ctx)?;
             let fitem = single_item(key_fn)?;
             let mut items: Vec<Item> = input.iter().cloned().collect();
-            sort_with_keys(&mut items, Some(fitem), ctx, host)?;
+            sort_with_keys(&mut items, Some(fitem), &col, ctx, host)?;
             Ok(items.into_iter().collect())
         }
         ("matches", [input, pat]) => {
@@ -4576,14 +4939,17 @@ fn eval_array_fn<'g>(
             Ok(acc)
         }
         ("sort", [a]) | ("sort", [a, _]) => {
+            let col = vals.get(1).cloned().unwrap_or_default();
+            let col = sort_collation(&col, ctx)?;
             let mut members = single_array(a)?.members().to_vec();
-            sort_seqs_with_keys(&mut members, None, ctx, host)?;
+            sort_seqs_with_keys(&mut members, None, &col, ctx, host)?;
             Ok(Sequence::from(Item::from(XdmArray::from_members(members))))
         }
-        ("sort", [a, _, key_fn]) => {
+        ("sort", [a, collation, key_fn]) => {
+            let col = sort_collation(collation, ctx)?;
             let mut members = single_array(a)?.members().to_vec();
             let fitem = single_item(key_fn)?;
-            sort_seqs_with_keys(&mut members, Some(fitem), ctx, host)?;
+            sort_seqs_with_keys(&mut members, Some(fitem), &col, ctx, host)?;
             Ok(Sequence::from(Item::from(XdmArray::from_members(members))))
         }
         ("members", [a]) => {
@@ -4609,9 +4975,22 @@ fn eval_array_fn<'g>(
     }
 }
 
+/// The collation argument of a sort. Empty means the default.
+fn sort_collation(
+    arg: &Sequence,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<collation::Collation> {
+    if arg.is_empty() {
+        collation::Collation::resolve(ctx.static_ctx.default_collation())
+    } else {
+        collation::resolve_arg(arg, ctx)
+    }
+}
+
 fn sort_with_keys<'g>(
     items: &mut [Item],
     key_fn: Option<&Item>,
+    col: &collation::Collation,
     ctx: &DynamicContext<'_, 'g>,
     host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<()> {
@@ -4626,7 +5005,7 @@ fn sort_with_keys<'g>(
         let keys = ctx.docs.atomize_sequence(&key_seq, ctx.atomization)?;
         keyed.push((keys, it.clone()));
     }
-    sort_keys(&mut keyed)?;
+    sort_keys(&mut keyed, col)?;
     for (slot, (_, it)) in items.iter_mut().zip(keyed) {
         *slot = it;
     }
@@ -4636,6 +5015,7 @@ fn sort_with_keys<'g>(
 fn sort_seqs_with_keys<'g>(
     members: &mut [Sequence],
     key_fn: Option<&Item>,
+    col: &collation::Collation,
     ctx: &DynamicContext<'_, 'g>,
     host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<()> {
@@ -4649,7 +5029,7 @@ fn sort_seqs_with_keys<'g>(
         let keys = ctx.docs.atomize_sequence(&key_seq, ctx.atomization)?;
         keyed.push((keys, m.clone()));
     }
-    sort_keys(&mut keyed)?;
+    sort_keys(&mut keyed, col)?;
     for (slot, (_, m)) in members.iter_mut().zip(keyed) {
         *slot = m;
     }
@@ -4658,7 +5038,10 @@ fn sort_seqs_with_keys<'g>(
 
 // Pairwise numeric promotion can be non-transitive. Choose a
 // common type for each key position before calling Rust's sort.
-fn sort_keys<T>(keyed: &mut [(Vec<Atomic>, T)]) -> Result<()> {
+fn sort_keys<T>(
+    keyed: &mut [(Vec<Atomic>, T)],
+    col: &collation::Collation,
+) -> Result<()> {
     use AtomicType::*;
     let mut types: Vec<AtomicType> = Vec::new();
     for (keys, _) in keyed.iter() {
@@ -4704,8 +5087,11 @@ fn sort_keys<T>(keyed: &mut [(Vec<Atomic>, T)]) -> Result<()> {
         }
     }
     keyed.sort_by(|(a, _), (b, _)| {
-        for (x, y) in a.iter().zip(b) {
+        for ((x, y), ty) in a.iter().zip(b).zip(&types) {
             let ord = match compare_atomic(x, y, false) {
+                Ok(_) if *ty == String => {
+                    col.compare(&x.to_xpath_string(), &y.to_xpath_string())
+                }
                 Ok(Some(order)) => order,
                 // NaNs precede other numeric keys and compare equal to
                 // each other.

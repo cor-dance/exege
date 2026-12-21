@@ -10,10 +10,12 @@ pub(super) fn named(
         Some(name.clone()),
         arity,
         Callable::Named {
-            focus: if name.as_name().uri() == FN_NS
-                && matches!(
+            // A host's function may have a parameter whose default is
+            // the context item (XSLT 4.0 §10.3).
+            focus: if name.as_name().uri() != FN_NS
+                || matches!(
                     (name.as_name().local_name(), arity),
-                    ("lang", 1)
+                    ("lang" | "id" | "idref" | "element-with-id", 1)
                         | (
                             "position"
                                 | "last"
@@ -30,7 +32,9 @@ pub(super) fn named(
                                 | "node-name"
                                 | "path"
                                 | "has-children"
-                                | "generate-id",
+                                | "generate-id"
+                                | "document-uri"
+                                | "nilled",
                             0
                         )
                 ) {
@@ -48,10 +52,11 @@ pub(super) fn named(
     Sequence::one(Item::Function(f))
 }
 
-pub(super) fn lookup(
+pub(super) fn lookup<'g>(
     name: &Sequence,
     arity: &Sequence,
-    ctx: &DynamicContext<'_, '_>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
     let (Atomic::QName(qn), Atomic::Integer(n)) =
         (single_atomic(name, ctx)?, single_atomic(arity, ctx)?)
@@ -64,6 +69,9 @@ pub(super) fn lookup(
     let Some(n) = n.as_i64().and_then(|v| usize::try_from(v).ok()) else {
         return Ok(Sequence::empty());
     };
+    if let Some(f) = host.and_then(|h| h.function(&qn, n)) {
+        return Ok(Sequence::one(f));
+    }
     let q = qn.as_name();
     if available(q.uri(), q.local_name(), n) {
         Ok(named(qn, n, ctx))
@@ -118,6 +126,8 @@ pub(crate) fn available(uri: &str, local: &str, n: usize) -> bool {
             "current-date" | "current-dateTime" | "current-time" => n == 0,
             "default-language" | "available-environment-variables" => n == 0,
             "environment-variable" => n == 1,
+            #[cfg(feature = "xquery")]
+            "load-xquery-module" => matches!(n, 1 | 2),
             "collection" | "uri-collection" => n <= 1,
             "normalize-unicode" => matches!(n, 1 | 2),
             "error" => n <= 3,

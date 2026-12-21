@@ -27,7 +27,7 @@ pub(super) fn call<'g>(
         ("parse-json", [text] | [text, _]) => {
             parse_json(text, vals.get(1), ctx, host)
         }
-        ("json-doc", [href] | [href, _]) => text_arg(href, None, ctx)
+        ("json-doc", [href] | [href, _]) => raw_text(href, None, ctx)
             .and_then(|text| match text {
                 Some(text) => parse_json(
                     &Sequence::from(Atomic::string(&text)),
@@ -104,7 +104,26 @@ fn lines(text: &str) -> impl Iterator<Item = &str> {
 
 /// Fetches the text named by `href` through the context's resolver.
 /// An empty `href` gives `None`.
+/// The text a URI names, which a function returns as a string.
 fn text_arg(
+    href: &Sequence,
+    encoding: Option<&Sequence>,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Option<String>> {
+    let text = raw_text(href, encoding, ctx)?;
+    if let Some(c) =
+        text.as_ref().and_then(|t| t.chars().find(|&c| !is_xml_char(c)))
+    {
+        return Err(Error::new(
+            ErrorCode::Fout1190,
+            format!("U+{:04X} is not an XML character", c as u32),
+        ));
+    }
+    Ok(text)
+}
+
+/// The text a URI names. JSON has its own rules for the characters.
+fn raw_text(
     href: &Sequence,
     encoding: Option<&Sequence>,
     ctx: &DynamicContext<'_, '_>,
@@ -134,12 +153,6 @@ fn text_arg(
     };
     let text = resolver.text(&uri, encoding.as_deref())?;
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
-    if let Some(c) = text.chars().find(|&c| !is_xml_char(c)) {
-        return Err(Error::new(
-            ErrorCode::Fout1190,
-            format!("U+{:04X} is not an XML character", c as u32),
-        ));
-    }
     Ok(Some(text.into()))
 }
 

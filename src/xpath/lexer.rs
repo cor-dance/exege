@@ -58,8 +58,14 @@ pub enum TokenKind {
     DecimalLit(Box<str>),
     DoubleLit(Box<str>),
     Name(Box<str>),
-    PrefixedName { prefix: Box<str>, local: Box<str> },
-    BracedName { uri: Box<str>, local: Box<str> },
+    PrefixedName {
+        prefix: Box<str>,
+        local: Box<str>,
+    },
+    BracedName {
+        uri: Box<str>,
+        local: Box<str>,
+    },
     PrefixWildcard(Box<str>),
     LocalWildcard(Box<str>),
     Slash,
@@ -95,6 +101,12 @@ pub enum TokenKind {
     ColonEq,
     Question,
     Hash,
+    /// `;` (XQuery only).
+    Semicolon,
+    /// `%` before an annotation (XQuery only).
+    Percent,
+    /// ```` ``[ ```` opening a string constructor (XQuery only).
+    StringConstructor,
 }
 
 /// Tokenizes an XPath 4.0 expression.
@@ -110,7 +122,7 @@ pub enum TokenKind {
 /// # Ok::<(), exege::Error>(())
 /// ```
 pub fn tokenize(input: &str) -> Result<Vec<Token>> {
-    let mut lex = Lexer { src: input, pos: 0 };
+    let mut lex = Lexer::new(input);
     let mut out = Vec::new();
     while let Some(tok) = lex.next_token()? {
         out.push(tok);
@@ -118,27 +130,34 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
     Ok(out)
 }
 
-struct Lexer<'a> {
-    src: &'a str,
-    pos: usize,
+pub(crate) struct Lexer<'a> {
+    pub(crate) src: &'a str,
+    pub(crate) pos: usize,
+    /// Accepts XQuery tokens, and expands entity and character
+    /// references in string literals and `Q{}` URIs.
+    pub(crate) xquery: bool,
 }
 
 impl<'a> Lexer<'a> {
-    fn rest(&self) -> &'a str {
+    pub(crate) fn new(src: &'a str) -> Self {
+        Lexer { src, pos: 0, xquery: false }
+    }
+
+    pub(crate) fn rest(&self) -> &'a str {
         &self.src[self.pos..]
     }
 
-    fn peek(&self) -> Option<char> {
+    pub(crate) fn peek(&self) -> Option<char> {
         self.rest().chars().next()
     }
 
-    fn bump(&mut self) -> Option<char> {
+    pub(crate) fn bump(&mut self) -> Option<char> {
         let ch = self.peek()?;
         self.pos += ch.len_utf8();
         Some(ch)
     }
 
-    fn skip_ws_and_comments(&mut self) -> Result<()> {
+    pub(crate) fn skip_ws_and_comments(&mut self) -> Result<()> {
         loop {
             while matches!(self.peek(), Some(' ' | '\t' | '\r' | '\n')) {
                 self.bump();
@@ -168,7 +187,7 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
-    fn next_token(&mut self) -> Result<Option<Token>> {
+    pub(crate) fn next_token(&mut self) -> Result<Option<Token>> {
         self.skip_ws_and_comments()?;
         let start = self.pos;
         let Some(ch) = self.peek() else {
@@ -337,6 +356,18 @@ impl<'a> Lexer<'a> {
                 self.pos += 1;
                 TokenKind::Hash
             }
+            ';' if self.xquery => {
+                self.pos += 1;
+                TokenKind::Semicolon
+            }
+            '%' if self.xquery => {
+                self.pos += 1;
+                TokenKind::Percent
+            }
+            '`' if self.xquery && self.rest().starts_with("``[") => {
+                self.pos += 3;
+                TokenKind::StringConstructor
+            }
             c if is_ncname_start(c) => self.lex_name_or_braced()?,
             c => {
                 return Err(Error::new(
@@ -353,6 +384,10 @@ impl<'a> Lexer<'a> {
         self.bump();
         let mut out = String::new();
         loop {
+            if self.xquery && self.peek() == Some('&') {
+                out.push_str(&self.reference()?);
+                continue;
+            }
             match self.bump() {
                 Some(c) if c == quote => {
                     if self.peek() == Some(quote) {
@@ -371,6 +406,49 @@ impl<'a> Lexer<'a> {
                 }
             }
         }
+    }
+
+    /// Reads a predefined entity or character reference (XQuery 3.1
+    /// §2.4.1, A.2.1).
+    pub(crate) fn reference(&mut self) -> Result<String> {
+        let bad = || Error::new(ErrorCode::Xpst0003, "invalid reference");
+        let rest = &self.rest()[1..];
+        let (name, _) = rest.split_once(';').ok_or_else(bad)?;
+        let out = match name {
+            "lt" => '<',
+            "gt" => '>',
+            "amp" => '&',
+            "quot" => '"',
+            "apos" => '\'',
+            _ => {
+                let digits = name.strip_prefix('#').ok_or_else(bad)?;
+                let (digits, radix) = match digits.strip_prefix('x') {
+                    Some(hex) => (hex, 16),
+                    None => (digits, 10),
+                };
+                if digits.is_empty()
+                    || !digits.chars().all(|c| c.is_digit(radix))
+                {
+                    return Err(bad());
+                }
+                u32::from_str_radix(digits, radix)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .filter(|&c| {
+                        matches!(c, '\t' | '\n' | '\r')
+                            || (c >= ' '
+                                && !matches!(c, '\u{fffe}' | '\u{ffff}'))
+                    })
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::Xqst0090,
+                            "reference to a character XML does not allow",
+                        )
+                    })?
+            }
+        };
+        self.pos += name.len() + 2;
+        Ok(out.into())
     }
 
     fn lex_number(&mut self) -> Result<TokenKind> {
@@ -420,7 +498,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn read_ncname(&mut self) -> &'a str {
+    pub(crate) fn read_ncname(&mut self) -> &'a str {
         let start = self.pos;
         if self.peek().is_some_and(is_ncname_start) {
             self.bump();
@@ -440,11 +518,16 @@ impl<'a> Lexer<'a> {
         if self.rest().starts_with("Q{") {
             let start = self.pos;
             self.pos += 2;
-            let uri_start = self.pos;
+            let mut uri = String::new();
             while let Some(c) = self.peek() {
                 if c == '}' {
                     break;
                 }
+                if c == '&' && self.xquery {
+                    uri.push_str(&self.reference()?);
+                    continue;
+                }
+                uri.push(c);
                 if c == '{' {
                     return Err(Error::new(
                         ErrorCode::Xpst0003,
@@ -461,10 +544,8 @@ impl<'a> Lexer<'a> {
                     format!("unclosed 'Q{{' at byte {start}"),
                 ));
             }
-            let uri = self.src[uri_start..self.pos]
-                .split_ascii_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
+            let uri =
+                uri.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
             if uri == "http://www.w3.org/2000/xmlns/" {
                 return Err(Error::new(
                     ErrorCode::Xqst0070,
@@ -514,7 +595,7 @@ impl<'a> Lexer<'a> {
     }
 }
 
-pub(super) fn is_ncname_start(c: char) -> bool {
+pub(crate) fn is_ncname_start(c: char) -> bool {
     // XML 1.0 NameStartChar, excluding the QName separator.
     matches!(c, 'A'..='Z' | '_' | 'a'..='z' | '\u{c0}'..='\u{d6}'
         | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{2ff}' | '\u{370}'..='\u{37d}'
@@ -523,7 +604,7 @@ pub(super) fn is_ncname_start(c: char) -> bool {
         | '\u{fdf0}'..='\u{fffd}' | '\u{10000}'..='\u{effff}')
 }
 
-pub(super) fn is_ncname_char(c: char) -> bool {
+pub(crate) fn is_ncname_char(c: char) -> bool {
     is_ncname_start(c)
         || c.is_ascii_digit()
         || matches!(c,'-'|'.'|'\u{B7}'|'\u{0300}'..='\u{036F}'|'\u{203F}'..='\u{2040}')

@@ -16,9 +16,6 @@ use alloc::collections::BTreeSet;
 
 use super::*;
 
-const CODEPOINT: &str =
-    "http://www.w3.org/2005/xpath-functions/collation/codepoint";
-
 /// True if `fn:{local}#{n}` is defined here.
 pub(super) fn available(local: &str, n: usize) -> bool {
     match local {
@@ -58,9 +55,9 @@ pub(super) fn call<'g>(
         #[cfg(feature = "xslt")]
         ("transform", [options]) => transform::call(options, ctx, _host),
         ("unordered", [seq]) => Ok(seq.clone()),
-        ("default-collation", []) => {
-            Ok(Sequence::from(Atomic::string(CODEPOINT)))
-        }
+        ("default-collation", []) => Ok(Sequence::from(Atomic::string(
+            ctx.static_ctx.default_collation(),
+        ))),
         ("nilled", _) => node_arg(vals, 0, ctx).and_then(|n| {
             if let Some(Node::Dom { doc, id }) = n {
                 if ctx.view(doc)?.kind(id) == Some(XdmNodeKind::Element) {
@@ -266,7 +263,11 @@ fn lang(view: &TreeView<'_, '_>, mut id: NodeId) -> Option<String> {
 /// after their element, before its children.
 fn ordinal(view: &TreeView<'_, '_>, id: NodeId) -> usize {
     let mut n = 0;
-    let mut stack = vec![view.document_node()];
+    let mut root = id;
+    while let Some(p) = view.parent(root) {
+        root = p;
+    }
+    let mut stack = vec![root];
     while let Some(cur) = stack.pop() {
         if cur == id {
             return n;
@@ -377,8 +378,14 @@ fn node_name(
     node: Option<Node>,
     ctx: &DynamicContext<'_, '_>,
 ) -> Result<Sequence> {
-    let Some(Node::Dom { doc, id }) = node else {
-        return Ok(Sequence::empty());
+    let (doc, id) = match node {
+        Some(Node::Dom { doc, id }) => (doc, id),
+        Some(Node::Namespace(ns)) => {
+            let prefix = ns.prefix().filter(|p| !p.is_empty());
+            let name = prefix.map(|p| Atomic::QName(OwnedName::new("", p)));
+            return Ok(name.into_iter().map(Item::from).collect());
+        }
+        None => return Ok(Sequence::empty()),
     };
     let view = ctx.view(doc)?;
     let named = matches!(

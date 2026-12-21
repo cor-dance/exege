@@ -14,7 +14,8 @@ use exi::dom::Document;
 use exi::strings::{GlobalConfig, GlobalStrings};
 
 use exege::ErrorCode;
-use exege::xdm::{Atomic, Sequence};
+use exege::xdm::{Atomic, DocSet, Sequence};
+use exege::xpath::{DynamicContext, StaticContext};
 use exege::xquery::{Query, QueryOptions};
 
 fn pool() -> GlobalStrings {
@@ -125,4 +126,111 @@ fn computed_constructors_and_limits() {
             .code(),
         ErrorCode::LimitExceeded
     );
+}
+
+/// The result as text, without an XML declaration.
+fn text(query: &str) -> Result<String, ErrorCode> {
+    let strings = pool();
+    let ctx = DynamicContext::new(DocSet::new().with_strings(&strings));
+    let run = || {
+        let q = Query::compile(query)?;
+        q.serialize(&q.evaluate_in(&ctx)?, &ctx)
+    };
+    let out = run().map_err(|e: exege::Error| e.code())?;
+    Ok(match out.split_once("?>") {
+        Some((_, body)) => body.into(),
+        None => out,
+    })
+}
+
+#[test]
+fn grouping_and_windows() {
+    let grouped = "for $x in 1 to 6 group by $odd := $x mod 2 = 1
+                   return concat($odd, ':', sum($x))";
+    assert_eq!(text(grouped).unwrap(), "true:9 false:12");
+    // The last binding of a grouping variable decides.
+    let twice = "count(for $y in 1 to 10
+                 group by $y := $y, $y := $y mod 2 return $y)";
+    assert_eq!(text(twice).unwrap(), "2");
+    let window = "for tumbling window $w in 1 to 5
+                  start at $s when true() only end at $e when $e - $s = 1
+                  return <w>{$w}</w>";
+    assert_eq!(text(window).unwrap(), "<w>1 2</w><w>3 4</w>");
+}
+
+#[test]
+fn try_catch_and_errors() {
+    let ns = "declare namespace err = 'http://www.w3.org/2005/xqt-errors';";
+    let caught = "try { 1 div 0 }
+                  catch err:FOAR0001 { local-name-from-QName($err:code) }";
+    assert_eq!(text(&format!("{ns}{caught}")).unwrap(), "FOAR0001");
+    let missed = "try { 1 div 0 } catch err:FORG0001 { 'no' }";
+    assert_eq!(text(&format!("{ns}{missed}")), Err(ErrorCode::Foar0001));
+    assert_eq!(text("1 cast as xs:nothing"), Err(ErrorCode::Xqst0052));
+    let twice = "declare namespace a = 'urn:x';
+                 <e xmlns:b='urn:x' a:n='1' b:n='2'/>";
+    assert_eq!(text(twice), Err(ErrorCode::Xqst0040));
+}
+
+#[test]
+fn constructed_nodes() {
+    // The parentless attribute keeps its prefix and has no parent.
+    let lone = "let $a := attribute { QName('urn:p', 'p:a') } { 1 }
+                return (name($a), empty($a/..))";
+    assert_eq!(text(lone).unwrap(), "p:a true");
+    // A namespace node takes the prefix from the element's own name.
+    let clash = "let $e := element { QName('urn:2', 'p:e') }
+                               { namespace p { 'urn:1' } }
+                 return (namespace-uri($e),
+                         namespace-uri-for-prefix('p', $e))";
+    assert_eq!(text(clash).unwrap(), "urn:2 urn:1");
+    let copy = |mode: &str| {
+        text(&format!(
+            "declare copy-namespaces preserve, {mode};
+             let $in := <in/>
+             return in-scope-prefixes(<out xmlns:p='urn:p'>{{$in}}</out>/in)
+                    = 'p'"
+        ))
+    };
+    assert_eq!(copy("inherit").unwrap(), "true");
+    assert_eq!(copy("no-inherit").unwrap(), "false");
+}
+
+#[test]
+fn modules_and_serialization() {
+    let modules = vec![(
+        "urn:m".to_string(),
+        "module namespace m = 'urn:m';
+         declare function m:twice($n) { 2 * $n };"
+            .to_string(),
+    )];
+    let q = Query::compile_with(
+        "import module namespace m = 'urn:m';
+         declare namespace o = 'http://www.w3.org/2010/xslt-xquery-serialization';
+         declare option o:method 'json';
+         declare option o:normalization-form 'NFC';
+         [m:twice(21), 'e&#x301;']",
+        &StaticContext::new(),
+        Some(&modules),
+    )
+    .unwrap();
+    let ctx = DynamicContext::new(DocSet::new());
+    let v = q.evaluate_in(&ctx).unwrap();
+    assert_eq!(q.serialize(&v, &ctx).unwrap(), "[42,\"\u{e9}\"]");
+}
+
+#[test]
+fn sorting_uses_the_collation() {
+    let uri = "http://www.w3.org/2005/xpath-functions/collation/\
+               html-ascii-case-insensitive";
+    let words = "('Red', 'green', 'blUE')";
+    let given = format!("sort({words}, '{uri}')");
+    assert_eq!(text(&given).unwrap(), "blUE green Red");
+    let default = format!(
+        "declare default collation '{uri}'; sort({words}, (), data#1)"
+    );
+    assert_eq!(text(&default).unwrap(), "blUE green Red");
+    assert_eq!(text(&format!("sort({words})")).unwrap(), "Red blUE green");
+    let array = format!("array:sort(['b', 'A', 'C'], '{uri}')?*");
+    assert_eq!(text(&array).unwrap(), "A b C");
 }

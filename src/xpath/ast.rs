@@ -11,6 +11,7 @@
 //! Abstract syntax tree for the W3C XPath 4.0 draft.
 
 use alloc::boxed::Box;
+use alloc::rc::Rc;
 use alloc::vec::Vec;
 
 use crate::xdm::Atomic;
@@ -374,10 +375,15 @@ pub enum Expr {
     InlineFunction {
         params: Vec<(QNameRef, Option<SequenceType>)>,
         ret: Option<SequenceType>,
-        body: Box<Expr>,
+        /// Shared with every function item the expression makes.
+        body: Rc<Expr>,
     },
     DynamicCall {
         callee: Box<Expr>,
         args: Vec<Option<Expr>>,
     },
+    /// An expression only XQuery has, such as a FLWOR expression or
+    /// a node constructor.
+    #[cfg(feature = "xquery")]
+    XQuery(Box<crate::xquery::ast::XQExpr>),
 }

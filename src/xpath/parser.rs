@@ -15,6 +15,7 @@
 
 use alloc::boxed::Box;
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -23,7 +24,7 @@ use crate::xpath::ast::{
     Axis, BinaryOp, Expr, ItemType, LookupKey, NameTest, NodeTest, Occurrence,
     QNameRef, SequenceType, SingleType, Step, UnaryOp,
 };
-use crate::xpath::lexer::{Token, TokenKind, tokenize};
+use crate::xpath::lexer::{Lexer, Token, TokenKind, tokenize};
 use crate::{Error, ErrorCode, Result};
 
 /// Parses an XPath 4.0 expression string into an [`Expr`].
@@ -36,8 +37,7 @@ use crate::{Error, ErrorCode, Result};
 /// assert!(parse("1 +").is_err());
 /// ```
 pub fn parse(input: &str) -> Result<Expr> {
-    let tokens = tokenize(input)?;
-    let mut p = Parser { tokens, pos: 0 };
+    let mut p = Parser::new(input)?;
     if p.is_eof() {
         return Err(Error::new(ErrorCode::Xpst0003, "empty XPath expression"));
     }
@@ -53,7 +53,7 @@ pub fn parse(input: &str) -> Result<Expr> {
 
 #[cfg(feature = "xslt")]
 pub(crate) fn sequence_type(input: &str) -> Result<SequenceType> {
-    let mut parser = Parser { tokens: tokenize(input)?, pos: 0 };
+    let mut parser = Parser::new(input)?;
     let ty = parser.parse_sequence_type()?;
     if !parser.is_eof() {
         return Err(Error::new(
@@ -64,58 +64,152 @@ pub(crate) fn sequence_type(input: &str) -> Result<SequenceType> {
     Ok(ty)
 }
 
-struct Parser {
-    tokens: Vec<Token>,
-    pos: usize,
+/// What an unprefixed name means where it is used.
+#[derive(Copy, Clone, PartialEq)]
+pub(crate) enum NameUse {
+    /// An element or type: the default element namespace.
+    Element,
+    /// A function: the default function namespace.
+    Function,
+    /// A variable or attribute: no namespace.
+    Plain,
 }
 
-impl Parser {
-    fn is_eof(&self) -> bool {
-        self.pos >= self.tokens.len()
+/// Tokens kept ready past the current one in XQuery, where lexing
+/// further could run into the text of a direct constructor.
+#[cfg(feature = "xquery")]
+const LOOKAHEAD: usize = 4;
+
+/// The parser for XPath and, with `xq` set, for XQuery.
+///
+/// XPath input is tokenized at once. XQuery input is tokenized a few
+/// tokens ahead, since only the parser can tell whether `<` compares
+/// or starts a direct constructor.
+pub(crate) struct Parser<'a> {
+    #[cfg_attr(not(feature = "xquery"), allow(dead_code))]
+    pub(crate) lex: Lexer<'a>,
+    pub(crate) tokens: Vec<Token>,
+    pub(crate) pos: usize,
+    /// An error from lexing ahead, reported once it is reached.
+    pub(crate) lex_err: Option<Error>,
+    #[cfg(feature = "xquery")]
+    pub(crate) xq: Option<Box<crate::xquery::parser::State>>,
+}
+
+impl<'a> Parser<'a> {
+    fn new(input: &'a str) -> Result<Self> {
+        Ok(Parser {
+            lex: Lexer::new(input),
+            tokens: tokenize(input)?,
+            pos: 0,
+            lex_err: None,
+            #[cfg(feature = "xquery")]
+            xq: None,
+        })
     }
 
-    fn peek(&self) -> Option<&Token> {
+    pub(crate) fn is_eof(&self) -> bool {
+        self.pos >= self.tokens.len() && self.lex_err.is_none()
+    }
+
+    pub(crate) fn advance(&mut self, n: usize) {
+        self.pos += n;
+        #[cfg(feature = "xquery")]
+        if self.xq.is_some() {
+            self.fill();
+        }
+    }
+
+    /// Lexes up to [`LOOKAHEAD`] tokens past the current one.
+    #[cfg(feature = "xquery")]
+    pub(crate) fn fill(&mut self) {
+        while self.lex_err.is_none()
+            && self.tokens.len() < self.pos + LOOKAHEAD
+        {
+            match self.lex.next_token() {
+                Ok(Some(t)) => self.tokens.push(t),
+                Ok(None) => break,
+                Err(e) => self.lex_err = Some(e),
+            }
+        }
+    }
+
+    #[cfg(feature = "xquery")]
+    pub(crate) fn is_xquery(&self) -> bool {
+        self.xq.is_some()
+    }
+
+    #[cfg(not(feature = "xquery"))]
+    fn is_xquery(&self) -> bool {
+        false
+    }
+
+    /// Resolves `q` against the namespaces in scope here. XPath leaves
+    /// names to the static context an expression is evaluated in.
+    fn resolve(&self, q: QNameRef, _use: NameUse) -> Result<QNameRef> {
+        #[cfg(feature = "xquery")]
+        if let Some(xq) = &self.xq {
+            return xq.resolve(q, _use);
+        }
+        Ok(q)
+    }
+
+    pub(crate) fn var_name(&mut self) -> Result<QNameRef> {
+        let q = self.parse_qname()?;
+        self.resolve(q, NameUse::Plain)
+    }
+
+    pub(crate) fn type_name(&mut self) -> Result<QNameRef> {
+        let q = self.parse_qname()?;
+        self.resolve(q, NameUse::Element)
+    }
+
+    pub(crate) fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.pos)
     }
 
-    fn peek_kind(&self) -> Option<&TokenKind> {
+    pub(crate) fn peek_kind(&self) -> Option<&TokenKind> {
         self.peek().map(|t| &t.kind)
     }
 
-    fn peek_at(&self, offset: usize) -> Option<&TokenKind> {
+    pub(crate) fn peek_at(&self, offset: usize) -> Option<&TokenKind> {
         self.tokens.get(self.pos + offset).map(|t| &t.kind)
     }
 
-    fn bump(&mut self) -> Option<Token> {
+    pub(crate) fn bump(&mut self) -> Option<Token> {
         let tok = self.tokens.get(self.pos)?.clone();
-        self.pos += 1;
+        self.advance(1);
         Some(tok)
     }
 
-    fn eat(&mut self, kind: &TokenKind) -> bool {
+    pub(crate) fn eat(&mut self, kind: &TokenKind) -> bool {
         if self.peek_kind() == Some(kind) {
-            self.pos += 1;
+            self.advance(1);
             true
         } else {
             false
         }
     }
 
-    fn eat_kw(&mut self, kw: &str) -> bool {
+    pub(crate) fn eat_kw(&mut self, kw: &str) -> bool {
         if matches!(self.peek_kind(), Some(TokenKind::Name(n)) if n.as_ref() == kw)
         {
-            self.pos += 1;
+            self.advance(1);
             true
         } else {
             false
         }
     }
 
-    fn is_kw(&self, kw: &str) -> bool {
+    pub(crate) fn is_kw(&self, kw: &str) -> bool {
         matches!(self.peek_kind(), Some(TokenKind::Name(n)) if n.as_ref() == kw)
     }
 
-    fn expect(&mut self, kind: &TokenKind, label: &str) -> Result<()> {
+    pub(crate) fn expect(
+        &mut self,
+        kind: &TokenKind,
+        label: &str,
+    ) -> Result<()> {
         if self.eat(kind) {
             Ok(())
         } else {
@@ -126,7 +220,7 @@ impl Parser {
         }
     }
 
-    fn expect_kw(&mut self, kw: &str) -> Result<()> {
+    pub(crate) fn expect_kw(&mut self, kw: &str) -> Result<()> {
         if self.eat_kw(kw) {
             Ok(())
         } else {
@@ -140,14 +234,19 @@ impl Parser {
         }
     }
 
-    fn err(&self, msg: &str) -> Error {
+    pub(crate) fn err(&self, msg: &str) -> Error {
+        if let Some(e) =
+            self.lex_err.as_ref().filter(|_| self.pos >= self.tokens.len())
+        {
+            return e.clone();
+        }
         Error::new(
             ErrorCode::Xpst0003,
             alloc::string::ToString::to_string(msg),
         )
     }
 
-    fn parse_expr(&mut self) -> Result<Expr> {
+    pub(crate) fn parse_expr(&mut self) -> Result<Expr> {
         let first = self.parse_expr_single()?;
         if !self.eat(&TokenKind::Comma) {
             return Ok(first);
@@ -162,7 +261,13 @@ impl Parser {
         Ok(Expr::Sequence(items))
     }
 
-    fn parse_expr_single(&mut self) -> Result<Expr> {
+    pub(crate) fn parse_expr_single(&mut self) -> Result<Expr> {
+        #[cfg(feature = "xquery")]
+        if self.is_xquery() {
+            if let Some(expr) = self.parse_xq_single()? {
+                return Ok(expr);
+            }
+        }
         if self.is_kw("if") && self.peek_at(1) == Some(&TokenKind::LParen) {
             return self.parse_if();
         }
@@ -201,7 +306,7 @@ impl Parser {
         let mut bindings = Vec::new();
         loop {
             self.expect(&TokenKind::Dollar, "'$'")?;
-            let name = self.parse_qname()?;
+            let name = self.var_name()?;
             self.expect(&TokenKind::ColonEq, "':='")?;
             let val = self.parse_expr_single()?;
             bindings.push((name, val));
@@ -219,7 +324,7 @@ impl Parser {
         let mut bindings = Vec::new();
         loop {
             self.expect(&TokenKind::Dollar, "'$'")?;
-            let name = self.parse_qname()?;
+            let name = self.var_name()?;
             self.expect_kw("in")?;
             let val = self.parse_expr_single()?;
             bindings.push((name, val));
@@ -240,7 +345,7 @@ impl Parser {
         let mut bindings = Vec::new();
         loop {
             self.expect(&TokenKind::Dollar, "'$'")?;
-            let name = self.parse_qname()?;
+            let name = self.var_name()?;
             self.expect_kw("in")?;
             let val = self.parse_expr_single()?;
             bindings.push((name, val));
@@ -257,7 +362,7 @@ impl Parser {
         })
     }
 
-    fn parse_or(&mut self) -> Result<Expr> {
+    pub(crate) fn parse_or(&mut self) -> Result<Expr> {
         let mut expr = self.parse_and()?;
         while self.eat_kw("or") {
             let right = self.parse_and()?;
@@ -307,7 +412,7 @@ impl Parser {
             _ => None,
         };
         if let Some(op) = op {
-            self.pos += 1;
+            self.advance(1);
             let right = self.parse_concat()?;
             Ok(Expr::Binary {
                 op,
@@ -354,7 +459,7 @@ impl Parser {
                 Some(TokenKind::Minus) => BinaryOp::Sub,
                 _ => break,
             };
-            self.pos += 1;
+            self.advance(1);
             let right = self.parse_multiplicative()?;
             expr = Expr::Binary {
                 op,
@@ -381,7 +486,7 @@ impl Parser {
                 }
                 _ => break,
             };
-            self.pos += 1;
+            self.advance(1);
             let right = self.parse_union()?;
             expr = Expr::Binary {
                 op,
@@ -470,16 +575,16 @@ impl Parser {
     }
 
     fn parse_single_type(&mut self) -> Result<SingleType> {
-        let name = self.parse_qname()?;
+        let name = self.type_name()?;
         let optional = self.eat(&TokenKind::Question);
         Ok(SingleType { name, optional })
     }
 
-    fn parse_sequence_type(&mut self) -> Result<SequenceType> {
+    pub(crate) fn parse_sequence_type(&mut self) -> Result<SequenceType> {
         if self.is_kw("empty-sequence")
             && self.peek_at(1) == Some(&TokenKind::LParen)
         {
-            self.pos += 2;
+            self.advance(2);
             self.expect(&TokenKind::RParen, "')'")?;
             return Ok(SequenceType::Empty);
         }
@@ -496,14 +601,22 @@ impl Parser {
         Ok(SequenceType::Items { item, occurrence })
     }
 
-    fn parse_item_type(&mut self) -> Result<ItemType> {
+    pub(crate) fn parse_item_type(&mut self) -> Result<ItemType> {
+        #[cfg(feature = "xquery")]
+        if self.is_xquery() && self.peek_kind() == Some(&TokenKind::Percent) {
+            // Annotations do not affect which functions match.
+            self.parse_annotations()?;
+            if !self.is_kw("function") {
+                return Err(self.err("expected a function test"));
+            }
+        }
         if self.eat(&TokenKind::LParen) {
             let item = self.parse_item_type()?;
             self.expect(&TokenKind::RParen, "')'")?;
             return Ok(item);
         }
         if self.is_kw("item") && self.peek_at(1) == Some(&TokenKind::LParen) {
-            self.pos += 2;
+            self.advance(2);
             self.expect(&TokenKind::RParen, "')'")?;
             return Ok(ItemType::AnyItem);
         }
@@ -513,7 +626,7 @@ impl Parser {
         if self.is_kw("function")
             && self.peek_at(1) == Some(&TokenKind::LParen)
         {
-            self.pos += 2;
+            self.advance(2);
             if self.eat(&TokenKind::Star) {
                 self.expect(&TokenKind::RParen, "')'")?;
                 return Ok(ItemType::AnyFunction);
@@ -534,7 +647,7 @@ impl Parser {
         }
         if self.is_kw("record") && self.peek_at(1) == Some(&TokenKind::LParen)
         {
-            self.pos += 2;
+            self.advance(2);
             let mut fields = Vec::new();
             if !self.eat(&TokenKind::RParen) {
                 loop {
@@ -568,19 +681,19 @@ impl Parser {
             return Ok(ItemType::Record(fields));
         }
         if self.is_kw("map") && self.peek_at(1) == Some(&TokenKind::LParen) {
-            self.pos += 2;
+            self.advance(2);
             if self.eat(&TokenKind::Star) {
                 self.expect(&TokenKind::RParen, "')'")?;
                 return Ok(ItemType::AnyMap);
             }
-            let key = self.parse_qname()?;
+            let key = self.type_name()?;
             self.expect(&TokenKind::Comma, "','")?;
             let value = self.parse_sequence_type()?;
             self.expect(&TokenKind::RParen, "')'")?;
             return Ok(ItemType::Map { key, value: Box::new(value) });
         }
         if self.is_kw("array") && self.peek_at(1) == Some(&TokenKind::LParen) {
-            self.pos += 2;
+            self.advance(2);
             if self.eat(&TokenKind::Star) {
                 self.expect(&TokenKind::RParen, "')'")?;
                 return Ok(ItemType::AnyArray);
@@ -589,7 +702,7 @@ impl Parser {
             self.expect(&TokenKind::RParen, "')'")?;
             return Ok(ItemType::Array(Box::new(member)));
         }
-        Ok(ItemType::Atomic(self.parse_qname()?))
+        Ok(ItemType::Atomic(self.type_name()?))
     }
 
     fn parse_unary(&mut self) -> Result<Expr> {
@@ -621,6 +734,7 @@ impl Parser {
             } else {
                 let name = self.parse_qname()?;
                 Self::check_function_name(&name)?;
+                let name = self.resolve(name, NameUse::Function)?;
                 let args = self.parse_opt_arg_list()?;
                 if args.iter().all(Option::is_some) {
                     expr = Expr::Arrow {
@@ -649,6 +763,12 @@ impl Parser {
     }
 
     fn parse_simple_map(&mut self) -> Result<Expr> {
+        #[cfg(feature = "xquery")]
+        if self.is_xquery() {
+            if let Some(expr) = self.parse_xq_value()? {
+                return Ok(expr);
+            }
+        }
         let mut expr = self.parse_path()?;
         while self.eat(&TokenKind::Bang) {
             let right = self.parse_path()?;
@@ -710,31 +830,42 @@ impl Parser {
     }
 
     fn starts_relative_step(&self) -> bool {
-        matches!(
-            self.peek_kind(),
-            Some(
-                TokenKind::Name(_)
-                    | TokenKind::PrefixedName { .. }
-                    | TokenKind::BracedName { .. }
-                    | TokenKind::PrefixWildcard(_)
-                    | TokenKind::LocalWildcard(_)
-                    | TokenKind::Star
-                    | TokenKind::At
-                    | TokenKind::Dot
-                    | TokenKind::DotDot
-                    | TokenKind::LParen
-                    | TokenKind::LBracket
-                    | TokenKind::Question
-                    | TokenKind::Dollar
-                    | TokenKind::StringLit(_)
-                    | TokenKind::IntLit(_)
-                    | TokenKind::DecimalLit(_)
-                    | TokenKind::DoubleLit(_)
+        (self.is_xquery()
+            && matches!(
+                self.peek_kind(),
+                Some(TokenKind::Lt | TokenKind::StringConstructor)
+            ))
+            || matches!(
+                self.peek_kind(),
+                Some(
+                    TokenKind::Name(_)
+                        | TokenKind::PrefixedName { .. }
+                        | TokenKind::BracedName { .. }
+                        | TokenKind::PrefixWildcard(_)
+                        | TokenKind::LocalWildcard(_)
+                        | TokenKind::Star
+                        | TokenKind::At
+                        | TokenKind::Dot
+                        | TokenKind::DotDot
+                        | TokenKind::LParen
+                        | TokenKind::LBracket
+                        | TokenKind::Question
+                        | TokenKind::Dollar
+                        | TokenKind::StringLit(_)
+                        | TokenKind::IntLit(_)
+                        | TokenKind::DecimalLit(_)
+                        | TokenKind::DoubleLit(_)
+                )
             )
-        )
     }
 
     fn parse_step_expr(&mut self) -> Result<Expr> {
+        #[cfg(feature = "xquery")]
+        if self.is_xquery() {
+            if let Some(expr) = self.parse_xq_primary()? {
+                return self.parse_postfix_tail(expr);
+            }
+        }
         let is_kind = self.is_kind_test_ahead();
         let is_axis = matches!(self.peek_kind(), Some(TokenKind::Name(_)))
             && self.peek_at(1) == Some(&TokenKind::ColonColon);
@@ -763,11 +894,11 @@ impl Parser {
 
         match self.peek_kind() {
             Some(TokenKind::Dot) => {
-                self.pos += 1;
+                self.advance(1);
                 self.parse_postfix_tail(Expr::ContextItem)
             }
             Some(TokenKind::Question) => {
-                self.pos += 1;
+                self.advance(1);
                 let key = self.parse_lookup_key()?;
                 self.parse_postfix_tail(Expr::UnaryLookup(key))
             }
@@ -856,15 +987,15 @@ impl Parser {
     fn parse_lookup_key(&mut self) -> Result<LookupKey> {
         match self.peek_kind().cloned() {
             Some(TokenKind::Star) => {
-                self.pos += 1;
+                self.advance(1);
                 Ok(LookupKey::Wildcard)
             }
             Some(TokenKind::Name(n)) => {
-                self.pos += 1;
+                self.advance(1);
                 Ok(LookupKey::Name(n))
             }
             Some(TokenKind::IntLit(s)) => {
-                self.pos += 1;
+                self.advance(1);
                 let idx = s.parse::<i64>().map_err(|_| {
                     self.err(&format!("invalid lookup integer: {s}"))
                 })?;
@@ -881,7 +1012,7 @@ impl Parser {
 
     fn parse_map_ctor(&mut self) -> Result<Expr> {
         if self.is_kw("map") {
-            self.pos += 1;
+            self.advance(1);
         }
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut entries = Vec::new();
@@ -954,7 +1085,7 @@ impl Parser {
                 })?;
                 Ok(Expr::Literal(Atomic::Double(v)))
             }
-            Some(TokenKind::Dollar) => Ok(Expr::VarRef(self.parse_qname()?)),
+            Some(TokenKind::Dollar) => Ok(Expr::VarRef(self.var_name()?)),
             Some(TokenKind::LParen) => {
                 if self.eat(&TokenKind::RParen) {
                     return Ok(Expr::Sequence(Vec::new()));
@@ -983,14 +1114,14 @@ impl Parser {
         }
     }
 
-    fn parse_inline_function(&mut self) -> Result<Expr> {
+    pub(crate) fn parse_inline_function(&mut self) -> Result<Expr> {
         self.expect_kw("function")?;
         self.expect(&TokenKind::LParen, "'('")?;
         let mut params = Vec::new();
         if !self.eat(&TokenKind::RParen) {
             loop {
                 self.expect(&TokenKind::Dollar, "'$'")?;
-                let name = self.parse_qname()?;
+                let name = self.var_name()?;
                 let ty = if self.eat_kw("as") {
                     Some(self.parse_sequence_type()?)
                 } else {
@@ -1016,11 +1147,12 @@ impl Parser {
             self.expect(&TokenKind::RBrace, "'}'")?;
             inner
         };
-        Ok(Expr::InlineFunction { params, ret, body: Box::new(body) })
+        Ok(Expr::InlineFunction { params, ret, body: Rc::new(body) })
     }
 
     fn parse_named_call_or_ref(&mut self, name: QNameRef) -> Result<Expr> {
         Self::check_function_name(&name)?;
+        let name = self.resolve(name, NameUse::Function)?;
         if self.eat(&TokenKind::Hash) {
             let Some(Token { kind: TokenKind::IntLit(s), .. }) = self.bump()
             else {
@@ -1062,7 +1194,7 @@ impl Parser {
                     Some(TokenKind::Comma | TokenKind::RParen)
                 )
             {
-                self.pos += 1;
+                self.advance(1);
                 args.push(None);
             } else {
                 args.push(Some(self.parse_expr_single()?));
@@ -1075,7 +1207,7 @@ impl Parser {
         Ok(args)
     }
 
-    fn check_function_name(name: &QNameRef) -> Result<()> {
+    pub(crate) fn check_function_name(name: &QNameRef) -> Result<()> {
         if matches!(name, QNameRef::Prefixed { prefix: None, .. })
             && matches!(
                 name.local(),
@@ -1125,7 +1257,7 @@ impl Parser {
             else {
                 unreachable!()
             };
-            self.pos += 1; // `::`
+            self.advance(1); // `::`
             Axis::parse(&name)
                 .ok_or_else(|| self.err(&format!("unknown axis '{name}'")))?
         } else if self.is_kind_test_ahead()
@@ -1135,7 +1267,7 @@ impl Parser {
         } else {
             Axis::Child
         };
-        let test = self.parse_node_test()?;
+        let test = self.parse_node_test(axis == Axis::Attribute)?;
         let predicates = self.parse_predicates()?;
         Ok(Step { axis, test, predicates })
     }
@@ -1163,11 +1295,11 @@ impl Parser {
         )
     }
 
-    fn parse_node_test(&mut self) -> Result<NodeTest> {
+    fn parse_node_test(&mut self, attribute: bool) -> Result<NodeTest> {
         if self.is_kind_test_ahead() {
             return self.parse_kind_test();
         }
-        Ok(NodeTest::Name(self.parse_name_test()?))
+        Ok(NodeTest::Name(self.name_test(attribute)?))
     }
 
     fn parse_kind_test(&mut self) -> Result<NodeTest> {
@@ -1181,15 +1313,24 @@ impl Parser {
             "text" => NodeTest::Text,
             "comment" => NodeTest::Comment,
             "namespace-node" => NodeTest::NamespaceNode,
-            "schema-element" => NodeTest::SchemaElement(self.parse_qname()?),
-            "schema-attribute" => {
-                NodeTest::SchemaAttribute(self.parse_qname()?)
-            }
+            "schema-element" => NodeTest::SchemaElement(self.type_name()?),
+            "schema-attribute" => NodeTest::SchemaAttribute(self.type_name()?),
             "processing-instruction" => {
                 if self.peek_kind() == Some(&TokenKind::RParen) {
                     NodeTest::ProcessingInstruction(None)
                 } else {
                     match self.bump().map(|t| t.kind) {
+                        Some(TokenKind::StringLit(s)) if self.is_xquery() => {
+                            let s = s.split_ascii_whitespace();
+                            let s = s.collect::<Vec<_>>().join(" ");
+                            if !super::eval::ncname(&s) {
+                                return Err(Error::new(
+                                    ErrorCode::Xpty0004,
+                                    "a target is an NCName",
+                                ));
+                            }
+                            NodeTest::ProcessingInstruction(Some(s.into()))
+                        }
                         Some(TokenKind::StringLit(s))
                         | Some(TokenKind::Name(s)) => {
                             NodeTest::ProcessingInstruction(Some(s))
@@ -1219,7 +1360,7 @@ impl Parser {
                 // XPath 4.0 allows wildcards such as `p:*` here.
                 let nt = match self.peek_kind() {
                     Some(TokenKind::RParen) => None,
-                    _ => match self.parse_name_test()? {
+                    _ => match self.name_test(name.as_ref() == "attribute")? {
                         NameTest::Wildcard => None,
                         nt => Some(nt),
                     },
@@ -1230,7 +1371,7 @@ impl Parser {
                     NodeTest::Attribute(nt)
                 };
                 if self.eat(&TokenKind::Comma) {
-                    let type_name = self.parse_qname()?;
+                    let type_name = self.type_name()?;
                     // `?` (nillable) changes nothing for untyped nodes.
                     self.eat(&TokenKind::Question);
                     NodeTest::Typed { test: Box::new(test), type_name }
@@ -1246,7 +1387,17 @@ impl Parser {
         Ok(test)
     }
 
-    fn parse_name_test(&mut self) -> Result<NameTest> {
+    fn name_test(&mut self, attribute: bool) -> Result<NameTest> {
+        let test = self.parse_name_test()?;
+        #[cfg(feature = "xquery")]
+        if let Some(xq) = &self.xq {
+            return xq.resolve_test(test, attribute);
+        }
+        let _ = attribute;
+        Ok(test)
+    }
+
+    pub(crate) fn parse_name_test(&mut self) -> Result<NameTest> {
         match self.bump().map(|t| t.kind) {
             Some(TokenKind::Star) => Ok(NameTest::Wildcard),
             Some(TokenKind::PrefixWildcard(p)) => {
@@ -1277,7 +1428,7 @@ impl Parser {
         }
     }
 
-    fn parse_qname(&mut self) -> Result<QNameRef> {
+    pub(crate) fn parse_qname(&mut self) -> Result<QNameRef> {
         match self.bump().map(|t| t.kind) {
             Some(TokenKind::Name(local)) => {
                 Ok(QNameRef::Prefixed { prefix: None, local })

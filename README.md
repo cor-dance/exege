@@ -42,11 +42,12 @@ XSLT 4.0 drafts, built on [`exi`](https://github.com/arcriley/exi).
   `xsl:next-match`, `xsl:strip-space` / `xsl:preserve-space`,
   `xsl:try`/`xsl:catch`, `xsl:message`, dynamic node constructors, and
   runtime recursion / output node / sequence length limits.
-- **XQuery 4.0 (`xquery` feature)**: Prolog declarations (`namespace`,
-  `default element namespace`, `variable` / `external`, `function`),
-  full FLWOR (`for`/`at`, `let`, `where`, `order by`, `count`,
-  `return`), direct XML and computed node constructors, and embedded
-  XPath 4.0 expressions.
+- **XQuery 3.1 with XPath 4.0 expressions (`xquery` feature)**: Full
+  prologs, library modules (deny-by-default via `ModuleResolver`) and
+  `fn:load-xquery-module`, FLWOR with windows, `group by` and collations,
+  direct and computed constructors, `switch`, `typeswitch`,
+  `try`/`catch`, string constructors, annotations and `declare option
+  output:` serialization.
 - **Pure Rust, `no_std + alloc`**: Matches `exi`. Standalone
   `cargo-fuzz` targets live under `fuzz/`.
 
@@ -89,7 +90,7 @@ Default features: `std`, `xslt`.
 |---|---|
 | `std` | Enables `exi/std`, `DirResolver`, and standard library conveniences |
 | `xslt` | Enables the XSLT 4.0 compiler and transformer (`src/xslt/`) |
-| `xquery` | Enables the XQuery 4.0 compiler and evaluator (`src/xquery/`) |
+| `xquery` | Enables the XQuery compiler and evaluator (`src/xquery/`) |
 
 ## Building and testing
 
@@ -125,6 +126,33 @@ assertions. Some assertions use exege itself to evaluate XPath against
 `$result`, so the counts are a compatibility baseline for the supported
 subset. Normal Cargo tests use a small offline fixture.
 
+## W3C XQuery tests
+
+The XQuery runner reads the same catalog, with the same `W3C_TESTS` and
+`W3C_SET` variables. It uses six threads unless `W3C_JOBS` says
+otherwise.
+
+```sh
+cargo test --release --all-features --test w3c_xquery -- --ignored --nocapture
+```
+
+It reports two totals: every case that applies to XQuery 3.1, most of
+which are plain XPath, and the cases only XQuery can run. Each comes as
+a share of the cases run and of all that apply.
+
+At revision `201a6e46`:
+
+| Cases | Passed | Failed | Skipped | Of those run | Of all |
+|---|---|---|---|---|---|
+| All for XQuery 3.1 | 29983 | 96 | 1470 | 99.68% | 95.04% |
+| XQuery only | 8120 | 91 | 964 | 98.89% | 88.50% |
+
+Skipped cases need something `exege` does not have: schema import and
+`validate`, static typing, XSD 1.1, XML 1.1 and a few others. The
+runner lists them by reason. Two cases that change a large map once per
+key count as failures without being run, because each change copies the
+map.
+
 ## XSLT 4.0 tests
 
 The opt-in runner reads the QT4CG XSLT 4.0 catalog, including earlier
@@ -148,9 +176,9 @@ compatibility with this subset and depend on the catalog revision.
 
 ## Status
 
-Early development. XDM 4.0, XPath 4.0 core, and XSLT 4.0 core are in
-place with doctests and integration tests; XQuery 4.0 is next on the
-roadmap.
+Early development. XDM 4.0, XPath 4.0 core, XSLT 4.0 core and XQuery
+3.1 are in place with doctests and integration tests. The syntax that
+XQuery 4.0 adds outside XPath is next on the roadmap.
 
 ## License
 

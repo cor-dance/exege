@@ -113,6 +113,11 @@ pub enum ErrorCode {
     Xqst0097,
     /// `err:XQST0098`: two decimal-format properties share a character.
     Xqst0098,
+    /// `err:SEPM0004`: a document type or `standalone` for a result
+    /// that is no well-formed document.
+    Sepm0004,
+    /// `err:SEPM0009`: an XML declaration that is needed and omitted.
+    Sepm0009,
     /// `err:SEPM0016`: invalid serialization parameter value.
     Sepm0016,
     /// `err:SEPM0017`: invalid serialization parameters element.
@@ -416,6 +421,172 @@ pub enum ErrorCode {
     Xtde1260,
     /// `err:XTMM9000`: transformation terminated by `xsl:message`.
     Xtmm9000,
+    /// `err:XQST0009`: the schema import feature is not supported.
+    Xqst0009,
+    /// `err:XQST0012`: imported schemas are not valid.
+    Xqst0012,
+    /// `err:XQST0013`: a pragma this implementation cannot parse.
+    Xqst0013,
+    /// `err:XQST0022`: a namespace declaration attribute holds an
+    /// enclosed expression.
+    Xqst0022,
+    /// `err:XQST0031`: an unsupported XQuery version.
+    Xqst0031,
+    /// `err:XQST0032`: more than one base URI declaration.
+    Xqst0032,
+    /// `err:XQST0033`: a prefix is declared twice in the prolog.
+    Xqst0033,
+    /// `err:XQST0034`: two functions have one name and arity.
+    Xqst0034,
+    /// `err:XQST0038`: the default collation is unknown or declared
+    /// twice.
+    Xqst0038,
+    /// `err:XQST0040`: an element constructor names one attribute
+    /// twice.
+    Xqst0040,
+    /// `err:XQST0045`: a declaration in a reserved namespace.
+    Xqst0045,
+    /// `err:XQST0046`: an invalid URI literal.
+    Xqst0046,
+    /// `err:XQST0047`: two module imports have one target namespace.
+    Xqst0047,
+    /// `err:XQST0048`: a declaration outside the module's target
+    /// namespace.
+    Xqst0048,
+    /// `err:XQST0049`: two variables have one name.
+    Xqst0049,
+    /// `err:XQST0052`: a cast target that is no simple type.
+    Xqst0052,
+    /// `err:XQST0054`: a variable depends on itself (static).
+    Xqst0054,
+    /// `err:XQST0055`: more than one copy-namespaces declaration.
+    Xqst0055,
+    /// `err:XQST0057`: a schema import binds a prefix to no namespace.
+    Xqst0057,
+    /// `err:XQST0058`: two schema imports have one target namespace.
+    Xqst0058,
+    /// `err:XQST0059`: a module or schema that cannot be found.
+    Xqst0059,
+    /// `err:XQST0060`: a function declared in no namespace.
+    Xqst0060,
+    /// `err:XQST0065`: more than one ordering mode declaration.
+    Xqst0065,
+    /// `err:XQST0066`: more than one default namespace declaration.
+    Xqst0066,
+    /// `err:XQST0067`: more than one construction declaration.
+    Xqst0067,
+    /// `err:XQST0068`: more than one boundary-space declaration.
+    Xqst0068,
+    /// `err:XQST0069`: more than one empty order declaration.
+    Xqst0069,
+    /// `err:XQST0071`: an element constructor declares one prefix
+    /// twice.
+    Xqst0071,
+    /// `err:XQST0075`: the validation feature is not supported.
+    Xqst0075,
+    /// `err:XQST0076`: an unknown collation in `order by` or `group
+    /// by`.
+    Xqst0076,
+    /// `err:XQST0079`: an extension expression with no usable content.
+    Xqst0079,
+    /// `err:XQST0085`: a prefix is undeclared in a constructor.
+    Xqst0085,
+    /// `err:XQST0087`: an invalid encoding in the version declaration.
+    Xqst0087,
+    /// `err:XQST0088`: an empty module target namespace.
+    Xqst0088,
+    /// `err:XQST0089`: one `for` clause binds a name twice.
+    Xqst0089,
+    /// `err:XQST0090`: an invalid character reference.
+    Xqst0090,
+    /// `err:XQST0094`: a grouping variable that no clause binds.
+    Xqst0094,
+    /// `err:XQST0099`: more than one context item declaration.
+    Xqst0099,
+    /// `err:XQST0103`: a window clause binds a name twice.
+    Xqst0103,
+    /// `err:XQST0104`: an unknown schema type in `validate`.
+    Xqst0104,
+    /// `err:XQST0106`: conflicting `%public` and `%private`
+    /// annotations.
+    Xqst0106,
+    /// `err:XQST0108`: an output declaration in a library module.
+    Xqst0108,
+    /// `err:XQST0109`: an unknown serialization parameter.
+    Xqst0109,
+    /// `err:XQST0110`: a serialization parameter given twice.
+    Xqst0110,
+    /// `err:XQST0111`: a decimal format declared twice.
+    Xqst0111,
+    /// `err:XQST0113`: a library module gives the context item a value.
+    Xqst0113,
+    /// `err:XQST0114`: a decimal format property given twice.
+    Xqst0114,
+    /// `err:XQST0116`: conflicting variable annotations.
+    Xqst0116,
+    /// `err:XQST0118`: an end tag that does not match its start tag.
+    Xqst0118,
+    /// `err:XQST0119`: an unusable serialization parameter document.
+    Xqst0119,
+    /// `err:XQST0125`: a visibility annotation on an inline function.
+    Xqst0125,
+    /// `err:XQST0134`: the namespace axis is not supported.
+    Xqst0134,
+    /// `err:XQDY0025`: a constructed element gets one attribute twice.
+    Xqdy0025,
+    /// `err:XQDY0026`: a processing instruction holds `?>`.
+    Xqdy0026,
+    /// `err:XQDY0027`: validation failed.
+    Xqdy0027,
+    /// `err:XQDY0041`: an invalid processing instruction target.
+    Xqdy0041,
+    /// `err:XQDY0044`: an attribute constructor names a namespace
+    /// declaration.
+    Xqdy0044,
+    /// `err:XQDY0054`: a variable or context item depends on itself.
+    Xqdy0054,
+    /// `err:XQDY0061`: validating a document without one element child.
+    Xqdy0061,
+    /// `err:XQDY0064`: a processing instruction named `xml`.
+    Xqdy0064,
+    /// `err:XQDY0072`: a comment holds `--` or ends in `-`.
+    Xqdy0072,
+    /// `err:XQDY0074`: a constructor name that is no QName.
+    Xqdy0074,
+    /// `err:XQDY0084`: the validated element has no declaration.
+    Xqdy0084,
+    /// `err:XQDY0096`: an element constructor uses a reserved
+    /// namespace.
+    Xqdy0096,
+    /// `err:XQDY0101`: a namespace constructor binds a reserved name.
+    Xqdy0101,
+    /// `err:XQDY0102`: conflicting namespace nodes.
+    Xqdy0102,
+    /// `err:XQTY0024`: an attribute or namespace node after other
+    /// content.
+    Xqty0024,
+    /// `err:XQTY0030`: the `validate` operand is not one document or
+    /// element.
+    Xqty0030,
+    /// `err:XQTY0086`: copying namespace-sensitive content without
+    /// namespaces.
+    Xqty0086,
+    /// `err:XQTY0105`: a function item in element content.
+    Xqty0105,
+    /// `err:XPDY0130`: an implementation limit was reached.
+    Xpdy0130,
+    /// `err:FODC0004`: an invalid collection URI.
+    Fodc0004,
+    /// `err:FOQM0001`: `fn:load-xquery-module` got an empty module URI.
+    Foqm0001,
+    /// `err:FOQM0002`: `fn:load-xquery-module` found no module.
+    Foqm0002,
+    /// `err:FOQM0003`: a module loaded at run time has a static error.
+    Foqm0003,
+    /// `err:FOQM0005`: a value of the wrong type for a loaded module.
+    Foqm0005,
+    /// `err:FOQM0006`: no XQuery processor for the requested version.
+    Foqm0006,
     /// Runtime recursion, sequence length, or output node limit hit.
     LimitExceeded,
     /// An error returned by [`exi`].
@@ -436,6 +607,83 @@ impl ErrorCode {
     /// ```
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {
+            "XQST0009" => ErrorCode::Xqst0009,
+            "XQST0012" => ErrorCode::Xqst0012,
+            "XQST0013" => ErrorCode::Xqst0013,
+            "XQST0022" => ErrorCode::Xqst0022,
+            "XQST0031" => ErrorCode::Xqst0031,
+            "XQST0032" => ErrorCode::Xqst0032,
+            "XQST0033" => ErrorCode::Xqst0033,
+            "XQST0034" => ErrorCode::Xqst0034,
+            "XQST0038" => ErrorCode::Xqst0038,
+            "XQST0040" => ErrorCode::Xqst0040,
+            "XQST0045" => ErrorCode::Xqst0045,
+            "XQST0046" => ErrorCode::Xqst0046,
+            "XQST0047" => ErrorCode::Xqst0047,
+            "XQST0048" => ErrorCode::Xqst0048,
+            "XQST0049" => ErrorCode::Xqst0049,
+            "XQST0052" => ErrorCode::Xqst0052,
+            "XQST0054" => ErrorCode::Xqst0054,
+            "XQST0055" => ErrorCode::Xqst0055,
+            "XQST0057" => ErrorCode::Xqst0057,
+            "XQST0058" => ErrorCode::Xqst0058,
+            "XQST0059" => ErrorCode::Xqst0059,
+            "XQST0060" => ErrorCode::Xqst0060,
+            "XQST0065" => ErrorCode::Xqst0065,
+            "XQST0066" => ErrorCode::Xqst0066,
+            "XQST0067" => ErrorCode::Xqst0067,
+            "XQST0068" => ErrorCode::Xqst0068,
+            "XQST0069" => ErrorCode::Xqst0069,
+            "XQST0071" => ErrorCode::Xqst0071,
+            "XQST0075" => ErrorCode::Xqst0075,
+            "XQST0076" => ErrorCode::Xqst0076,
+            "XQST0079" => ErrorCode::Xqst0079,
+            "XQST0085" => ErrorCode::Xqst0085,
+            "XQST0087" => ErrorCode::Xqst0087,
+            "XQST0088" => ErrorCode::Xqst0088,
+            "XQST0089" => ErrorCode::Xqst0089,
+            "XQST0090" => ErrorCode::Xqst0090,
+            "XQST0094" => ErrorCode::Xqst0094,
+            "XQST0099" => ErrorCode::Xqst0099,
+            "XQST0103" => ErrorCode::Xqst0103,
+            "XQST0104" => ErrorCode::Xqst0104,
+            "XQST0106" => ErrorCode::Xqst0106,
+            "XQST0108" => ErrorCode::Xqst0108,
+            "XQST0109" => ErrorCode::Xqst0109,
+            "XQST0110" => ErrorCode::Xqst0110,
+            "XQST0111" => ErrorCode::Xqst0111,
+            "XQST0113" => ErrorCode::Xqst0113,
+            "XQST0114" => ErrorCode::Xqst0114,
+            "XQST0116" => ErrorCode::Xqst0116,
+            "XQST0118" => ErrorCode::Xqst0118,
+            "XQST0119" => ErrorCode::Xqst0119,
+            "XQST0125" => ErrorCode::Xqst0125,
+            "XQST0134" => ErrorCode::Xqst0134,
+            "XQDY0025" => ErrorCode::Xqdy0025,
+            "XQDY0026" => ErrorCode::Xqdy0026,
+            "XQDY0027" => ErrorCode::Xqdy0027,
+            "XQDY0041" => ErrorCode::Xqdy0041,
+            "XQDY0044" => ErrorCode::Xqdy0044,
+            "XQDY0054" => ErrorCode::Xqdy0054,
+            "XQDY0061" => ErrorCode::Xqdy0061,
+            "XQDY0064" => ErrorCode::Xqdy0064,
+            "XQDY0072" => ErrorCode::Xqdy0072,
+            "XQDY0074" => ErrorCode::Xqdy0074,
+            "XQDY0084" => ErrorCode::Xqdy0084,
+            "XQDY0096" => ErrorCode::Xqdy0096,
+            "XQDY0101" => ErrorCode::Xqdy0101,
+            "XQDY0102" => ErrorCode::Xqdy0102,
+            "XQTY0024" => ErrorCode::Xqty0024,
+            "XQTY0030" => ErrorCode::Xqty0030,
+            "XQTY0086" => ErrorCode::Xqty0086,
+            "XQTY0105" => ErrorCode::Xqty0105,
+            "XPDY0130" => ErrorCode::Xpdy0130,
+            "FODC0004" => ErrorCode::Fodc0004,
+            "FOQM0001" => ErrorCode::Foqm0001,
+            "FOQM0002" => ErrorCode::Foqm0002,
+            "FOQM0003" => ErrorCode::Foqm0003,
+            "FOQM0005" => ErrorCode::Foqm0005,
+            "FOQM0006" => ErrorCode::Foqm0006,
             "FOER0000" => ErrorCode::Foer0000,
             "FORG0001" => ErrorCode::Forg0001,
             "FORG0002" => ErrorCode::Forg0002,
@@ -476,6 +724,8 @@ impl ErrorCode {
             "FODF1310" => ErrorCode::Fodf1310,
             "XQST0097" => ErrorCode::Xqst0097,
             "XQST0098" => ErrorCode::Xqst0098,
+            "SEPM0004" => ErrorCode::Sepm0004,
+            "SEPM0009" => ErrorCode::Sepm0009,
             "SEPM0016" => ErrorCode::Sepm0016,
             "SEPM0017" => ErrorCode::Sepm0017,
             "SEPM0018" => ErrorCode::Sepm0018,
@@ -636,6 +886,83 @@ impl ErrorCode {
     /// ```
     pub const fn as_str(self) -> &'static str {
         match self {
+            ErrorCode::Xqst0009 => "XQST0009",
+            ErrorCode::Xqst0012 => "XQST0012",
+            ErrorCode::Xqst0013 => "XQST0013",
+            ErrorCode::Xqst0022 => "XQST0022",
+            ErrorCode::Xqst0031 => "XQST0031",
+            ErrorCode::Xqst0032 => "XQST0032",
+            ErrorCode::Xqst0033 => "XQST0033",
+            ErrorCode::Xqst0034 => "XQST0034",
+            ErrorCode::Xqst0038 => "XQST0038",
+            ErrorCode::Xqst0040 => "XQST0040",
+            ErrorCode::Xqst0045 => "XQST0045",
+            ErrorCode::Xqst0046 => "XQST0046",
+            ErrorCode::Xqst0047 => "XQST0047",
+            ErrorCode::Xqst0048 => "XQST0048",
+            ErrorCode::Xqst0049 => "XQST0049",
+            ErrorCode::Xqst0052 => "XQST0052",
+            ErrorCode::Xqst0054 => "XQST0054",
+            ErrorCode::Xqst0055 => "XQST0055",
+            ErrorCode::Xqst0057 => "XQST0057",
+            ErrorCode::Xqst0058 => "XQST0058",
+            ErrorCode::Xqst0059 => "XQST0059",
+            ErrorCode::Xqst0060 => "XQST0060",
+            ErrorCode::Xqst0065 => "XQST0065",
+            ErrorCode::Xqst0066 => "XQST0066",
+            ErrorCode::Xqst0067 => "XQST0067",
+            ErrorCode::Xqst0068 => "XQST0068",
+            ErrorCode::Xqst0069 => "XQST0069",
+            ErrorCode::Xqst0071 => "XQST0071",
+            ErrorCode::Xqst0075 => "XQST0075",
+            ErrorCode::Xqst0076 => "XQST0076",
+            ErrorCode::Xqst0079 => "XQST0079",
+            ErrorCode::Xqst0085 => "XQST0085",
+            ErrorCode::Xqst0087 => "XQST0087",
+            ErrorCode::Xqst0088 => "XQST0088",
+            ErrorCode::Xqst0089 => "XQST0089",
+            ErrorCode::Xqst0090 => "XQST0090",
+            ErrorCode::Xqst0094 => "XQST0094",
+            ErrorCode::Xqst0099 => "XQST0099",
+            ErrorCode::Xqst0103 => "XQST0103",
+            ErrorCode::Xqst0104 => "XQST0104",
+            ErrorCode::Xqst0106 => "XQST0106",
+            ErrorCode::Xqst0108 => "XQST0108",
+            ErrorCode::Xqst0109 => "XQST0109",
+            ErrorCode::Xqst0110 => "XQST0110",
+            ErrorCode::Xqst0111 => "XQST0111",
+            ErrorCode::Xqst0113 => "XQST0113",
+            ErrorCode::Xqst0114 => "XQST0114",
+            ErrorCode::Xqst0116 => "XQST0116",
+            ErrorCode::Xqst0118 => "XQST0118",
+            ErrorCode::Xqst0119 => "XQST0119",
+            ErrorCode::Xqst0125 => "XQST0125",
+            ErrorCode::Xqst0134 => "XQST0134",
+            ErrorCode::Xqdy0025 => "XQDY0025",
+            ErrorCode::Xqdy0026 => "XQDY0026",
+            ErrorCode::Xqdy0027 => "XQDY0027",
+            ErrorCode::Xqdy0041 => "XQDY0041",
+            ErrorCode::Xqdy0044 => "XQDY0044",
+            ErrorCode::Xqdy0054 => "XQDY0054",
+            ErrorCode::Xqdy0061 => "XQDY0061",
+            ErrorCode::Xqdy0064 => "XQDY0064",
+            ErrorCode::Xqdy0072 => "XQDY0072",
+            ErrorCode::Xqdy0074 => "XQDY0074",
+            ErrorCode::Xqdy0084 => "XQDY0084",
+            ErrorCode::Xqdy0096 => "XQDY0096",
+            ErrorCode::Xqdy0101 => "XQDY0101",
+            ErrorCode::Xqdy0102 => "XQDY0102",
+            ErrorCode::Xqty0024 => "XQTY0024",
+            ErrorCode::Xqty0030 => "XQTY0030",
+            ErrorCode::Xqty0086 => "XQTY0086",
+            ErrorCode::Xqty0105 => "XQTY0105",
+            ErrorCode::Xpdy0130 => "XPDY0130",
+            ErrorCode::Fodc0004 => "FODC0004",
+            ErrorCode::Foqm0001 => "FOQM0001",
+            ErrorCode::Foqm0002 => "FOQM0002",
+            ErrorCode::Foqm0003 => "FOQM0003",
+            ErrorCode::Foqm0005 => "FOQM0005",
+            ErrorCode::Foqm0006 => "FOQM0006",
             ErrorCode::Foer0000 => "FOER0000",
             ErrorCode::Forg0001 => "FORG0001",
             ErrorCode::Forg0002 => "FORG0002",
@@ -676,6 +1003,8 @@ impl ErrorCode {
             ErrorCode::Fodf1310 => "FODF1310",
             ErrorCode::Xqst0097 => "XQST0097",
             ErrorCode::Xqst0098 => "XQST0098",
+            ErrorCode::Sepm0004 => "SEPM0004",
+            ErrorCode::Sepm0009 => "SEPM0009",
             ErrorCode::Sepm0016 => "SEPM0016",
             ErrorCode::Sepm0017 => "SEPM0017",
             ErrorCode::Sepm0018 => "SEPM0018",

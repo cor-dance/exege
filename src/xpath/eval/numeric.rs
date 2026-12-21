@@ -311,6 +311,11 @@ pub(super) fn aggregate(
     }
     for v in iter {
         if extrema {
+            if let (Atomic::Duration(a), Atomic::Duration(b)) = (&acc, &v) {
+                if a.kind != b.kind {
+                    return Err(invalid());
+                }
+            }
             let ord =
                 compare_atomic(&acc, &v, false).map_err(|_| invalid())?;
             if ord

@@ -161,6 +161,20 @@ pub(super) fn matches(
                 }
             }
         }
+        #[cfg(feature = "xquery")]
+        Item::Function(f)
+            if f.downcast_ref::<crate::xquery::program::DeclaredFunction>(
+            )
+            .is_some() =>
+        {
+            let f: &crate::xquery::program::DeclaredFunction =
+                f.downcast_ref().unwrap();
+            let default = any();
+            let (actual, r) = f.signature();
+            return Ok(actual.iter().zip(params).all(|((_, a), b)| {
+                subtype(b, a.as_ref().unwrap_or(&default))
+            }) && subtype(r.unwrap_or(&default), ret));
+        }
         Item::Function(f) => match f.downcast_ref::<Callable>() {
             Some(Callable::Coerced { params: actual, ret: r, .. }) => {
                 return Ok(actual

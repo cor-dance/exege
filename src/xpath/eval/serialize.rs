@@ -27,8 +27,9 @@
 // other than UTF-8 or UTF-16 writes characters beyond it as character
 // references (or `\u` escapes in JSON); the result is still a string.
 // `byte-order-mark`, `escape-uri-attributes`, `media-type`,
-// `normalization-form` and `undeclare-prefixes` are read and ignored.
+// `undeclare-prefixes` is read and ignored.
 use super::*;
+use alloc::borrow::Cow;
 
 const OUTPUT_NS: &str = "http://www.w3.org/2010/xslt-xquery-serialization";
 const XHTML_NS: &str = "http://www.w3.org/1999/xhtml";
@@ -81,7 +82,7 @@ pub(super) fn transform_result(
     Ok(Sequence::from(Atomic::string(&serialize(seq, &p, ctx)?)))
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Method {
     Xml,
     Xhtml,
@@ -93,7 +94,7 @@ enum Method {
 
 type QName = (String, String);
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Params {
     method: Method,
     indent: bool,
@@ -103,6 +104,7 @@ struct Params {
     cdata: Vec<QName>,
     suppress: Vec<QName>,
     char_maps: Vec<(char, String)>,
+    normalization: String,
     json_nodes: Method,
     allow_duplicates: bool,
     doctype_system: Option<String>,
@@ -124,6 +126,7 @@ impl Default for Params {
             cdata: Vec::new(),
             suppress: Vec::new(),
             char_maps: Vec::new(),
+            normalization: String::new(),
             json_nodes: Method::Xml,
             allow_duplicates: false,
             doctype_system: None,
@@ -133,6 +136,77 @@ impl Default for Params {
             html_version: 5.0,
             include_content_type: true,
         }
+    }
+}
+
+/// The serialization parameters a query's prolog declares (XQuery 4.0
+/// §2.3.5). An option overrides the same parameter of the parameter
+/// document. An XML declaration is written unless one of them omits it.
+#[cfg(feature = "xquery")]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Output {
+    options: Vec<(Box<str>, Val)>,
+    document: Option<String>,
+}
+
+#[cfg(feature = "xquery")]
+impl Output {
+    /// Sets `name` from the text of its option declaration. Prefixes
+    /// in it are those of the prolog.
+    pub(crate) fn set(
+        &mut self,
+        name: &str,
+        value: &str,
+        statics: &StaticContext,
+    ) -> Result<()> {
+        if name == "parameter-document" {
+            self.document =
+                Some(uri::resolve_ref(value.trim(), statics.base_uri())?);
+            return Ok(());
+        }
+        let k =
+            kind(name).filter(|k| *k != Kind::CharMap).ok_or_else(|| {
+                Error::new(ErrorCode::Xqst0109, "unknown output parameter")
+            })?;
+        let scope = |prefix: Option<&str>| match prefix {
+            Some(p) => statics.namespace_uri(p).map(str::to_string),
+            None => Some(statics.default_element_namespace().to_string()),
+        };
+        let val = text_value(k, value, &scope).ok_or_else(|| {
+            sepm(ErrorCode::Sepm0016, "invalid output parameter value")
+        })?;
+        self.options.push((name.into(), val));
+        Ok(())
+    }
+
+    pub(crate) fn serialize(
+        &self,
+        seq: &Sequence,
+        ctx: &DynamicContext<'_, '_>,
+    ) -> Result<String> {
+        let mut p = Params { omit_declaration: false, ..Params::default() };
+        if let Some(uri) = &self.document {
+            let bad = |e| {
+                Error::new(
+                    ErrorCode::Xqst0119,
+                    format!("unusable parameter document: {e}"),
+                )
+            };
+            let node = uri::doc(uri, ctx).map_err(bad)?;
+            let view = ctx.view(node.doc_id())?;
+            let root = view
+                .children(view.document_node())
+                .into_iter()
+                .find(|&n| view.kind(n) == Some(XdmNodeKind::Element));
+            if let Some(root) = root {
+                p = Params::from_element_over(p, &view, root)?;
+            }
+        }
+        for (name, val) in &self.options {
+            p.apply(name, val.clone());
+        }
+        p.check(seq, ctx)?;
+        serialize(seq, &p, ctx)
     }
 }
 
@@ -170,6 +244,7 @@ fn kind(name: &str) -> Option<Kind> {
     })
 }
 
+#[derive(Clone, Debug)]
 enum Val {
     Bool(Option<bool>),
     Str(Option<String>),
@@ -244,6 +319,67 @@ impl Params {
     }
 
     fn from_element(view: &TreeView<'_, '_>, id: NodeId) -> Result<Self> {
+        Self::from_element_over(Params::default(), view, id)
+    }
+
+    /// Rejects parameters that contradict each other or the result
+    /// (Serialization 4.0 §5).
+    #[cfg(feature = "xquery")]
+    fn check(
+        &self,
+        seq: &Sequence,
+        ctx: &DynamicContext<'_, '_>,
+    ) -> Result<()> {
+        if !matches!(self.method, Method::Xml | Method::Xhtml) {
+            return Ok(());
+        }
+        let doctype = self.doctype_system.is_some();
+        if self.omit_declaration
+            && (self.standalone.is_some()
+                || (self.version != "1.0" && doctype))
+        {
+            return Err(sepm(
+                ErrorCode::Sepm0009,
+                "the parameters need an XML declaration",
+            ));
+        }
+        if !doctype && self.standalone.is_none() {
+            return Ok(());
+        }
+        let mut elements = 0;
+        let mut text = false;
+        for item in seq.iter() {
+            let Item::Node(Node::Dom { doc, id }) = item else {
+                text = true;
+                continue;
+            };
+            let view = ctx.view(*doc)?;
+            let nodes = match view.kind(*id) {
+                Some(XdmNodeKind::Document) => view.children(*id),
+                _ => vec![*id],
+            };
+            for n in nodes {
+                match view.kind(n) {
+                    Some(XdmNodeKind::Element) => elements += 1,
+                    Some(XdmNodeKind::Text) => text = true,
+                    _ => {}
+                }
+            }
+        }
+        if text || elements != 1 {
+            return Err(sepm(
+                ErrorCode::Sepm0004,
+                "the result is not a well-formed document",
+            ));
+        }
+        Ok(())
+    }
+
+    fn from_element_over(
+        mut p: Params,
+        view: &TreeView<'_, '_>,
+        id: NodeId,
+    ) -> Result<Self> {
         let named = view.node_name(id).filter(|n| {
             view.kind(id) == Some(XdmNodeKind::Element)
                 && n.uri() == OUTPUT_NS
@@ -259,7 +395,6 @@ impl Params {
         if view.attributes(id).iter().any(plain) {
             return Err(invalid("unexpected attribute"));
         }
-        let mut p = Params::default();
         let mut seen: Vec<QName> = Vec::new();
         for child in view.children(id) {
             if view.kind(child) != Some(XdmNodeKind::Element) {
@@ -325,6 +460,9 @@ impl Params {
             ("doctype-system", Val::Str(s)) => self.doctype_system = s,
             ("doctype-public", Val::Str(s)) => self.doctype_public = s,
             ("version", Val::Str(Some(s))) => self.version = s,
+            ("normalization-form", Val::Str(Some(s))) => {
+                self.normalization = s.trim().to_ascii_uppercase();
+            }
             ("encoding", Val::Str(Some(s))) => self.encoding = s,
             ("cdata-section-elements", Val::Names(n)) => self.cdata = n,
             ("suppress-indentation", Val::Names(n)) => self.suppress = n,
@@ -448,6 +586,23 @@ fn element_value(
     k: Kind,
     v: &str,
 ) -> Option<Val> {
+    let scope = view.namespace_nodes(el);
+    text_value(k, v, &|prefix| match prefix {
+        Some(_) => scope
+            .iter()
+            .find(|n| n.prefix() == prefix)
+            .map(|n| n.uri().to_string()),
+        None => Some(String::new()),
+    })
+}
+
+/// A parameter's value from its text. `scope` gives the URI of a
+/// prefix, or of a name without one.
+fn text_value(
+    k: Kind,
+    v: &str,
+    scope: &dyn Fn(Option<&str>) -> Option<String>,
+) -> Option<Val> {
     Some(match k {
         Kind::Bool => Val::Bool(Some(yes_no(v)?)),
         Kind::OptBool => Val::Bool(match v.trim() {
@@ -458,17 +613,19 @@ fn element_value(
         Kind::Method => Val::Method(method(v)?),
         Kind::Decimal => Val::Num(v.trim().parse().ok()?),
         Kind::Names => {
-            let scope = view.namespace_nodes(el);
             let mut names = Vec::new();
             for token in v.split_whitespace() {
+                let braced =
+                    token.strip_prefix("Q{").and_then(|t| t.split_once('}'));
+                if let Some((uri, local)) = braced {
+                    names.push((uri.to_string(), local.to_string()));
+                    continue;
+                }
                 let q = match token.split_once(':') {
                     Some((prefix, local)) => {
-                        let ns = scope
-                            .iter()
-                            .find(|n| n.prefix() == Some(prefix))?;
-                        (ns.uri().to_string(), local.to_string())
+                        (scope(Some(prefix))?, local.to_string())
                     }
-                    None => (String::new(), token.to_string()),
+                    None => (scope(None)?, token.to_string()),
                 };
                 names.push(q);
             }
@@ -605,6 +762,10 @@ impl Writer<'_, '_, '_, '_> {
             '\r' => self.out.push_str("&#xD;"),
             '\n' if attr => self.out.push_str("&#xA;"),
             '\t' if attr => self.out.push_str("&#x9;"),
+            // Line ends of XML 1.1, and controls a reader would lose.
+            '\u{7f}'..='\u{9f}' | '\u{2028}' => {
+                self.out.push_str(&format!("&#x{:X};", c as u32));
+            }
             c if (c as u32) > self.p.max_char() => {
                 self.out.push_str(&format!("&#x{:X};", c as u32));
             }
@@ -613,6 +774,7 @@ impl Writer<'_, '_, '_, '_> {
     }
 
     fn text(&mut self, s: &str, attr: bool, raw: bool) {
+        let s = &*self.normalized(s);
         for c in s.chars() {
             self.char(c, attr, raw);
         }
@@ -972,9 +1134,41 @@ impl Writer<'_, '_, '_, '_> {
         Ok(w.out)
     }
 
+    /// Unicode normalization. Mapped characters are left as they are.
+    fn normalized<'s>(&self, s: &'s str) -> Cow<'s, str> {
+        use unicode_normalization::UnicodeNormalization;
+        let form = self.p.normalization.as_str();
+        if s.is_ascii() || !matches!(form, "NFC" | "NFD" | "NFKC" | "NFKD") {
+            return Cow::Borrowed(s);
+        }
+        let mapped =
+            |c: char| self.p.char_maps.iter().any(|(from, _)| *from == c);
+        let mut out = String::with_capacity(s.len());
+        for part in s.split_inclusive(mapped) {
+            let last = part.chars().next_back().filter(|&c| mapped(c));
+            let end = part.len() - last.map_or(0, char::len_utf8);
+            let plain = &part[..end];
+            match form {
+                "NFC" => out.extend(plain.nfc()),
+                "NFD" => out.extend(plain.nfd()),
+                "NFKC" => out.extend(plain.nfkc()),
+                _ => out.extend(plain.nfkd()),
+            }
+            out.extend(last);
+        }
+        Cow::Owned(out)
+    }
+
     fn json_string(&mut self, s: &str) {
         self.out.push('"');
+        let s = &*self.normalized(s);
         for c in s.chars() {
+            if let Some((_, to)) =
+                self.p.char_maps.iter().find(|(d, _)| *d == c)
+            {
+                self.out.push_str(&to.clone());
+                continue;
+            }
             match c {
                 '"' => self.out.push_str("\\\""),
                 '\\' => self.out.push_str("\\\\"),
@@ -1080,6 +1274,16 @@ impl Writer<'_, '_, '_, '_> {
                 other => self.json_string(&other.to_xpath_string()),
             },
             Item::Node(n) => {
+                let lone = match n {
+                    Node::Namespace(_) => true,
+                    Node::Dom { doc, id } => {
+                        self.ctx.view(*doc)?.kind(*id)
+                            == Some(XdmNodeKind::Attribute)
+                    }
+                };
+                if lone {
+                    return Err(senr0001());
+                }
                 let text = self.node_markup(n, self.p.json_nodes)?;
                 self.json_string(&text);
             }
@@ -1115,7 +1319,10 @@ impl Writer<'_, '_, '_, '_> {
                 self.out.push_str(&text);
             }
             Item::Atomic(a) => match a {
-                Atomic::String(s) | Atomic::DerivedString(s, _) => {
+                Atomic::String(s)
+                | Atomic::DerivedString(s, _)
+                | Atomic::AnyUri(s)
+                | Atomic::UntypedAtomic(s) => {
                     self.out.push('"');
                     self.out.push_str(&s.replace('"', "\"\""));
                     self.out.push('"');
@@ -1123,9 +1330,20 @@ impl Writer<'_, '_, '_, '_> {
                 Atomic::Boolean(b) => {
                     self.out.push_str(if *b { "true()" } else { "false()" })
                 }
-                Atomic::Integer(_)
-                | Atomic::Decimal(_)
-                | Atomic::Double(_) => self.out.push_str(&a.to_xpath_string()),
+                Atomic::Integer(_) | Atomic::Decimal(_) => {
+                    self.out.push_str(&a.to_xpath_string())
+                }
+                Atomic::Double(d) if d.is_finite() => {
+                    // Always with an exponent: `1.0e0`.
+                    let text = format!("{d:e}");
+                    let (digits, exp) =
+                        text.split_once('e').unwrap_or((&text, "0"));
+                    let point = if digits.contains('.') { "" } else { ".0" };
+                    self.out.push_str(&format!("{digits}{point}e{exp}"));
+                }
+                Atomic::Double(_) => {
+                    self.out.push_str(&a.to_xpath_string());
+                }
                 Atomic::QName(q) => {
                     let n = q.as_name();
                     self.out.push_str(&format!(
@@ -1135,7 +1353,11 @@ impl Writer<'_, '_, '_, '_> {
                     ));
                 }
                 other => {
-                    let ty = other.atomic_type().local_name();
+                    // Subtypes are written as their primitive type.
+                    let ty = match other {
+                        Atomic::Duration(_) => "duration",
+                        _ => other.atomic_type().local_name(),
+                    };
                     let v = other.to_xpath_string().replace('"', "\"\"");
                     self.out.push_str(&format!("xs:{ty}(\"{v}\")"));
                 }
@@ -1163,12 +1385,19 @@ impl Writer<'_, '_, '_, '_> {
                 self.out.push(']');
             }
             Item::Function(f) => match f.name() {
-                Some(n) => self.out.push_str(&format!(
-                    "Q{{{}}}{}#{}",
-                    n.as_name().uri(),
-                    n.as_name().local_name(),
-                    f.arity()
-                )),
+                Some(n) => {
+                    let n = n.as_name();
+                    let prefix = match n.uri() {
+                        FN_NS => "fn:".to_string(),
+                        XS_NS => "xs:".to_string(),
+                        MAP_NS => "map:".to_string(),
+                        ARRAY_NS => "array:".to_string(),
+                        uri => format!("Q{{{uri}}}"),
+                    };
+                    let local = n.local_name();
+                    let arity = f.arity();
+                    self.out.push_str(&format!("{prefix}{local}#{arity}"));
+                }
                 None => self
                     .out
                     .push_str(&format!("(anonymous-function)#{}", f.arity())),

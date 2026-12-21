@@ -2,6 +2,36 @@
 
 All notable changes to `exege` are documented in this file.
 
+## Unreleased
+
+### Added
+
+- **XQuery 3.1 (`xquery`)**: library modules and `ModuleResolver`,
+  `fn:load-xquery-module`, windows, `group by`, `switch`, `typeswitch`,
+  `try`/`catch`, string constructors, annotations, all computed
+  constructors, `declare option output:` serialization, and the static
+  checks of the prolog and of names.
+- `Query::compile_with`, `evaluate_in` and `serialize`.
+- `StaticContext::set_default_collation`, and
+  `DynamicContext::with_collection` for `fn:collection`.
+- `tests/w3c_xquery.rs` runs the W3C QT3 catalog as XQuery.
+- `normalization-form` is applied when serializing, and character maps
+  apply to JSON strings.
+
+### Changed
+
+- The syntax tree in `xquery::ast` is new. `XQExpr` replaces the old
+  types, and `xpath::Expr` has an `XQuery` variant with the feature on.
+- Query results may be any mix of items. Constructed nodes live in the
+  context's `DocSet`.
+
+### Fixed
+
+- `fn:sort` and `array:sort` ignored their collation.
+- `fn:min` and `fn:max` accepted durations of different types.
+- `fn:id`, `fn:document-uri` and others kept no focus when used as
+  function items.
+
 ## 0.1.0 — 2026-12-19
 
 First tagged milestone of `exege`, built as a pure Rust (`no_std + alloc`

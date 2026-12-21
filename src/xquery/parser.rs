@@ -1,6 +1,6 @@
 // src/xquery/parser.rs
 //
-// XQuery 4.0 prolog, FLWOR, and constructor parser
+// XQuery expression parser
 // Copyright © 2026 Arc Riley
 //
 // This file is free software and available for distribution by
@@ -8,845 +8,764 @@
 // are welcome only if this notice remains unchanged clearly
 // communicating that changes are made under these same conditions.
 //
-//! Parser for the W3C XQuery 4.0 core subset: prolog declarations,
-//! full FLWOR clauses, direct XML element constructors, and computed
-//! node constructors, delegating expressions to
-//! [`crate::xpath::parse`].
+//! Parses the expressions XQuery adds to XPath (XQuery 4.0 §4).
+//!
+//! This extends the XPath parser, which calls back here where the
+//! grammars differ:
+//!
+//! | Hook | Expressions |
+//! |---|---|
+//! | `parse_xq_single` | FLWOR, quantified, `switch`, `typeswitch`, `try` |
+//! | `parse_xq_value` | `validate` and extension expressions |
+//! | `parse_xq_primary` | Constructors, `ordered` and `unordered` |
+//!
+//! `construct` reads direct constructors from the source text and
+//! [`super::prolog`] the prolog.
 
 use alloc::boxed::Box;
-use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+
 use exi::OwnedName;
 
-use crate::xpath::{StaticContext, parse as parse_xpath};
-use crate::xquery::{
-    DirContent, DirElement, FlworClause, FunctionDecl, LOCAL_NS, Query,
-    VarDecl, XQExpr,
-};
+use super::ast::*;
+use crate::xpath::lexer::{Token, TokenKind};
+use crate::xpath::parser::{NameUse, Parser};
+use crate::xpath::{Expr, NameTest, QNameRef, SequenceType, StaticContext};
 use crate::{Error, ErrorCode, Result};
 
-pub(crate) fn compile_query(source: &str) -> Result<Query> {
-    let mut sc = StaticContext::new();
-    sc.bind_namespace("local", LOCAL_NS);
-    let mut p = XQParser { src: source, pos: 0, sc };
-    p.skip_ws_and_comments()?;
-    if p.is_eof() {
-        return Err(Error::new(ErrorCode::Xpst0003, "empty XQuery module"));
-    }
+/// The part of the static context that parsing needs.
+pub(crate) struct State {
+    pub(crate) sc: Rc<StaticContext>,
+    pub(crate) function_ns: Box<str>,
+    pub(crate) outer: Rc<Bindings>,
+    pub(crate) preserve_space: bool,
+    pub(crate) preserve: bool,
+    pub(crate) inherit: bool,
+    pub(crate) empty_greatest: bool,
+    /// Accept unbound prefixes: set while looking for the `xmlns`
+    /// attributes of a start tag whose expressions may use them.
+    pub(crate) lenient: bool,
+}
 
-    // Optional `xquery version "...";`
-    if p.starts_kw("xquery") {
-        p.consume_kw("xquery");
-        p.expect_kw("version")?;
-        let _ver = p.parse_string_lit()?;
-        p.skip_ws_and_comments()?;
-        p.expect_char(';')?;
-    }
-
-    let mut vars = Vec::new();
-    let mut functions = Vec::new();
-    loop {
-        p.skip_ws_and_comments()?;
-        if !p.starts_kw("declare") {
-            break;
+impl State {
+    pub(crate) fn uri(&self, prefix: &str) -> Result<Box<str>> {
+        match self.sc.namespace_uri(prefix) {
+            Some(uri) => Ok(uri.into()),
+            None if self.lenient => Ok("".into()),
+            None => Err(Error::new(
+                ErrorCode::Xpst0081,
+                alloc::format!("unbound prefix '{prefix}'"),
+            )),
         }
-        p.consume_kw("declare");
-        p.skip_ws_and_comments()?;
-        if p.starts_kw("namespace") {
-            p.consume_kw("namespace");
-            let prefix = p.parse_ncname()?;
-            p.skip_ws_and_comments()?;
-            p.expect_char('=')?;
-            let uri = p.parse_string_lit()?;
-            p.sc.bind_namespace(&prefix, &uri);
-            p.skip_ws_and_comments()?;
-            p.expect_char(';')?;
-        } else if p.starts_kw("default") {
-            p.consume_kw("default");
-            p.expect_kw("element")?;
-            p.expect_kw("namespace")?;
-            let uri = p.parse_string_lit()?;
-            p.sc.set_default_element_namespace(&uri);
-            p.skip_ws_and_comments()?;
-            p.expect_char(';')?;
-        } else if p.starts_kw("variable") {
-            p.consume_kw("variable");
-            p.skip_ws_and_comments()?;
-            p.expect_char('$')?;
-            let name = p.parse_qname(false)?;
-            p.skip_ws_and_comments()?;
-            let (external, expr) = if p.starts_kw("external") {
-                p.consume_kw("external");
-                p.skip_ws_and_comments()?;
-                let def = if p.eat_str(":=") {
-                    Some(p.parse_xq_expr_until(&[';'])?)
-                } else {
-                    None
-                };
-                (true, def)
-            } else {
-                p.expect_str(":=")?;
-                (false, Some(p.parse_xq_expr_until(&[';'])?))
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        q: QNameRef,
+        usage: NameUse,
+    ) -> Result<QNameRef> {
+        let (prefix, local) = match q {
+            QNameRef::Prefixed { prefix, local } => (prefix, local),
+            QNameRef::Braced { uri, .. }
+                if uri.as_ref() == "http://www.w3.org/2000/xmlns/" =>
+            {
+                return Err(error(
+                    ErrorCode::Xqst0070,
+                    "the xmlns namespace is reserved",
+                ));
+            }
+            braced => return Ok(braced),
+        };
+        let uri = match (prefix, usage) {
+            (Some(p), _) => self.uri(&p)?,
+            (None, NameUse::Element) => {
+                self.sc.default_element_namespace().into()
+            }
+            (None, NameUse::Function) => self.function_ns.clone(),
+            (None, NameUse::Plain) => "".into(),
+        };
+        Ok(QNameRef::Braced { uri, local })
+    }
+
+    pub(crate) fn resolve_test(
+        &self,
+        test: NameTest,
+        attribute: bool,
+    ) -> Result<NameTest> {
+        Ok(match test {
+            NameTest::Name(q) => {
+                let usage =
+                    if attribute { NameUse::Plain } else { NameUse::Element };
+                NameTest::Name(self.resolve(q, usage)?)
+            }
+            NameTest::PrefixWildcard(p) => {
+                NameTest::UriWildcard(self.uri(&p)?)
+            }
+            other => other,
+        })
+    }
+
+    pub(crate) fn scope(&self) -> Scope {
+        Scope {
+            statics: self.sc.clone(),
+            outer: self.outer.clone(),
+            preserve: self.preserve,
+            inherit: self.inherit,
+        }
+    }
+}
+
+pub(crate) fn owned(q: &QNameRef) -> OwnedName {
+    match q {
+        QNameRef::Braced { uri, local } => OwnedName::new(uri, local),
+        QNameRef::Prefixed { local, .. } => OwnedName::new("", local),
+    }
+}
+
+pub(crate) fn error(code: ErrorCode, msg: &'static str) -> Error {
+    Error::new(code, msg)
+}
+
+fn wrap(e: XQExpr) -> Expr {
+    Expr::XQuery(Box::new(e))
+}
+
+const EMPTY: Expr = Expr::Sequence(Vec::new());
+
+impl Parser<'_> {
+    pub(crate) fn state(&mut self) -> &mut State {
+        self.xq.as_mut().expect("an XQuery parser")
+    }
+
+    pub(crate) fn scope(&mut self) -> Scope {
+        self.state().scope()
+    }
+
+    /// The source text from the current token on.
+    fn source(&self) -> &str {
+        self.peek().map_or("", |t| &self.lex.src[t.start..])
+    }
+
+    /// Drops the tokens read ahead and continues lexing at `pos`.
+    pub(crate) fn seek(&mut self, pos: usize) {
+        self.tokens.truncate(self.pos);
+        self.lex_err = None;
+        self.lex.pos = pos;
+    }
+
+    /// `$name`, as an expanded name.
+    pub(crate) fn dollar_name(&mut self) -> Result<OwnedName> {
+        self.expect(&TokenKind::Dollar, "'$'")?;
+        Ok(owned(&self.var_name()?))
+    }
+
+    fn opt_type(&mut self) -> Result<Option<SequenceType>> {
+        if self.eat_kw("as") {
+            return self.parse_sequence_type().map(Some);
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn string_literal(&mut self) -> Result<Box<str>> {
+        match self.bump().map(|t| t.kind) {
+            Some(TokenKind::StringLit(s)) => Ok(s),
+            _ => Err(self.err("expected a string literal")),
+        }
+    }
+
+    /// `{ Expr? }`
+    pub(crate) fn enclosed(&mut self) -> Result<Option<Expr>> {
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        if self.eat(&TokenKind::RBrace) {
+            return Ok(None);
+        }
+        let expr = self.parse_expr()?;
+        self.expect(&TokenKind::RBrace, "'}'")?;
+        Ok(Some(expr))
+    }
+
+    /// `%name(literal, ...)`, repeated. Returns the names.
+    pub(crate) fn parse_annotations(&mut self) -> Result<Vec<OwnedName>> {
+        const ANNOTATIONS: &str = "http://www.w3.org/2012/xquery";
+        let mut names = Vec::new();
+        while self.eat(&TokenKind::Percent) {
+            let q = self.parse_qname()?;
+            let name = match &q {
+                QNameRef::Prefixed { prefix: None, local } => {
+                    OwnedName::new(ANNOTATIONS, local)
+                }
+                _ => owned(&self.state().resolve(q, NameUse::Plain)?),
             };
-            p.skip_ws_and_comments()?;
-            p.expect_char(';')?;
-            vars.push(VarDecl { name, external, expr });
-        } else if p.starts_kw("function") {
-            p.consume_kw("function");
-            let name = p.parse_qname(false)?;
-            p.skip_ws_and_comments()?;
-            p.expect_char('(')?;
-            let mut params = Vec::new();
-            p.skip_ws_and_comments()?;
-            if !p.eat_char(')') {
+            let n = name.as_name();
+            if super::prolog::reserved(n.uri())
+                || n.uri() == ANNOTATIONS
+                    && !matches!(n.local_name(), "public" | "private")
+            {
+                return Err(error(
+                    ErrorCode::Xqst0045,
+                    "annotation in a reserved namespace",
+                ));
+            }
+            if self.eat(&TokenKind::LParen) {
                 loop {
-                    p.skip_ws_and_comments()?;
-                    p.expect_char('$')?;
-                    let pname = p.parse_qname(false)?;
-                    params.push(pname);
-                    p.skip_ws_and_comments()?;
-                    if !p.eat_char(',') {
+                    match self.bump().map(|t| t.kind) {
+                        Some(
+                            TokenKind::StringLit(_)
+                            | TokenKind::IntLit(_)
+                            | TokenKind::DecimalLit(_)
+                            | TokenKind::DoubleLit(_),
+                        ) => {}
+                        _ => return Err(self.err("expected a literal")),
+                    }
+                    if !self.eat(&TokenKind::Comma) {
                         break;
                     }
                 }
-                p.skip_ws_and_comments()?;
-                p.expect_char(')')?;
+                self.expect(&TokenKind::RParen, "')'")?;
             }
-            p.skip_ws_and_comments()?;
-            p.expect_char('{')?;
-            let body = p.parse_xq_expr_until(&['}'])?;
-            p.skip_ws_and_comments()?;
-            p.expect_char('}')?;
-            p.skip_ws_and_comments()?;
-            p.expect_char(';')?;
-            functions.push(FunctionDecl { name, params, body });
+            names.push(name);
+        }
+        Ok(names)
+    }
+
+    pub(crate) fn parse_xq_single(&mut self) -> Result<Option<Expr>> {
+        let next = self.peek_at(1);
+        let Some(TokenKind::Name(kw)) = self.peek_kind() else {
+            return Ok(None);
+        };
+        let dollar = next == Some(&TokenKind::Dollar);
+        let paren = next == Some(&TokenKind::LParen);
+        let window = matches!(next, Some(TokenKind::Name(n))
+            if matches!(n.as_ref(), "tumbling" | "sliding"))
+            && matches!(self.peek_at(2), Some(TokenKind::Name(n))
+                if n.as_ref() == "window");
+        Ok(Some(match kw.as_ref() {
+            "for" if dollar || window => self.flwor()?,
+            "let" if dollar => self.flwor()?,
+            "some" | "every" if dollar => self.quantified()?,
+            "switch" if paren => self.switch()?,
+            "typeswitch" if paren => self.typeswitch()?,
+            "try" if next == Some(&TokenKind::LBrace) => self.try_catch()?,
+            _ => return Ok(None),
+        }))
+    }
+
+    fn flwor(&mut self) -> Result<Expr> {
+        let mut clauses = Vec::new();
+        loop {
+            if self.is_kw("for") {
+                self.advance(1);
+                if self.is_kw("tumbling") || self.is_kw("sliding") {
+                    clauses.push(self.window()?);
+                    continue;
+                }
+                loop {
+                    clauses.push(self.for_binding()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+            } else if self.eat_kw("let") {
+                loop {
+                    let var = self.dollar_name()?;
+                    let ty = self.opt_type()?;
+                    self.expect(&TokenKind::ColonEq, "':='")?;
+                    let expr = self.parse_expr_single()?;
+                    clauses.push(FlworClause::Let { var, ty, expr });
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+            } else if self.eat_kw("where") {
+                clauses.push(FlworClause::Where(self.parse_expr_single()?));
+            } else if self.eat_kw("count") {
+                clauses.push(FlworClause::Count(self.dollar_name()?));
+            } else if self.eat_kw("group") {
+                self.expect_kw("by")?;
+                clauses.push(self.group_by()?);
+            } else if self.is_kw("stable") || self.is_kw("order") {
+                self.eat_kw("stable");
+                self.expect_kw("order")?;
+                self.expect_kw("by")?;
+                clauses.push(self.order_by()?);
+            } else {
+                break;
+            }
+        }
+        self.expect_kw("return")?;
+        let ret = self.parse_expr_single()?;
+        Ok(wrap(XQExpr::Flwor { clauses, ret }))
+    }
+
+    fn for_binding(&mut self) -> Result<FlworClause> {
+        let var = self.dollar_name()?;
+        let ty = self.opt_type()?;
+        let allowing_empty = self.eat_kw("allowing");
+        if allowing_empty {
+            self.expect_kw("empty")?;
+        }
+        let at =
+            if self.eat_kw("at") { Some(self.dollar_name()?) } else { None };
+        if at.as_ref() == Some(&var) {
+            return Err(error(
+                ErrorCode::Xqst0089,
+                "a positional variable needs a name of its own",
+            ));
+        }
+        self.expect_kw("in")?;
+        let expr = self.parse_expr_single()?;
+        Ok(FlworClause::For { var, ty, allowing_empty, at, expr })
+    }
+
+    fn window(&mut self) -> Result<FlworClause> {
+        let sliding = self.is_kw("sliding");
+        self.advance(2);
+        let var = self.dollar_name()?;
+        let ty = self.opt_type()?;
+        self.expect_kw("in")?;
+        let expr = self.parse_expr_single()?;
+        self.expect_kw("start")?;
+        let start = self.window_condition()?;
+        let only_end = self.eat_kw("only");
+        let end = if only_end || sliding || self.is_kw("end") {
+            self.expect_kw("end")?;
+            Some(self.window_condition()?)
         } else {
-            return Err(p.err("unsupported prolog declaration"));
+            None
+        };
+        let mut names = Vec::from([&var]);
+        for c in [Some(&start), end.as_ref()].into_iter().flatten() {
+            names.extend(
+                [&c.item, &c.at, &c.previous, &c.next].into_iter().flatten(),
+            );
+        }
+        for (i, n) in names.iter().enumerate() {
+            if names[..i].contains(n) {
+                return Err(error(
+                    ErrorCode::Xqst0103,
+                    "a window clause binds a name twice",
+                ));
+            }
+        }
+        Ok(FlworClause::Window(Box::new(Window {
+            sliding,
+            var,
+            ty,
+            expr,
+            start,
+            end,
+            only_end,
+        })))
+    }
+
+    fn window_condition(&mut self) -> Result<WindowCondition> {
+        let item = if self.peek_kind() == Some(&TokenKind::Dollar) {
+            Some(self.dollar_name()?)
+        } else {
+            None
+        };
+        let mut named = |kw| {
+            if self.eat_kw(kw) {
+                return self.dollar_name().map(Some);
+            }
+            Ok(None)
+        };
+        let at = named("at")?;
+        let previous = named("previous")?;
+        let next = named("next")?;
+        self.expect_kw("when")?;
+        let when = self.parse_expr_single()?;
+        Ok(WindowCondition { item, at, previous, next, when })
+    }
+
+    fn collation(&mut self) -> Result<Option<Box<str>>> {
+        if !self.eat_kw("collation") {
+            return Ok(None);
+        }
+        let uri = self.string_literal()?;
+        let mut probe = self.state().sc.as_ref().clone();
+        super::prolog::set_collation(&mut probe, &uri).map_err(|_| {
+            error(ErrorCode::Xqst0076, "unsupported collation")
+        })?;
+        Ok(Some(probe.default_collation().into()))
+    }
+
+    fn group_by(&mut self) -> Result<FlworClause> {
+        let mut keys = Vec::new();
+        loop {
+            let var = self.dollar_name()?;
+            let ty = self.opt_type()?;
+            let expr = if ty.is_some()
+                || self.peek_kind() == Some(&TokenKind::ColonEq)
+            {
+                self.expect(&TokenKind::ColonEq, "':='")?;
+                Some(self.parse_expr_single()?)
+            } else {
+                None
+            };
+            let collation = self.collation()?;
+            keys.push(GroupKey { var, ty, expr, collation });
+            if !self.eat(&TokenKind::Comma) {
+                return Ok(FlworClause::GroupBy(keys));
+            }
         }
     }
 
-    let body = p.parse_xq_expr_until(&[])?;
-    p.skip_ws_and_comments()?;
-    if !p.is_eof() {
-        return Err(p.err("unexpected trailing input in XQuery"));
-    }
-    Ok(Query { static_ctx: p.sc, vars, functions, body })
-}
-
-struct XQParser<'a> {
-    src: &'a str,
-    pos: usize,
-    sc: StaticContext,
-}
-
-impl<'a> XQParser<'a> {
-    fn rest(&self) -> &'a str {
-        &self.src[self.pos..]
-    }
-
-    fn is_eof(&self) -> bool {
-        self.pos >= self.src.len()
-    }
-
-    fn err(&self, msg: &str) -> Error {
-        Error::new(ErrorCode::Xpst0003, format!("{msg} at byte {}", self.pos))
-    }
-
-    fn skip_ws_and_comments(&mut self) -> Result<()> {
+    fn order_by(&mut self) -> Result<FlworClause> {
+        let mut keys = Vec::new();
         loop {
-            while let Some(b) = self.src.as_bytes().get(self.pos) {
-                if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                    self.pos += 1;
-                } else {
+            let expr = self.parse_expr_single()?;
+            let descending = self.eat_kw("descending");
+            if !descending {
+                self.eat_kw("ascending");
+            }
+            let mut empty_greatest = self.state().empty_greatest;
+            if self.eat_kw("empty") {
+                empty_greatest = self.eat_kw("greatest");
+                if !empty_greatest {
+                    self.expect_kw("least")?;
+                }
+            }
+            let collation = self.collation()?;
+            keys.push(OrderKey {
+                expr,
+                descending,
+                empty_greatest,
+                collation,
+            });
+            if !self.eat(&TokenKind::Comma) {
+                return Ok(FlworClause::OrderBy(keys));
+            }
+        }
+    }
+
+    fn quantified(&mut self) -> Result<Expr> {
+        let every = self.is_kw("every");
+        self.advance(1);
+        let mut bindings = Vec::new();
+        loop {
+            self.expect(&TokenKind::Dollar, "'$'")?;
+            let name = self.var_name()?;
+            let ty = self.opt_type()?;
+            self.expect_kw("in")?;
+            let mut expr = self.parse_expr_single()?;
+            if let Some(ty) = ty {
+                expr = wrap(XQExpr::Check { expr, ty, each: true });
+            }
+            bindings.push((name, expr));
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect_kw("satisfies")?;
+        let satisfies = Box::new(self.parse_expr_single()?);
+        Ok(Expr::Quantified { every, bindings, satisfies })
+    }
+
+    fn switch(&mut self) -> Result<Expr> {
+        self.advance(2);
+        let operand = self.parse_expr()?;
+        self.expect(&TokenKind::RParen, "')'")?;
+        let mut cases = Vec::new();
+        while self.is_kw("case") {
+            let mut values = Vec::new();
+            while self.eat_kw("case") {
+                values.push(self.parse_expr_single()?);
+            }
+            self.expect_kw("return")?;
+            cases.push((values, self.parse_expr_single()?));
+        }
+        if cases.is_empty() {
+            return Err(self.err("expected 'case'"));
+        }
+        self.expect_kw("default")?;
+        self.expect_kw("return")?;
+        let default = self.parse_expr_single()?;
+        Ok(wrap(XQExpr::Switch { operand, cases, default }))
+    }
+
+    fn typeswitch(&mut self) -> Result<Expr> {
+        self.advance(2);
+        let operand = self.parse_expr()?;
+        self.expect(&TokenKind::RParen, "')'")?;
+        let mut cases = Vec::new();
+        while self.eat_kw("case") {
+            let var = if self.peek_kind() == Some(&TokenKind::Dollar) {
+                let var = self.dollar_name()?;
+                self.expect_kw("as")?;
+                Some(var)
+            } else {
+                None
+            };
+            let mut types = Vec::from([self.parse_sequence_type()?]);
+            while self.eat(&TokenKind::Pipe) {
+                types.push(self.parse_sequence_type()?);
+            }
+            self.expect_kw("return")?;
+            let body = self.parse_expr_single()?;
+            cases.push(TypeCase { var, types, body });
+        }
+        if cases.is_empty() {
+            return Err(self.err("expected 'case'"));
+        }
+        self.expect_kw("default")?;
+        let var = if self.peek_kind() == Some(&TokenKind::Dollar) {
+            Some(self.dollar_name()?)
+        } else {
+            None
+        };
+        self.expect_kw("return")?;
+        let body = self.parse_expr_single()?;
+        cases.push(TypeCase { var, types: Vec::new(), body });
+        Ok(wrap(XQExpr::Typeswitch { operand, cases }))
+    }
+
+    fn try_catch(&mut self) -> Result<Expr> {
+        self.advance(1);
+        let body = self.enclosed()?.unwrap_or(EMPTY);
+        let mut catches = Vec::new();
+        while self.eat_kw("catch") {
+            let mut tests = Vec::new();
+            loop {
+                let test = self.parse_name_test()?;
+                // An unprefixed error name is in no namespace.
+                tests.push(self.state().resolve_test(test, true)?);
+                if !self.eat(&TokenKind::Pipe) {
                     break;
                 }
             }
-            if self.rest().starts_with("(:") {
-                self.pos += 2;
-                let mut depth = 1usize;
-                while depth > 0 {
-                    if self.is_eof() {
-                        return Err(self.err("unclosed XQuery comment"));
-                    }
-                    if self.rest().starts_with("(:") {
-                        self.pos += 2;
-                        depth += 1;
-                    } else if self.rest().starts_with(":)") {
-                        self.pos += 2;
-                        depth -= 1;
-                    } else {
-                        let ch = self.rest().chars().next().unwrap();
-                        self.pos += ch.len_utf8();
-                    }
-                }
-                continue;
-            }
-            break;
+            catches.push((tests, self.enclosed()?.unwrap_or(EMPTY)));
         }
+        if catches.is_empty() {
+            return Err(self.err("expected 'catch'"));
+        }
+        Ok(wrap(XQExpr::TryCatch { body, catches }))
+    }
+
+    pub(crate) fn parse_xq_value(&mut self) -> Result<Option<Expr>> {
+        if self.is_kw("validate") {
+            let next = self.peek_at(1);
+            let mode = matches!(next, Some(TokenKind::Name(n))
+                if matches!(n.as_ref(), "lax" | "strict" | "type"));
+            if next == Some(&TokenKind::LBrace)
+                || (mode && self.peek_at(2) != Some(&TokenKind::LParen))
+            {
+                self.advance(1);
+                if self.eat_kw("type") {
+                    self.type_name()?;
+                } else if mode {
+                    self.advance(1);
+                }
+                if self.enclosed()?.is_none() {
+                    return Err(self.err("expected an expression"));
+                }
+                return Err(error(
+                    ErrorCode::Xqst0075,
+                    "validation is not supported",
+                ));
+            }
+        }
+        if !self.source().starts_with("(#") {
+            return Ok(None);
+        }
+        while self.source().starts_with("(#") {
+            self.pragma()?;
+        }
+        match self.enclosed()? {
+            Some(expr) => Ok(Some(expr)),
+            None => Err(error(
+                ErrorCode::Xqst0079,
+                "no pragma is known and there is no fallback expression",
+            )),
+        }
+    }
+
+    /// `(# name contents #)`. No pragma is known, so all are skipped.
+    fn pragma(&mut self) -> Result<()> {
+        let start = self.peek().map_or(0, |t| t.start) + 2;
+        self.seek(start);
+        let bad = || error(ErrorCode::Xpst0003, "invalid pragma");
+        let (body, _) = self.lex.rest().split_once("#)").ok_or_else(bad)?;
+        let name = body.trim_start_matches([' ', '\t', '\r', '\n']);
+        let (name, len) = match name.strip_prefix("Q{") {
+            Some(rest) => {
+                let close = rest.find('}').ok_or_else(bad)?;
+                let local = &rest[close + 1..];
+                (local, body.len())
+            }
+            None => (name, body.len()),
+        };
+        let braced = name.len() != body.trim_start().len();
+        let name = name.split([' ', '\t', '\r', '\n']).next().unwrap_or("");
+        let valid = |s: &str| crate::xpath::eval::ncname(s);
+        match name.split_once(':') {
+            Some((p, l)) if valid(p) && valid(l) && !braced => {
+                self.state().uri(p)?;
+            }
+            None if valid(name) => {}
+            _ => return Err(bad()),
+        }
+        self.seek(start + len + 2);
+        self.fill();
         Ok(())
     }
 
-    fn eat_char(&mut self, c: char) -> bool {
-        if self.rest().starts_with(c) {
-            self.pos += c.len_utf8();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn expect_char(&mut self, c: char) -> Result<()> {
-        if self.eat_char(c) {
-            Ok(())
-        } else {
-            Err(self.err(&format!("expected '{c}'")))
-        }
-    }
-
-    fn eat_str(&mut self, s: &str) -> bool {
-        if self.rest().starts_with(s) {
-            self.pos += s.len();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn expect_str(&mut self, s: &str) -> Result<()> {
-        if self.eat_str(s) {
-            Ok(())
-        } else {
-            Err(self.err(&format!("expected '{s}'")))
-        }
-    }
-
-    fn starts_kw(&self, kw: &str) -> bool {
-        let rest = self.rest();
-        if !rest.starts_with(kw) {
-            return false;
-        }
-        !rest[kw.len()..].chars().next().is_some_and(is_name_cont)
-    }
-
-    fn consume_kw(&mut self, kw: &str) {
-        self.pos += kw.len();
-    }
-
-    fn expect_kw(&mut self, kw: &str) -> Result<()> {
-        self.skip_ws_and_comments()?;
-        if self.starts_kw(kw) {
-            self.consume_kw(kw);
-            Ok(())
-        } else {
-            Err(self.err(&format!("expected keyword '{kw}'")))
-        }
-    }
-
-    fn parse_ncname(&mut self) -> Result<String> {
-        self.skip_ws_and_comments()?;
-        let start = self.pos;
-        let Some(first) = self.rest().chars().next() else {
-            return Err(self.err("expected NCName"));
-        };
-        if !is_name_start(first) {
-            return Err(self.err("expected NCName start"));
-        }
-        self.pos += first.len_utf8();
-        while let Some(ch) = self.rest().chars().next() {
-            if is_name_cont(ch) {
-                self.pos += ch.len_utf8();
-            } else {
-                break;
+    pub(crate) fn parse_xq_primary(&mut self) -> Result<Option<Expr>> {
+        match self.peek_kind() {
+            Some(TokenKind::Lt) => return self.direct().map(Some),
+            Some(TokenKind::StringConstructor) => {
+                return self.string_constructor().map(Some);
             }
-        }
-        Ok(self.src[start..self.pos].into())
-    }
-
-    fn parse_qname(&mut self, use_default_ns: bool) -> Result<OwnedName> {
-        let first = self.parse_ncname()?;
-        if self.eat_char(':') {
-            let local = self.parse_ncname()?;
-            let uri = self.sc.namespace_uri(&first).ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Xpst0081,
-                    format!("unbound namespace prefix '{first}'"),
-                )
-            })?;
-            Ok(OwnedName::new(uri, &local).with_prefix(&first))
-        } else if use_default_ns {
-            let uri = self.sc.default_element_namespace();
-            Ok(OwnedName::new(uri, &first))
-        } else {
-            Ok(OwnedName::new("", &first))
-        }
-    }
-
-    fn parse_string_lit(&mut self) -> Result<String> {
-        self.skip_ws_and_comments()?;
-        let quote = if self.eat_char('"') {
-            '"'
-        } else if self.eat_char('\'') {
-            '\''
-        } else {
-            return Err(self.err("expected string literal"));
-        };
-        let mut out = String::new();
-        while !self.is_eof() {
-            let ch = self.rest().chars().next().unwrap();
-            self.pos += ch.len_utf8();
-            if ch == quote {
-                if self.eat_char(quote) {
-                    out.push(quote);
-                } else {
-                    return Ok(out);
-                }
-            } else {
-                out.push(ch);
-            }
-        }
-        Err(self.err("unterminated string literal"))
-    }
-
-    fn parse_xq_expr_until(&mut self, terminators: &[char]) -> Result<XQExpr> {
-        self.skip_ws_and_comments()?;
-        let mut items = Vec::new();
-        loop {
-            items.push(self.parse_xq_single(terminators)?);
-            self.skip_ws_and_comments()?;
-            if self.eat_char(',') {
-                continue;
-            }
-            break;
-        }
-        if items.len() == 1 {
-            Ok(items.pop().unwrap())
-        } else {
-            Ok(XQExpr::Sequence(items))
-        }
-    }
-
-    fn parse_xq_single(&mut self, terminators: &[char]) -> Result<XQExpr> {
-        self.skip_ws_and_comments()?;
-        if self.is_direct_element_start() {
-            return Ok(XQExpr::DirectElement(self.parse_dir_element()?));
-        }
-        if self.starts_flwor() {
-            return self.parse_flwor(terminators);
-        }
-        if self.starts_computed_constructor() {
-            return self.parse_computed_constructor();
-        }
-        let raw = self.read_raw_xpath(terminators, &[])?;
-        if raw.trim().is_empty() {
-            return Err(self.err("expected expression"));
-        }
-        Ok(XQExpr::XPath(parse_xpath(&raw)?))
-    }
-
-    fn is_direct_element_start(&self) -> bool {
-        let mut chars = self.rest().chars();
-        matches!((chars.next(), chars.next()), (Some('<'), Some(c)) if is_name_start(c))
-    }
-
-    fn starts_flwor(&self) -> bool {
-        if self.starts_kw("for") || self.starts_kw("let") {
-            let kw_len = 3;
-            let after = self.rest()[kw_len..].trim_start();
-            return after.starts_with('$');
-        }
-        false
-    }
-
-    fn starts_computed_constructor(&self) -> bool {
-        let rest = self.rest();
-        for kw in [
-            "element",
-            "attribute",
-            "text",
-            "comment",
-            "processing-instruction",
-        ] {
-            if self.starts_kw(kw) {
-                let after = rest[kw.len()..].trim_start();
-                if matches!(kw, "text" | "comment") {
-                    if after.starts_with('{') {
-                        return true;
-                    }
-                } else if !after.starts_with('(')
-                    && !after.is_empty()
-                    && (after.starts_with('{')
-                        || after.chars().next().is_some_and(is_name_start))
+            Some(TokenKind::Percent) => {
+                let names = self.parse_annotations()?;
+                if names
+                    .iter()
+                    .any(|n| n.as_name().uri() == super::prolog::ANNOTATIONS)
                 {
-                    // Ensure there is a `{` following the constructor
-                    // name.
-                    if let Some(brace) = after.find('{') {
-                        let head = after[..brace].trim();
-                        if !head.contains('/')
-                            && !head.contains('=')
-                            && !head.contains(';')
-                        {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    fn parse_flwor(&mut self, terminators: &[char]) -> Result<XQExpr> {
-        let mut clauses = Vec::new();
-        loop {
-            self.skip_ws_and_comments()?;
-            if self.starts_kw("for") {
-                self.consume_kw("for");
-                loop {
-                    self.skip_ws_and_comments()?;
-                    self.expect_char('$')?;
-                    let var = self.parse_qname(false)?;
-                    self.skip_ws_and_comments()?;
-                    let pos_var = if self.starts_kw("at") {
-                        self.consume_kw("at");
-                        self.skip_ws_and_comments()?;
-                        self.expect_char('$')?;
-                        Some(self.parse_qname(false)?)
-                    } else {
-                        None
-                    };
-                    self.expect_kw("in")?;
-                    let raw = self.read_raw_xpath(
-                        terminators,
-                        &["for", "let", "where", "order", "count", "return"],
-                    )?;
-                    clauses.push(FlworClause::For {
-                        var,
-                        pos_var,
-                        expr: parse_xpath(&raw)?,
-                    });
-                    self.skip_ws_and_comments()?;
-                    if !self.eat_char(',') {
-                        break;
-                    }
-                }
-            } else if self.starts_kw("let") {
-                self.consume_kw("let");
-                loop {
-                    self.skip_ws_and_comments()?;
-                    self.expect_char('$')?;
-                    let var = self.parse_qname(false)?;
-                    self.skip_ws_and_comments()?;
-                    self.expect_str(":=")?;
-                    self.skip_ws_and_comments()?;
-                    let expr = if self.is_direct_element_start() {
-                        XQExpr::DirectElement(self.parse_dir_element()?)
-                    } else if self.starts_computed_constructor() {
-                        self.parse_computed_constructor()?
-                    } else {
-                        let raw = self.read_raw_xpath(
-                            terminators,
-                            &[
-                                "for", "let", "where", "order", "count",
-                                "return",
-                            ],
-                        )?;
-                        XQExpr::XPath(parse_xpath(&raw)?)
-                    };
-                    clauses.push(FlworClause::Let { var, expr });
-                    self.skip_ws_and_comments()?;
-                    if !self.eat_char(',') {
-                        break;
-                    }
-                }
-            } else if self.starts_kw("where") {
-                self.consume_kw("where");
-                let raw = self.read_raw_xpath(
-                    terminators,
-                    &["for", "let", "where", "order", "count", "return"],
-                )?;
-                clauses.push(FlworClause::Where(parse_xpath(&raw)?));
-            } else if self.starts_kw("order") {
-                self.consume_kw("order");
-                self.expect_kw("by")?;
-                loop {
-                    let raw = self.read_raw_xpath(
-                        terminators,
-                        &[
-                            "ascending",
-                            "descending",
-                            "for",
-                            "let",
-                            "where",
-                            "order",
-                            "count",
-                            "return",
-                        ],
-                    )?;
-                    self.skip_ws_and_comments()?;
-                    let descending = if self.starts_kw("descending") {
-                        self.consume_kw("descending");
-                        true
-                    } else {
-                        if self.starts_kw("ascending") {
-                            self.consume_kw("ascending");
-                        }
-                        false
-                    };
-                    clauses.push(FlworClause::OrderBy {
-                        expr: parse_xpath(&raw)?,
-                        descending,
-                    });
-                    self.skip_ws_and_comments()?;
-                    if !self.eat_char(',') {
-                        break;
-                    }
-                }
-            } else if self.starts_kw("count") {
-                self.consume_kw("count");
-                self.skip_ws_and_comments()?;
-                self.expect_char('$')?;
-                let var = self.parse_qname(false)?;
-                clauses.push(FlworClause::Count(var));
-            } else if self.starts_kw("return") {
-                self.consume_kw("return");
-                let ret = self.parse_xq_single(terminators)?;
-                return Ok(XQExpr::Flwor { clauses, ret: Box::new(ret) });
-            } else {
-                return Err(self.err("expected FLWOR clause or 'return'"));
-            }
-        }
-    }
-
-    fn parse_computed_constructor(&mut self) -> Result<XQExpr> {
-        let kw = self.parse_ncname()?;
-        match kw.as_str() {
-            "text" => {
-                self.skip_ws_and_comments()?;
-                self.expect_char('{')?;
-                let body = self.parse_xq_expr_until(&['}'])?;
-                self.expect_char('}')?;
-                Ok(XQExpr::ComputedText(Box::new(body)))
-            }
-            "comment" => {
-                self.skip_ws_and_comments()?;
-                self.expect_char('{')?;
-                let body = self.parse_xq_expr_until(&['}'])?;
-                self.expect_char('}')?;
-                Ok(XQExpr::ComputedComment(Box::new(body)))
-            }
-            "element" | "attribute" | "processing-instruction" => {
-                self.skip_ws_and_comments()?;
-                let name_raw = self.read_raw_xpath(&['{'], &[])?;
-                let name = if name_raw.trim().starts_with('(')
-                    || name_raw.trim().starts_with('$')
-                {
-                    parse_xpath(&name_raw)?
-                } else {
-                    parse_xpath(&format!("'{}'", name_raw.trim()))?
-                };
-                self.expect_char('{')?;
-                let body = self.parse_xq_expr_until(&['}'])?;
-                self.expect_char('}')?;
-                Ok(match kw.as_str() {
-                    "element" => {
-                        XQExpr::ComputedElement { name, body: Box::new(body) }
-                    }
-                    "attribute" => XQExpr::ComputedAttribute {
-                        name,
-                        body: Box::new(body),
-                    },
-                    _ => XQExpr::ComputedPI { name, body: Box::new(body) },
-                })
-            }
-            other => Err(self.err(&format!("unknown constructor '{other}'"))),
-        }
-    }
-
-    fn parse_dir_element(&mut self) -> Result<DirElement> {
-        self.expect_char('<')?;
-        let raw_name = self.parse_qname_raw()?;
-        let mut attrs = Vec::new();
-        let mut local_ns: Vec<(Option<String>, String)> = Vec::new();
-        let mut raw_attrs: Vec<(String, Vec<DirContent>)> = Vec::new();
-        loop {
-            while let Some(b) = self.src.as_bytes().get(self.pos) {
-                if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                    self.pos += 1;
-                } else {
-                    break;
-                }
-            }
-            if self.eat_str("/>") {
-                let saved_sc = self.sc.clone();
-                for (p, u) in &local_ns {
-                    match p {
-                        Some(pref) => self.sc.bind_namespace(pref, u),
-                        None => self.sc.set_default_element_namespace(u),
-                    }
-                }
-                let el_name = self.resolve_raw_qname(&raw_name, true)?;
-                for (an, av) in raw_attrs {
-                    attrs.push((self.resolve_raw_qname(&an, false)?, av));
-                }
-                self.sc = saved_sc;
-                return Ok(DirElement {
-                    name: el_name,
-                    attrs,
-                    content: Vec::new(),
-                });
-            }
-            if self.eat_char('>') {
-                break;
-            }
-            let aname = self.parse_qname_raw()?;
-            self.skip_ws_and_comments()?;
-            self.expect_char('=')?;
-            self.skip_ws_and_comments()?;
-            let aval = self.parse_dir_attr_value()?;
-            if aname == "xmlns" {
-                let uri = match aval.first() {
-                    Some(DirContent::Text(s)) => s.as_ref(),
-                    _ => "",
-                };
-                local_ns.push((None, uri.into()));
-            } else if let Some(pref) = aname.strip_prefix("xmlns:") {
-                let uri = match aval.first() {
-                    Some(DirContent::Text(s)) => s.as_ref(),
-                    _ => "",
-                };
-                local_ns.push((Some(pref.into()), uri.into()));
-            } else {
-                raw_attrs.push((aname, aval));
-            }
-        }
-
-        let saved_sc = self.sc.clone();
-        for (p, u) in &local_ns {
-            match p {
-                Some(pref) => self.sc.bind_namespace(pref, u),
-                None => self.sc.set_default_element_namespace(u),
-            }
-        }
-        let el_name = self.resolve_raw_qname(&raw_name, true)?;
-        for (an, av) in raw_attrs {
-            attrs.push((self.resolve_raw_qname(&an, false)?, av));
-        }
-
-        let mut content = Vec::new();
-        let mut text = String::new();
-        while !self.is_eof() {
-            if self.rest().starts_with("</") {
-                if !text.is_empty() {
-                    content.push(DirContent::Text(text.into_boxed_str()));
-                }
-                self.pos += 2;
-                let close = self.parse_qname_raw()?;
-                self.skip_ws_and_comments()?;
-                self.expect_char('>')?;
-                if close != raw_name {
-                    self.sc = saved_sc;
-                    return Err(self.err(&format!(
-                        "mismatched closing tag </{close}> for <{raw_name}>"
-                    )));
-                }
-                self.sc = saved_sc;
-                return Ok(DirElement { name: el_name, attrs, content });
-            }
-            if self.is_direct_element_start() {
-                if !text.is_empty() {
-                    content.push(DirContent::Text(
-                        core::mem::take(&mut text).into_boxed_str(),
+                    return Err(error(
+                        ErrorCode::Xqst0125,
+                        "an inline function has no visibility",
                     ));
                 }
-                content.push(DirContent::Element(self.parse_dir_element()?));
-                continue;
+                return self.parse_inline_function().map(Some);
             }
-            if self.rest().starts_with("{{") {
-                text.push('{');
-                self.pos += 2;
-                continue;
-            }
-            if self.rest().starts_with("}}") {
-                text.push('}');
-                self.pos += 2;
-                continue;
-            }
-            if self.eat_char('{') {
-                if !text.is_empty() {
-                    content.push(DirContent::Text(
-                        core::mem::take(&mut text).into_boxed_str(),
-                    ));
-                }
-                let expr = self.parse_xq_expr_until(&['}'])?;
-                self.skip_ws_and_comments()?;
-                self.expect_char('}')?;
-                content.push(DirContent::Expr(expr));
-                continue;
-            }
-            let ch = self.rest().chars().next().unwrap();
-            text.push(ch);
-            self.pos += ch.len_utf8();
+            Some(TokenKind::Name(_)) => {}
+            _ => return Ok(None),
         }
-        self.sc = saved_sc;
-        Err(self.err(&format!("unclosed element <{raw_name}>")))
-    }
-
-    fn parse_qname_raw(&mut self) -> Result<String> {
-        let first = self.parse_ncname()?;
-        if self.eat_char(':') {
-            let local = self.parse_ncname()?;
-            Ok(format!("{first}:{local}"))
-        } else {
-            Ok(first)
-        }
-    }
-
-    fn resolve_raw_qname(
-        &self,
-        raw: &str,
-        use_default_ns: bool,
-    ) -> Result<OwnedName> {
-        if let Some((prefix, local)) = raw.split_once(':') {
-            let uri = self.sc.namespace_uri(prefix).ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Xpst0081,
-                    format!("unbound prefix '{prefix}'"),
-                )
-            })?;
-            Ok(OwnedName::new(uri, local).with_prefix(prefix))
-        } else if use_default_ns {
-            Ok(OwnedName::new(self.sc.default_element_namespace(), raw))
-        } else {
-            Ok(OwnedName::new("", raw))
-        }
-    }
-
-    fn parse_dir_attr_value(&mut self) -> Result<Vec<DirContent>> {
-        let quote = if self.eat_char('"') {
-            '"'
-        } else if self.eat_char('\'') {
-            '\''
-        } else {
-            return Err(self.err("expected attribute value quote"));
+        let Some(TokenKind::Name(kw)) = self.peek_kind().cloned() else {
+            return Ok(None);
         };
+        let brace = self.peek_at(1) == Some(&TokenKind::LBrace);
+        // `element name {`, where the name can be any QName.
+        let named = matches!(
+            self.peek_at(1),
+            Some(
+                TokenKind::Name(_)
+                    | TokenKind::PrefixedName { .. }
+                    | TokenKind::BracedName { .. }
+            )
+        ) && self.peek_at(2) == Some(&TokenKind::LBrace);
+        let (kind, has_name) = match kw.as_ref() {
+            "ordered" | "unordered" if brace => {
+                self.advance(1);
+                return Ok(Some(self.enclosed()?.unwrap_or(EMPTY)));
+            }
+            "document" if brace => (Constructor::Document, false),
+            "text" if brace => (Constructor::Text, false),
+            "comment" if brace => (Constructor::Comment, false),
+            "element" if brace || named => (Constructor::Element, true),
+            "attribute" if brace || named => (Constructor::Attribute, true),
+            "processing-instruction" if brace || named => {
+                (Constructor::ProcessingInstruction, true)
+            }
+            "namespace" if brace || named => (Constructor::Namespace, true),
+            _ => return Ok(None),
+        };
+        self.advance(1);
+        let name = if !has_name {
+            None
+        } else if brace {
+            let expr = self
+                .enclosed()?
+                .ok_or_else(|| self.err("expected a name expression"))?;
+            Some(ConstructorName::Computed(expr))
+        } else {
+            Some(ConstructorName::Fixed(self.constructor_name(kind)?))
+        };
+        let content = self.enclosed()?;
+        let scope = self.scope();
+        Ok(Some(wrap(XQExpr::Node(NodeConstructor {
+            kind,
+            name,
+            content,
+            scope,
+        }))))
+    }
+
+    fn constructor_name(&mut self, kind: Constructor) -> Result<OwnedName> {
+        let q = self.parse_qname()?;
+        if !matches!(kind, Constructor::Element | Constructor::Attribute) {
+            return match q {
+                QNameRef::Prefixed { prefix: None, local } => {
+                    Ok(OwnedName::new("", &local))
+                }
+                _ => Err(self.err("expected a name without a prefix")),
+            };
+        }
+        let prefix = match &q {
+            QNameRef::Prefixed { prefix: Some(p), .. } => Some(p.clone()),
+            _ => None,
+        };
+        let usage = if kind == Constructor::Element {
+            NameUse::Element
+        } else {
+            NameUse::Plain
+        };
+        let name = owned(&self.state().resolve(q, usage)?);
+        Ok(match prefix {
+            Some(p) => name.with_prefix(&p),
+            None => name,
+        })
+    }
+
+    /// ```` ``[text `{expr}` text]`` ```` (§4.10).
+    fn string_constructor(&mut self) -> Result<Expr> {
+        let start = self.peek().map_or(0, |t| t.end);
+        self.seek(start);
         let mut parts = Vec::new();
         let mut text = String::new();
-        while !self.is_eof() {
-            if self.rest().starts_with("{{") {
-                text.push('{');
-                self.pos += 2;
-                continue;
-            }
-            if self.rest().starts_with("}}") {
-                text.push('}');
-                self.pos += 2;
-                continue;
-            }
-            if self.eat_char('{') {
+        loop {
+            if self.lex.rest().starts_with("]``") {
+                let end = self.lex.pos + 3;
+                self.seek(end);
+                self.fill();
                 if !text.is_empty() {
-                    parts.push(DirContent::Text(
-                        core::mem::take(&mut text).into_boxed_str(),
-                    ));
+                    parts.push(Part::Text(text.into()));
                 }
-                let expr = self.parse_xq_expr_until(&['}'])?;
-                self.skip_ws_and_comments()?;
-                self.expect_char('}')?;
-                parts.push(DirContent::Expr(expr));
+                return Ok(wrap(XQExpr::StringConstructor(parts)));
+            }
+            if self.lex.rest().starts_with("`{") {
+                if !text.is_empty() {
+                    parts.push(Part::Text(core::mem::take(&mut text).into()));
+                }
+                self.lex.pos += 1;
+                if let Some(expr) = self.embedded()? {
+                    parts.push(Part::Expr(expr));
+                }
+                if !self.lex.rest().starts_with('`') {
+                    return Err(self.err("expected '`' after '}'"));
+                }
+                self.lex.pos += 1;
                 continue;
             }
-            let ch = self.rest().chars().next().unwrap();
-            self.pos += ch.len_utf8();
-            if ch == quote {
-                if !text.is_empty() {
-                    parts.push(DirContent::Text(text.into_boxed_str()));
+            match self.lex.bump() {
+                Some(c) => text.push(c),
+                None => {
+                    return Err(self.err("unclosed string constructor"));
                 }
-                return Ok(parts);
             }
-            text.push(ch);
         }
-        Err(self.err("unterminated attribute value"))
     }
 
-    fn read_raw_xpath(
-        &mut self,
-        terminators: &[char],
-        stop_kws: &[&str],
-    ) -> Result<String> {
-        let start = self.pos;
-        let mut paren = 0usize;
-        let mut bracket = 0usize;
-        let mut brace = 0usize;
-        while !self.is_eof() {
-            let rest = self.rest();
-            if rest.starts_with("(:") {
-                self.pos += 2;
-                let mut depth = 1usize;
-                while depth > 0 {
-                    if self.is_eof() {
-                        return Err(self.err("unclosed comment"));
-                    }
-                    if self.rest().starts_with("(:") {
-                        self.pos += 2;
-                        depth += 1;
-                    } else if self.rest().starts_with(":)") {
-                        self.pos += 2;
-                        depth -= 1;
-                    } else {
-                        self.pos +=
-                            self.rest().chars().next().unwrap().len_utf8();
-                    }
-                }
-                continue;
-            }
-            let ch = rest.chars().next().unwrap();
-            if ch == '\'' || ch == '"' {
-                self.pos += 1;
-                while !self.is_eof() {
-                    let c = self.rest().chars().next().unwrap();
-                    self.pos += c.len_utf8();
-                    if c == ch {
-                        if self.eat_char(ch) {
-                            continue;
-                        }
-                        break;
-                    }
-                }
-                continue;
-            }
-            if paren == 0 && bracket == 0 && brace == 0 {
-                if terminators.contains(&ch) || ch == ',' {
-                    break;
-                }
-                let prev_is_boundary = self.pos == start
-                    || !self.src[..self.pos]
-                        .chars()
-                        .next_back()
-                        .is_some_and(is_name_cont);
-                if prev_is_boundary
-                    && stop_kws.iter().any(|kw| self.starts_kw(kw))
-                {
-                    break;
-                }
-            }
-            match ch {
-                '(' => paren += 1,
-                ')' => paren = paren.saturating_sub(1),
-                '[' => bracket += 1,
-                ']' => bracket = bracket.saturating_sub(1),
-                '{' => brace += 1,
-                '}' => brace = brace.saturating_sub(1),
-                _ => {}
-            }
-            self.pos += ch.len_utf8();
-        }
-        Ok(self.src[start..self.pos].into())
+    /// An enclosed expression inside text: tokenizes from the `{` at
+    /// the lexer's position and leaves it just after the `}`.
+    pub(crate) fn embedded(&mut self) -> Result<Option<Expr>> {
+        let start = self.lex.pos;
+        self.seek(start);
+        self.fill();
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        let expr = if self.peek_kind() == Some(&TokenKind::RBrace) {
+            None
+        } else {
+            Some(self.parse_expr()?)
+        };
+        let end = match self.peek() {
+            Some(Token { kind: TokenKind::RBrace, end, .. }) => *end,
+            _ => return Err(self.err("expected '}'")),
+        };
+        self.seek(end);
+        Ok(expr)
     }
-}
-
-fn is_name_start(c: char) -> bool {
-    c.is_alphabetic() || c == '_'
-}
-
-fn is_name_cont(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '_' | '-' | '.')
 }

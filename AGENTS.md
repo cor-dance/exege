@@ -77,7 +77,8 @@ relationship to `exi`, and what is still open.
 | `src/xdm/` | XDM 4.0 values, items, sequences, and `exi::dom::Document` adapter |
 | `src/xpath/` | XPath 4.0 lexer, AST, parser, and evaluator |
 | `src/xslt/` | XSLT 4.0 AVTs, patterns, compiler, and engine (feature `xslt`) |
-| `tests/` | Integration tests for `xdm`, `xpath`, and `xslt` |
+| `src/xquery/` | XQuery (feature `xquery`). `parser.rs` expressions, `construct.rs` direct constructors, `prolog.rs` prologs and modules, `check.rs` static checks, `program.rs` linked modules and calls, `eval.rs`, `flwor.rs`, `build.rs` node construction |
+| `tests/` | Integration tests for `xdm`, `xpath`, `xslt`, and `xquery`. `tests/w3c_*.rs` run the W3C catalogs; `tests/fots/` is what the XPath and XQuery runners share |
 | `README.md` | Project overview, build commands, and status |
 | `AGENTS.md` | Conventions, `exi` boundary, and open design questions |
 | `rustfmt.toml` | Formatting rules matching `exi` |
@@ -91,8 +92,11 @@ Default: `std`, `xml`, `xslt`.
 | `std` | Enables `exi/std`, standard library conveniences, and `math:*` |
 | `xml` | Enables `exi/xml` for `fn:parse-xml` |
 | `xslt` | Enables the XSLT 4.0 compiler and transformer (`src/xslt/`) |
+| `xquery` | Enables XQuery 3.1 with XPath 4.0 expressions (`src/xquery/`) |
 
-XQuery will layer onto XPath as a feature once designed.
+XQuery layers onto XPath. The XPath parser calls the XQuery parser
+where the grammars differ, and `Expr::XQuery` holds what only XQuery
+has. An XPath expression can never contain one.
 
 ## Build and test
 
@@ -104,6 +108,9 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 cargo clippy --all-targets --all-features -- -D warnings
 ```
+
+The W3C catalogs are not in the repo. README.md says how to fetch and
+run them. They count failures, so compare totals with the last run.
 
 Feature-gated items can't be doc links from code that is always built.
 Check `cargo doc` with features off when you add feature-gated items.

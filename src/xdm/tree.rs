@@ -111,6 +111,7 @@ pub struct TreeView<'d, 'g> {
     doc: &'d Document<'g>,
     doc_id: DocId,
     pub(crate) fragment: bool,
+    detached: Option<&'d Detached>,
 }
 
 impl<'d, 'g> TreeView<'d, 'g> {
@@ -141,7 +142,13 @@ impl<'d, 'g> TreeView<'d, 'g> {
     /// # Ok::<(), exi::Error>(())
     /// ```
     pub fn with_doc_id(doc: &'d Document<'g>, doc_id: DocId) -> Self {
-        TreeView { doc, doc_id, fragment: false, base_uri: doc.url() }
+        TreeView {
+            doc,
+            doc_id,
+            fragment: false,
+            detached: None,
+            base_uri: doc.url(),
+        }
     }
 
     /// Returns the underlying [`exi::dom::Document`].
@@ -245,7 +252,14 @@ impl<'d, 'g> TreeView<'d, 'g> {
     /// ```
     pub fn node_name(&self, id: NodeId) -> Option<Name<'d>> {
         match self.doc.kind(id) {
-            NodeKind::Element | NodeKind::Attribute => self.doc.name(id),
+            NodeKind::Element | NodeKind::Attribute => {
+                let name = self.doc.name(id)?;
+                // Nothing declares the prefix of the xml namespace.
+                if name.prefix().is_none() && name.uri() == XML_NS {
+                    return Some(name.with_prefix("xml"));
+                }
+                Some(name)
+            }
             NodeKind::ProcessingInstruction => {
                 Some(Name::local(self.doc.node_name(id)))
             }
@@ -379,6 +393,9 @@ impl<'d, 'g> TreeView<'d, 'g> {
         let parent = self.doc.parent(id)?;
         if self.fragment && Some(parent) == self.doc.root() {
             return Some(self.document_node());
+        }
+        if self.is_holder() {
+            return None;
         }
         Some(parent)
     }
@@ -530,12 +547,29 @@ impl<'d, 'g> TreeView<'d, 'g> {
                     }
                 }
             }
+            if self.isolated(el) {
+                break;
+            }
             cur = self.parent(el);
         }
         if !seen.contains(&Some("xml")) {
             out.push(NamespaceNode::new(self.doc_id, id, Some("xml"), XML_NS));
         }
         out
+    }
+
+    pub(crate) fn is_holder(&self) -> bool {
+        self.detached.is_some_and(|d| d.holder)
+    }
+
+    #[cfg(feature = "xquery")]
+    pub(crate) fn has_isolated(&self) -> bool {
+        self.detached.is_some_and(|d| !d.isolated.is_empty())
+    }
+
+    /// Whether an element does not inherit its parent's namespaces.
+    pub(crate) fn isolated(&self, el: NodeId) -> bool {
+        self.detached.is_some_and(|d| d.isolated.contains(&el))
     }
 
     /// Returns the XDM `dm:string-value` of `id`.
@@ -1090,7 +1124,8 @@ impl<'g> DocEntry<'_, 'g> {
 /// ```
 #[derive(Clone, Default)]
 pub struct DocSet<'d, 'g> {
-    docs: Vec<DocEntry<'d, 'g>>,
+    // Shared, so that a context clones in constant time.
+    docs: Rc<Vec<DocEntry<'d, 'g>>>,
     created: Rc<Created<'g>>,
     strings: Option<&'g GlobalStrings>,
 }
@@ -1117,6 +1152,17 @@ struct CreatedDoc<'g> {
     base_uri: Option<Box<str>>,
     doc: Document<'g>,
     fragment: bool,
+    detached: Detached,
+}
+
+/// How a constructed tree differs from the DOM that holds it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Detached {
+    /// The root element only holds the namespaces its attribute's
+    /// name needs. The attribute has no parent.
+    pub(crate) holder: bool,
+    /// Elements that do not inherit the namespaces of their parents.
+    pub(crate) isolated: Vec<NodeId>,
 }
 
 struct Chunk<'g> {
@@ -1182,7 +1228,7 @@ impl<'d, 'g> DocSet<'d, 'g> {
     /// ```
     pub fn from_doc(doc: &'d Document<'g>) -> Self {
         DocSet {
-            docs: vec![DocEntry::Borrowed { doc, fragment: false }],
+            docs: Rc::new(vec![DocEntry::Borrowed { doc, fragment: false }]),
             created: Rc::default(),
             strings: Some(doc.strings()),
         }
@@ -1205,7 +1251,8 @@ impl<'d, 'g> DocSet<'d, 'g> {
     pub fn add(&mut self, doc: &'d Document<'g>) -> DocId {
         self.strings.get_or_insert(doc.strings());
         let id = DocId(self.docs.len() as u32);
-        self.docs.push(DocEntry::Borrowed { doc, fragment: false });
+        Rc::make_mut(&mut self.docs)
+            .push(DocEntry::Borrowed { doc, fragment: false });
         id
     }
 
@@ -1229,7 +1276,7 @@ impl<'d, 'g> DocSet<'d, 'g> {
     pub fn add_owned(&mut self, doc: Document<'g>) -> DocId {
         self.strings.get_or_insert(doc.strings());
         let id = DocId(self.docs.len() as u32);
-        self.docs.push(DocEntry::Owned(Rc::new(doc)));
+        Rc::make_mut(&mut self.docs).push(DocEntry::Owned(Rc::new(doc)));
         id
     }
 
@@ -1348,12 +1395,23 @@ impl<'d, 'g> DocSet<'d, 'g> {
         fragment: bool,
         base: Option<&str>,
     ) -> DocId {
+        self.store_detached(doc, fragment, base, Detached::default())
+    }
+
+    pub(crate) fn store_detached(
+        &self,
+        doc: Document<'g>,
+        fragment: bool,
+        base: Option<&str>,
+        detached: Detached,
+    ) -> DocId {
         let index = self.created.len.get();
         self.created.len.set(index + 1);
         let cell = self.created.cell(index, true).unwrap();
         let _ = cell.set(CreatedDoc {
             doc,
             fragment,
+            detached,
             base_uri: base.map(Box::from),
         });
         DocId(CREATED_BASE + index as u32)
@@ -1379,6 +1437,7 @@ impl<'d, 'g> DocSet<'d, 'g> {
                 doc: &entry.doc,
                 doc_id: id,
                 fragment: entry.fragment,
+                detached: Some(&entry.detached),
                 base_uri: entry
                     .base_uri
                     .as_deref()
@@ -1395,7 +1454,7 @@ impl<'d, 'g> DocSet<'d, 'g> {
     #[cfg(feature = "xslt")]
     pub(crate) fn mark_fragment(&mut self, id: DocId) {
         if let DocEntry::Borrowed { fragment, .. } =
-            &mut self.docs[id.0 as usize]
+            &mut Rc::make_mut(&mut self.docs)[id.0 as usize]
         {
             *fragment = true;
         }
