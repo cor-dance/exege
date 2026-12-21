@@ -907,7 +907,9 @@ impl Duration {
     ) -> Result<Self> {
         let negative = total_nanos < 0;
         let abs = total_nanos.unsigned_abs();
-        let secs = (abs / 1_000_000_000) as u64;
+        let secs = u64::try_from(abs / 1_000_000_000).map_err(|_| {
+            Error::new(ErrorCode::Fodt0002, "duration seconds overflow")
+        })?;
         let rem = (abs % 1_000_000_000) as u64;
         let fraction = if rem == 0 { None } else { Some((rem, 9)) };
         Duration::new(kind, negative, 0, secs, fraction)
@@ -1220,8 +1222,8 @@ impl Atomic {
     /// assert_eq!(Atomic::double(-0.0).to_xpath_string(), "-0");
     /// assert_eq!(Atomic::double(f64::INFINITY).to_xpath_string(), "INF");
     /// assert_eq!(Atomic::double(f64::NAN).to_xpath_string(), "NaN");
-    /// assert_eq!(Atomic::double(1e6).to_xpath_string(), "1E6");
-    /// assert_eq!(Atomic::double(1e-7).to_xpath_string(), "1E-7");
+    /// assert_eq!(Atomic::double(1e6).to_xpath_string(), "1.0E6");
+    /// assert_eq!(Atomic::double(1e-7).to_xpath_string(), "1.0E-7");
     /// assert_eq!(Atomic::double(0.000_001).to_xpath_string(), "0.000001");
     /// ```
     pub fn to_xpath_string(&self) -> String {
@@ -1234,8 +1236,8 @@ impl Atomic {
             }
             Atomic::Integer(i) => i.to_string(),
             Atomic::Decimal(d) => d.to_xpath_string(),
-            Atomic::Float(f) => format_xpath_f64(*f as f64),
-            Atomic::Double(d) => format_xpath_f64(*d),
+            Atomic::Float(f) => format_xpath_float(*f),
+            Atomic::Double(d) => format_xpath_float(*d),
             Atomic::Duration(d) => d.to_xpath_string(),
             Atomic::DateTime(dt) => write_value_lexical(&Value::DateTime(*dt)),
             Atomic::Base64Binary(b) => {
@@ -1369,7 +1371,9 @@ impl Atomic {
             (Atomic::DateTime(a), Atomic::DateTime(b)) => a == b,
             (Atomic::Base64Binary(a), Atomic::Base64Binary(b)) => a == b,
             (Atomic::HexBinary(a), Atomic::HexBinary(b)) => a == b,
-            (Atomic::QName(a), Atomic::QName(b)) => a == b,
+            (Atomic::QName(a), Atomic::QName(b)) => {
+                a.as_name().is(b.as_name().uri(), b.as_name().local_name())
+            }
             _ => false,
         }
     }
@@ -1476,7 +1480,7 @@ pub fn parse_date_time(kind: DateTimeKind, s: &str) -> Result<DateTime> {
                 year: 0,
                 month: 1,
                 day: 1,
-                hour,
+                hour: hour % 24,
                 minute,
                 second,
                 fraction,
@@ -1493,22 +1497,57 @@ pub fn parse_date_time(kind: DateTimeKind, s: &str) -> Result<DateTime> {
             let (time_str, tz) = split_tz(rest)?;
             let (year, month, day) = parse_date_part(date_str)?;
             let (hour, minute, second, fraction) = parse_time_part(time_str)?;
+            let (year, month, day) = if hour == 24 {
+                civil_from_days(days_from_civil(year, month, day) + 1)?
+            } else {
+                (year, month, day)
+            };
             Ok(DateTime {
                 kind,
                 year,
                 month,
                 day,
-                hour,
+                hour: hour % 24,
                 minute,
                 second,
                 fraction,
                 tz_minutes: tz,
             })
         }
-        _ => Err(Error::new(
-            ErrorCode::Forg0001,
-            format!("unsupported DateTimeKind: {kind:?}"),
-        )),
+        _ => {
+            let (text, tz_minutes) = split_tz(raw)?;
+            let invalid =
+                || Error::new(ErrorCode::Forg0001, "invalid Gregorian date");
+            let full = match kind {
+                DateTimeKind::GYear => format!("{text}-01-01"),
+                DateTimeKind::GYearMonth => format!("{text}-01"),
+                DateTimeKind::GMonth => format!(
+                    "2000-{}-01",
+                    text.strip_prefix("--").ok_or_else(invalid)?
+                ),
+                DateTimeKind::GMonthDay => format!(
+                    "2000-{}",
+                    text.strip_prefix("--").ok_or_else(invalid)?
+                ),
+                DateTimeKind::GDay => format!(
+                    "2000-01-{}",
+                    text.strip_prefix("---").ok_or_else(invalid)?
+                ),
+                _ => unreachable!(),
+            };
+            let (year, month, day) = parse_date_part(&full)?;
+            Ok(DateTime {
+                kind,
+                year,
+                month,
+                day,
+                hour: 0,
+                minute: 0,
+                second: 0,
+                fraction: None,
+                tz_minutes,
+            })
+        }
     }
 }
 
@@ -1521,6 +1560,16 @@ fn split_tz(s: &str) -> Result<(&str, Option<i16>)> {
         let sign = s.as_bytes()[sign_idx];
         if (sign == b'+' || sign == b'-') && s.as_bytes()[sign_idx + 3] == b':'
         {
+            if !s.as_bytes()[sign_idx + 1..sign_idx + 3]
+                .iter()
+                .chain(&s.as_bytes()[sign_idx + 4..])
+                .all(u8::is_ascii_digit)
+            {
+                return Err(Error::new(
+                    ErrorCode::Forg0001,
+                    "invalid timezone digits",
+                ));
+            }
             let h: i16 =
                 s[sign_idx + 1..sign_idx + 3].parse().map_err(|_| {
                     Error::new(ErrorCode::Forg0001, "invalid timezone hour")
@@ -1558,7 +1607,16 @@ fn parse_date_part(s: &str) -> Result<(i64, u8, u8)> {
             format!("invalid date: {s:?}"),
         ));
     };
-    if ys.len() < 4 || ms.len() != 2 || ds.len() != 2 {
+    if ys.len() < 4
+        || ms.len() != 2
+        || ds.len() != 2
+        || (ys.len() > 4 && ys.starts_with('0'))
+        || !ys
+            .bytes()
+            .chain(ms.bytes())
+            .chain(ds.bytes())
+            .all(|c| c.is_ascii_digit())
+    {
         return Err(Error::new(
             ErrorCode::Forg0001,
             format!("invalid date digits: {s:?}"),
@@ -1599,7 +1657,15 @@ fn parse_time_part(s: &str) -> Result<TimePart> {
             format!("invalid time: {s:?}"),
         ));
     };
-    if hs.len() != 2 || ms.len() != 2 || ss.len() != 2 {
+    if hs.len() != 2
+        || ms.len() != 2
+        || ss.len() != 2
+        || !hs
+            .bytes()
+            .chain(ms.bytes())
+            .chain(ss.bytes())
+            .all(|c| c.is_ascii_digit())
+    {
         return Err(Error::new(
             ErrorCode::Forg0001,
             format!("invalid time digits: {s:?}"),
@@ -1614,7 +1680,14 @@ fn parse_time_part(s: &str) -> Result<TimePart> {
     let sec: u8 = ss.parse().map_err(|_| {
         Error::new(ErrorCode::Forg0001, format!("invalid second: {ss:?}"))
     })?;
-    if h > 23 || m > 59 || sec > 59 {
+    if h > 24
+        || (h == 24
+            && (m != 0
+                || sec != 0
+                || frac_str.is_some_and(|v| v.bytes().any(|c| c != b'0'))))
+        || m > 59
+        || sec > 59
+    {
         return Err(Error::new(
             ErrorCode::Forg0001,
             format!("time out of range: {s:?}"),
@@ -1666,9 +1739,10 @@ fn days_in_month(year: i64, month: u8) -> u8 {
 
 /// Converts a Gregorian civil date `(y, m, d)` to days since
 /// 1970-01-01 (Howard Hinnant's algorithm).
-pub(crate) fn days_from_civil(y: i64, m: u8, d: u8) -> i64 {
-    let m = m as i64;
-    let d = d as i64;
+pub(crate) fn days_from_civil(y: i64, m: u8, d: u8) -> i128 {
+    let y = i128::from(y);
+    let m = m as i128;
+    let d = d as i128;
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
@@ -1679,7 +1753,7 @@ pub(crate) fn days_from_civil(y: i64, m: u8, d: u8) -> i64 {
 }
 
 /// Converts days since 1970-01-01 back to Gregorian `(y, m, d)`.
-pub(crate) fn civil_from_days(z: i64) -> (i64, u8, u8) {
+fn civil_from_days(z: i128) -> Result<(i64, u8, u8)> {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -1689,18 +1763,24 @@ pub(crate) fn civil_from_days(z: i64) -> (i64, u8, u8) {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = mp + if mp < 10 { 3 } else { -9 };
-    (if m <= 2 { y + 1 } else { y }, m as u8, d as u8)
+    let year = checked_year(if m <= 2 { y + 1 } else { y })?;
+    Ok((year, m as u8, d as u8))
+}
+
+fn checked_year(year: i128) -> Result<i64> {
+    i64::try_from(year)
+        .map_err(|_| Error::new(ErrorCode::Fodt0001, "year overflow"))
 }
 
 /// Converts an [`exi::DateTime`] to UTC nanoseconds since Unix epoch.
 pub(crate) fn datetime_to_utc_nanos(dt: &DateTime) -> i128 {
     let days = if dt.kind == DateTimeKind::Time {
-        0i64
+        0i128
     } else {
         days_from_civil(dt.year, dt.month.max(1), dt.day.max(1))
     };
     let tz_secs = (dt.tz_minutes.unwrap_or(0) as i128) * 60;
-    let secs = (days as i128) * 86_400
+    let secs = days * 86_400
         + (dt.hour as i128) * 3_600
         + (dt.minute as i128) * 60
         + (dt.second as i128)
@@ -1725,17 +1805,17 @@ pub(crate) fn datetime_from_utc_nanos(
     kind: DateTimeKind,
     utc_nanos: i128,
     tz_minutes: Option<i16>,
-) -> DateTime {
+) -> Result<DateTime> {
     let local_nanos =
         utc_nanos + (tz_minutes.unwrap_or(0) as i128) * 60_000_000_000;
     let total_secs = local_nanos.div_euclid(1_000_000_000);
     let rem_nanos = local_nanos.rem_euclid(1_000_000_000) as u64;
-    let days = total_secs.div_euclid(86_400) as i64;
+    let days = total_secs.div_euclid(86_400);
     let day_secs = total_secs.rem_euclid(86_400) as u64;
     let (year, month, day) = if kind == DateTimeKind::Time {
         (0, 1, 1)
     } else {
-        civil_from_days(days)
+        civil_from_days(days)?
     };
     let hour = (day_secs / 3_600) as u8;
     let minute = ((day_secs % 3_600) / 60) as u8;
@@ -1751,7 +1831,7 @@ pub(crate) fn datetime_from_utc_nanos(
         }
         Some((val, digits))
     };
-    DateTime {
+    Ok(DateTime {
         kind,
         year,
         month,
@@ -1761,16 +1841,20 @@ pub(crate) fn datetime_from_utc_nanos(
         second: if kind == DateTimeKind::Date { 0 } else { second },
         fraction,
         tz_minutes,
-    }
+    })
 }
 
 /// Adds signed months to a date/dateTime, clamping the day of month.
-pub(crate) fn add_months(dt: &DateTime, delta_months: i64) -> DateTime {
-    let total = dt.year * 12 + (dt.month as i64 - 1) + delta_months;
-    let year = total.div_euclid(12);
+pub(crate) fn add_months(
+    dt: &DateTime,
+    delta_months: i128,
+) -> Result<DateTime> {
+    let total =
+        i128::from(dt.year) * 12 + (dt.month as i128 - 1) + delta_months;
+    let year = checked_year(total.div_euclid(12))?;
     let month = (total.rem_euclid(12) + 1) as u8;
     let day = dt.day.min(days_in_month(year, month));
-    DateTime { year, month, day, ..*dt }
+    Ok(DateTime { year, month, day, ..*dt })
 }
 
 /// Converts an EXI base-10 [`Float`] to an IEEE 754 `f64`.
@@ -1916,7 +2000,12 @@ fn parse_xpath_f64(s: &str) -> Result<f64> {
     })
 }
 
-fn format_xpath_f64(x: f64) -> String {
+fn format_xpath_float<
+    T: Into<f64> + Copy + core::fmt::Display + core::fmt::LowerExp,
+>(
+    value: T,
+) -> String {
+    let x = value.into();
     if x.is_nan() {
         return "NaN".to_string();
     }
@@ -1928,9 +2017,11 @@ fn format_xpath_f64(x: f64) -> String {
     }
     let ax = abs_f64(x);
     if (1e-6..1e6).contains(&ax) {
-        format!("{x}")
+        format!("{value}")
     } else {
-        let s = format!("{x:e}");
-        s.replace('e', "E")
+        let s = format!("{value:e}");
+        let (mantissa, exp) = s.split_once('e').unwrap();
+        let suffix = if mantissa.contains('.') { "" } else { ".0" };
+        format!("{mantissa}{suffix}E{exp}")
     }
 }

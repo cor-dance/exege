@@ -104,6 +104,48 @@ cargo build --lib --no-default-features            # no_std + alloc crate
 cargo doc --all-features --no-deps                 # documentation
 ```
 
+## W3C XPath tests
+
+The opt-in runner reads the W3C FOTS 3.1 catalog. To run one test set
+from the repository root, use
+
+```sh
+git clone --depth 1 https://github.com/w3c/qt3tests.git target/w3c-tests
+W3C_SET=fn-true cargo test --release --test w3c_xpath -- --ignored --nocapture
+```
+
+Set `W3C_TESTS` to use another checkout containing `catalog.xml`.
+Omit `W3C_SET` to run the full catalog. Record the checkout revision
+with `git -C target/w3c-tests rev-parse HEAD` when comparing runs.
+
+The runner reports failures and skips by case name. Failures make the
+command exit unsuccessfully. It supports inline XPath with an absent
+context item. It skips unsupported environments, dependencies and
+assertions. Some assertions use exege itself to evaluate XPath against
+`$result`, so the counts are a compatibility baseline for the supported
+subset. Normal Cargo tests use a small offline fixture.
+
+## XSLT 4.0 tests
+
+The opt-in runner reads the QT4CG XSLT 4.0 catalog, including earlier
+tests applicable to 4.0. Run it from the repository root with
+
+```sh
+git clone --depth 1 https://github.com/qt4cg/xslt40-test target/xslt40
+cargo test --release --test w3c_xslt -- --ignored --nocapture
+```
+
+Set `W3C_XSLT` to another checkout, `W3C_SET` to a set name, or
+`W3C_CASE` to a case name. Record `git -C target/xslt40 rev-parse HEAD`
+when comparing results. Failures make the command exit unsuccessfully.
+Ordinary Cargo tests exercise offline fixtures.
+
+The runner compares XML trees, string values, errors, XPath assertions
+and secondary outputs. It preloads local modules and literal document
+references. It reports unsupported dependencies, setup and assertions
+separately. XPath assertions use exege itself. The totals measure
+compatibility with this subset and depend on the catalog revision.
+
 ## Status
 
 Early development. XDM 4.0, XPath 4.0 core, and XSLT 4.0 core are in

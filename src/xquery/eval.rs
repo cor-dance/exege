@@ -230,8 +230,10 @@ impl Query {
         opts: &QueryOptions,
     ) -> Result<Document<'g>> {
         let (seq, mut out_doc) = self.run(doc, opts)?;
+        let Some(Item::Node(Node::Dom { doc: d_id, id })) = seq.first() else {
+            return Ok(out_doc);
+        };
         if out_doc.root().is_none()
-            && let Some(Item::Node(Node::Dom { doc: d_id, id })) = seq.first()
             && *d_id == crate::xdm::DocId(0)
             && doc.kind(*id) == exi::dom::NodeKind::Element
         {
@@ -443,9 +445,7 @@ fn eval_xq<'d, 'g>(
             let mut tmp = Document::new(dst.strings());
             let val_seq = eval_xq(body, ctx, host, &mut tmp, None)?;
             let val = join_seq_str(&val_seq, ctx)?;
-            if let Some(pid) = parent
-                && !val.is_empty()
-            {
+            if let Some(pid) = parent.filter(|_| !val.is_empty()) {
                 let t = dst.new_text(&val);
                 dst.append_child(pid, t)?;
             }

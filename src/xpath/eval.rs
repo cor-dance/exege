@@ -26,6 +26,13 @@
 //! - **Core F&O 4.0 library**: Built-in functions under `http://www.w3.org/2005/xpath-functions`
 //!   and `xs:` constructors under `http://www.w3.org/2001/XMLSchema`.
 
+mod cast;
+mod functions;
+mod ietf;
+mod numeric;
+mod picture;
+mod timezone;
+
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -303,6 +310,8 @@ const DEFAULT_MAX_SEQUENCE_LEN: usize = 1_000_000;
 
 #[derive(Clone)]
 pub struct DynamicContext<'d, 'g> {
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    now: std::time::SystemTime,
     docs: DocSet<'d, 'g>,
     context_item: Option<Item>,
     current_item: Option<Item>,
@@ -330,6 +339,8 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
     /// ```
     pub fn new(docs: DocSet<'d, 'g>) -> Self {
         DynamicContext {
+            #[cfg(all(feature = "std", not(target_os = "unknown")))]
+            now: std::time::SystemTime::now(),
             docs,
             context_item: None,
             current_item: None,
@@ -364,6 +375,8 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
         let id = docs.add(doc);
         let root_doc = Node::dom(id, doc.document_node());
         DynamicContext {
+            #[cfg(all(feature = "std", not(target_os = "unknown")))]
+            now: std::time::SystemTime::now(),
             docs,
             context_item: Some(Item::Node(root_doc.clone())),
             current_item: Some(Item::Node(root_doc)),
@@ -888,12 +901,11 @@ fn eval_expr(
                     return Ok(Sequence::from(Atomic::integer(v)));
                 }
             }
-            let f = atom.to_f64()?;
-            let v = match op {
-                UnaryOp::Plus => f,
-                UnaryOp::Minus => -f,
+            let name = match op {
+                UnaryOp::Plus => "plus",
+                UnaryOp::Minus => "minus",
             };
-            Ok(Sequence::from(Atomic::double(v)))
+            numeric::unary(name, atom, 0).map(Sequence::from)
         }
         Expr::Binary { op, left, right } => {
             eval_binary(*op, left, right, ctx, host)
@@ -950,9 +962,19 @@ fn eval_expr(
         }
         Expr::CastableAs { expr, ty } => {
             let seq = eval_expr(expr, ctx, host)?;
-            Ok(Sequence::from(Atomic::boolean(
-                eval_cast_single(&seq, ty, ctx).is_ok(),
-            )))
+            match eval_cast_single(&seq, ty, ctx) {
+                Err(e)
+                    if matches!(
+                        e.code(),
+                        ErrorCode::Xpst0080
+                            | ErrorCode::Xpst0081
+                            | ErrorCode::Xpst0003
+                    ) =>
+                {
+                    Err(e)
+                }
+                result => Ok(Sequence::from(Atomic::boolean(result.is_ok()))),
+            }
         }
         Expr::CastAs { expr, ty } => {
             let seq = eval_expr(expr, ctx, host)?;
@@ -960,16 +982,7 @@ fn eval_expr(
         }
         Expr::NamedFunctionRef { name, arity } => {
             let qn = ctx.static_ctx.resolve_function_name(name)?;
-            let f = XdmFunction::new(
-                Some(qn.clone()),
-                *arity,
-                Callable::Named {
-                    name: qn,
-                    arity: *arity,
-                    static_ctx: ctx.static_ctx.clone(),
-                },
-            );
-            Ok(Sequence::one(Item::Function(f)))
+            Ok(functions::named(qn, *arity, ctx))
         }
         Expr::InlineFunction { params, ret, body } => {
             let mut resolved = Vec::with_capacity(params.len());
@@ -1191,6 +1204,16 @@ fn eval_cast_single(
     ty: &SingleType,
     ctx: &DynamicContext<'_, '_>,
 ) -> Result<Sequence> {
+    let qn = ctx.static_ctx.resolve_element_name(&ty.name)?;
+    if qn.as_name().uri() != XS_NS {
+        return Err(Error::new(
+            ErrorCode::Xpst0003,
+            format!("unknown cast target type {}", qn.as_name().local_name()),
+        ));
+    }
+    if matches!(qn.as_name().local_name(), "NOTATION" | "anyAtomicType") {
+        return Err(Error::new(ErrorCode::Xpst0080, "invalid cast target"));
+    }
     if seq.is_empty() {
         if ty.optional {
             return Ok(Sequence::empty());
@@ -1198,13 +1221,6 @@ fn eval_cast_single(
         return Err(Error::new(
             ErrorCode::Xpty0004,
             "empty sequence cannot be cast to non-optional type",
-        ));
-    }
-    let qn = ctx.static_ctx.resolve_element_name(&ty.name)?;
-    if qn.as_name().uri() != XS_NS {
-        return Err(Error::new(
-            ErrorCode::Xpst0003,
-            format!("unknown cast target type {}", qn.as_name().local_name()),
         ));
     }
     eval_xs_cast(qn.as_name().local_name(), core::slice::from_ref(seq), ctx)
@@ -1896,22 +1912,11 @@ fn eval_binary(
             if l.is_empty() || r.is_empty() {
                 return Ok(Sequence::empty());
             }
-            let start = single_atomic(&l, ctx)?.to_f64()? as i64;
-            let end = single_atomic(&r, ctx)?.to_f64()? as i64;
-            if start > end {
-                return Ok(Sequence::empty());
-            }
-            let len = end.saturating_sub(start).saturating_add(1);
-            if len < 0 || (len as usize) > ctx.max_sequence_len {
-                return Err(Error::new(
-                    ErrorCode::LimitExceeded,
-                    format!(
-                        "range length {len} exceeds limit {}",
-                        ctx.max_sequence_len
-                    ),
-                ));
-            }
-            Ok((start..=end).map(|i| Item::from(Atomic::integer(i))).collect())
+            numeric::range(
+                single_atomic(&l, ctx)?,
+                single_atomic(&r, ctx)?,
+                ctx.max_sequence_len,
+            )
         }
         BinaryOp::Union | BinaryOp::Intersect | BinaryOp::Except => {
             let mut l = extract_nodes(&eval_expr(left, ctx, host)?)?;
@@ -2037,26 +2042,7 @@ fn eval_arith(
             _ => {}
         }
     }
-    let af = la.to_f64()?;
-    let bf = ra.to_f64()?;
-    let res = match op {
-        BinaryOp::Add => Atomic::double(af + bf),
-        BinaryOp::Sub => Atomic::double(af - bf),
-        BinaryOp::Mul => Atomic::double(af * bf),
-        BinaryOp::Div => Atomic::double(af / bf),
-        BinaryOp::Idiv => {
-            if bf == 0.0 || bf.is_nan() || af.is_nan() || af.is_infinite() {
-                return Err(Error::new(
-                    ErrorCode::Foar0001,
-                    "invalid idiv operands",
-                ));
-            }
-            Atomic::integer(trunc_f64(af / bf) as i64)
-        }
-        BinaryOp::Mod => Atomic::double(af % bf),
-        _ => unreachable!(),
-    };
-    Ok(Sequence::from(res))
+    numeric::arith(op, &la, &ra).map(Sequence::from)
 }
 
 fn eval_general_cmp(
@@ -2074,9 +2060,7 @@ fn eval_general_cmp(
         .atomize_sequence(&eval_expr(right, ctx, host)?, ctx.atomization)?;
     for a in &l {
         for b in &r {
-            if compare_atomic(a, b, true)?
-                .is_some_and(|ord| matches_cmp(op, ord))
-            {
+            if atomic_comparison(op, a, b, true)? {
                 return Ok(Sequence::from(Atomic::boolean(true)));
             }
         }
@@ -2096,11 +2080,54 @@ fn eval_value_cmp(
     if l.is_empty() || r.is_empty() {
         return Ok(Sequence::empty());
     }
-    let a = single_atomic(&l, ctx)?;
-    let b = single_atomic(&r, ctx)?;
-    let ok =
-        compare_atomic(&a, &b, false)?.is_some_and(|ord| matches_cmp(op, ord));
+    let value = |seq: &Sequence| -> Result<Atomic> {
+        match single_atomic(seq, ctx)? {
+            Atomic::UntypedAtomic(s) => Ok(Atomic::String(s)),
+            a => Ok(a),
+        }
+    };
+    let a: Atomic = value(&l)?;
+    let b: Atomic = value(&r)?;
+    let ok = atomic_comparison(op, &a, &b, false)?;
     Ok(Sequence::from(Atomic::boolean(ok)))
+}
+
+fn atomic_comparison(
+    op: BinaryOp,
+    a: &Atomic,
+    b: &Atomic,
+    general: bool,
+) -> Result<bool> {
+    let ne = matches!(op, BinaryOp::GenNe | BinaryOp::ValNe);
+    let equality = ne || matches!(op, BinaryOp::GenEq | BinaryOp::ValEq);
+    if let (Atomic::Duration(x), Atomic::Duration(y)) = (a, b) {
+        if equality {
+            return Ok(a.same_key(b) != ne);
+        }
+        if x.kind != y.kind || x.kind == DurationKind::Duration {
+            return Err(Error::new(
+                ErrorCode::Xpty0004,
+                "incomparable durations",
+            ));
+        }
+    }
+    if !equality
+        && matches!(
+            a,
+            Atomic::QName(_)
+                | Atomic::DateTime(exi::DateTime {
+                    kind: DateTimeKind::GDay
+                        | DateTimeKind::GMonth
+                        | DateTimeKind::GMonthDay
+                        | DateTimeKind::GYear
+                        | DateTimeKind::GYearMonth,
+                    ..
+                })
+        )
+    {
+        return Err(Error::new(ErrorCode::Xpty0004, "type has no ordering"));
+    }
+    Ok(compare_atomic(a, b, general)?.map_or(ne, |ord| matches_cmp(op, ord)))
 }
 
 fn matches_cmp(op: BinaryOp, ord: Ordering) -> bool {
@@ -2162,13 +2189,24 @@ fn compare_atomic(
             {
                 Ok(Some(x.cmp(y)))
             } else {
-                Ok(ai.to_f64().partial_cmp(&bi.to_f64()))
+                Ok(Some(numeric::compare(a, b)))
             }
+        }
+        (Integer(_) | Decimal(_), Integer(_) | Decimal(_)) => {
+            Ok(Some(numeric::compare(a, b)))
         }
         (x, y)
             if x.atomic_type().is_numeric()
                 && y.atomic_type().is_numeric() =>
         {
+            if !matches!(x, Double(_))
+                && !matches!(y, Double(_))
+                && (matches!(x, Float(_)) || matches!(y, Float(_)))
+            {
+                return Ok(
+                    (x.to_f64()? as f32).partial_cmp(&(y.to_f64()? as f32))
+                );
+            }
             Ok(x.to_f64()?.partial_cmp(&y.to_f64()?))
         }
         (QName(qa), QName(qb)) => {
@@ -2328,10 +2366,52 @@ fn eval_resolved_call(
     }
 
     match (local, vals) {
+        ("position" | "last", []) if ctx.position == 0 => {
+            Err(Error::new(ErrorCode::Xpdy0002, "focus is absent"))
+        }
+        #[cfg(all(feature = "std", not(target_os = "unknown")))]
+        ("current-time" | "current-date" | "current-dateTime", []) => {
+            let nanos = match ctx.now.duration_since(std::time::UNIX_EPOCH) {
+                Ok(t) => t.as_nanos() as i128,
+                Err(e) => -(e.duration().as_nanos() as i128),
+            };
+            let kind = match local {
+                "current-time" => DateTimeKind::Time,
+                "current-date" => DateTimeKind::Date,
+                _ => DateTimeKind::DateTime,
+            };
+            Ok(Sequence::from(Atomic::DateTime(datetime_from_utc_nanos(
+                kind,
+                nanos,
+                Some(0),
+            )?)))
+        }
         ("position", []) => {
             Ok(Sequence::from(Atomic::integer(ctx.position as i64)))
         }
         ("last", []) => Ok(Sequence::from(Atomic::integer(ctx.size as i64))),
+        ("error", []) => Err(Error::new(ErrorCode::Foer0000, "fn:error()")),
+        ("trace", [input] | [input, _]) => {
+            if let Some(label) = vals.get(1) {
+                if !matches!(
+                    single_atomic(label, ctx)?,
+                    Atomic::String(_)
+                        | Atomic::UntypedAtomic(_)
+                        | Atomic::AnyUri(_)
+                ) {
+                    return Err(Error::new(
+                        ErrorCode::Xpty0004,
+                        "expected trace label",
+                    ));
+                }
+            }
+            // Hosts may supply a trace sink. The core has no output
+            // stream.
+            if let Some(result) = host.and_then(|h| h.call(qn, vals, ctx)) {
+                result?;
+            }
+            Ok(input.clone())
+        }
         ("true", []) => Ok(Sequence::from(Atomic::boolean(true))),
         ("false", []) => Ok(Sequence::from(Atomic::boolean(false))),
         ("root", []) => {
@@ -2465,6 +2545,78 @@ fn eval_resolved_call(
                 .unwrap_or_default();
             Ok(Sequence::from(Atomic::string(&normalize_space(&s))))
         }
+        ("function-lookup", [name, arity]) => {
+            functions::lookup(name, arity, ctx)
+        }
+        (
+            "local-name-from-QName"
+            | "namespace-uri-from-QName"
+            | "prefix-from-QName",
+            [arg],
+        ) => {
+            if arg.is_empty() {
+                return Ok(Sequence::empty());
+            }
+            let Atomic::QName(q) = single_atomic(arg, ctx)? else {
+                return Err(Error::new(ErrorCode::Xpty0004, "expected QName"));
+            };
+            let name = q.as_name();
+            Ok(match local {
+                "local-name-from-QName" => {
+                    Sequence::from(Atomic::string(name.local_name()))
+                }
+                "namespace-uri-from-QName" => {
+                    Sequence::from(Atomic::any_uri(name.uri()))
+                }
+                _ => name
+                    .prefix()
+                    .map(|s| Sequence::from(Atomic::string(s)))
+                    .unwrap_or_default(),
+            })
+        }
+        ("encode-for-uri" | "iri-to-uri" | "escape-html-uri", [arg]) => Ok(
+            Sequence::from(functions::escape(local, &opt_string(arg, ctx)?)),
+        ),
+        (
+            "contains" | "starts-with" | "ends-with" | "substring-before"
+            | "substring-after" | "compare" | "contains-token" | "deep-equal"
+            | "index-of",
+            [_, _, collation],
+        )
+        | ("min" | "max" | "distinct-values", [_, collation]) => {
+            if opt_string(collation, ctx)?
+                != "http://www.w3.org/2005/xpath-functions/collation/codepoint"
+            {
+                return Err(Error::new(
+                    ErrorCode::Foch0002,
+                    "unsupported collation",
+                ));
+            }
+            eval_resolved_call(qn, &vals[..vals.len() - 1], ctx, host)
+        }
+        ("codepoint-equal", [a, b]) => {
+            if a.is_empty() || b.is_empty() {
+                return Ok(Sequence::empty());
+            }
+            Ok(Sequence::from(Atomic::boolean(
+                opt_string(a, ctx)? == opt_string(b, ctx)?,
+            )))
+        }
+        ("contains-token", [items, token]) => {
+            let token = opt_string(token, ctx)?;
+            let token = token.trim_matches([' ', '\t', '\n', '\r']);
+            for i in items.iter() {
+                if !token.is_empty()
+                    && ctx
+                        .item_string(i)?
+                        .split([' ', '\t', '\n', '\r'])
+                        .any(|s| s == token)
+                {
+                    return Ok(Sequence::from(Atomic::boolean(true)));
+                }
+            }
+            Ok(Sequence::from(Atomic::boolean(false)))
+        }
         ("contains", [hay, needle]) => {
             let h = opt_string(hay, ctx)?;
             let n = opt_string(needle, ctx)?;
@@ -2551,43 +2703,32 @@ fn eval_resolved_call(
             };
             Ok(Sequence::from(Atomic::double(f)))
         }
-        ("abs", [arg]) => {
+        (
+            "abs" | "floor" | "ceiling" | "round" | "round-half-to-even",
+            [arg],
+        )
+        | ("round" | "round-half-to-even", [arg, _]) => {
             if arg.is_empty() {
                 return Ok(Sequence::empty());
             }
-            let f = single_atomic(arg, ctx)?.to_f64()?;
-            Ok(Sequence::from(Atomic::double(abs_f64(f))))
+            let precision = match vals.get(1) {
+                None => 0,
+                Some(p) => match single_atomic(p, ctx)? {
+                    Atomic::Integer(Integer::Small(n)) => n,
+                    _ => {
+                        return Err(Error::new(
+                            ErrorCode::Xpty0004,
+                            "expected integer precision",
+                        ));
+                    }
+                },
+            };
+            numeric::unary(local, single_atomic(arg, ctx)?, precision)
+                .map(Sequence::from)
         }
-        ("floor", [arg]) => {
-            if arg.is_empty() {
-                return Ok(Sequence::empty());
-            }
-            let f = single_atomic(arg, ctx)?.to_f64()?;
-            Ok(Sequence::from(Atomic::double(floor_f64(f))))
+        ("sum" | "avg" | "min" | "max", [_]) | ("sum", [_, _]) => {
+            numeric::aggregate(local, vals, ctx)
         }
-        ("ceiling", [arg]) => {
-            if arg.is_empty() {
-                return Ok(Sequence::empty());
-            }
-            let f = single_atomic(arg, ctx)?.to_f64()?;
-            Ok(Sequence::from(Atomic::double(ceil_f64(f))))
-        }
-        ("round", [arg]) => {
-            if arg.is_empty() {
-                return Ok(Sequence::empty());
-            }
-            let f = single_atomic(arg, ctx)?.to_f64()?;
-            Ok(Sequence::from(Atomic::double(round_xpath_f64(f))))
-        }
-        ("sum", [arg]) => {
-            let mut acc = 0.0f64;
-            for item in arg.iter() {
-                acc += ctx.item_f64(item)?;
-            }
-            Ok(Sequence::from(Atomic::double(acc)))
-        }
-        ("min", [arg]) => eval_minmax(arg, false, ctx),
-        ("max", [arg]) => eval_minmax(arg, true, ctx),
         ("name", []) => node_name_str(ctx.require_context_node()?, ctx, true),
         ("name", [arg]) => match arg.first() {
             None => Ok(Sequence::from(Atomic::string(""))),
@@ -2717,10 +2858,11 @@ fn eval_resolved_call(
                 let cp = ctx.item_f64(item)? as i64;
                 let ch = u32::try_from(cp)
                     .ok()
+                    .filter(|n|matches!(n,9|10|13|32..=0xd7ff|0xe000..=0xfffd|0x10000..=0x10ffff))
                     .and_then(char::from_u32)
                     .ok_or_else(|| {
                         Error::new(
-                            ErrorCode::Foca0002,
+                            ErrorCode::Foch0001,
                             format!("invalid Unicode codepoint: {cp}"),
                         )
                     })?;
@@ -2747,16 +2889,18 @@ fn eval_resolved_call(
             };
             Ok(Sequence::from(Atomic::integer(ord)))
         }
-        ("format-number", [val, pic]) => {
-            let picture = single_atomic(pic, ctx)?.to_xpath_string();
-            let num = if val.is_empty() {
-                f64::NAN
-            } else {
-                ctx.item_f64(val.first().unwrap())?
-            };
-            Ok(Sequence::from(Atomic::string(&format_number_xpath(
-                num, &picture,
-            ))))
+        ("format-integer", [_, _] | [_, _, _]) => picture::integer(vals, ctx),
+        (
+            "format-date" | "format-time" | "format-dateTime",
+            [_, _] | [_, _, _, _, _],
+        ) => picture::date(local, vals, ctx),
+        ("format-number", [_, _] | [_, _, _]) => {
+            picture::number::format_number(vals, ctx)
+        }
+        ("QName", [uri, name]) => {
+            let uri = opt_string(uri, ctx)?;
+            cast::qname(&opt_string(name, ctx)?, Some(&uri), ctx)
+                .map(Sequence::from)
         }
         ("function-arity", [f]) => {
             let item = single_item(f)?;
@@ -2945,6 +3089,21 @@ fn eval_resolved_call(
             let s = single_atomic(arg, ctx)?.to_xpath_string();
             crate::xpath::json::parse_json(&s)
         }
+        ("parse-ietf-date", [arg]) => ietf::parse_date(arg, ctx),
+        ("dateTime", [date, time]) => timezone::combine(date, time, ctx),
+        ("implicit-timezone", []) => timezone::offset(0),
+        (
+            "timezone-from-date"
+            | "timezone-from-time"
+            | "timezone-from-dateTime",
+            [_],
+        )
+        | (
+            "adjust-date-to-timezone"
+            | "adjust-time-to-timezone"
+            | "adjust-dateTime-to-timezone",
+            [_] | [_, _],
+        ) => timezone::apply(local, vals, ctx),
         ("year-from-dateTime", [arg]) | ("year-from-date", [arg]) => {
             dt_component(arg, ctx, |dt| Atomic::integer(dt.year))
         }
@@ -2962,12 +3121,7 @@ fn eval_resolved_call(
         }
         ("seconds-from-dateTime", [arg]) | ("seconds-from-time", [arg]) => {
             dt_component(arg, ctx, |dt| {
-                let f = dt.second as f64
-                    + match dt.fraction {
-                        Some((v, d)) => (v as f64) / pow10_f64(d),
-                        None => 0.0,
-                    };
-                Atomic::double(f)
+                seconds(dt.second.into(), dt.fraction, false)
             })
         }
         ("years-from-duration", [arg]) => dur_component(arg, ctx, |d| {
@@ -2991,12 +3145,7 @@ fn eval_resolved_call(
             Atomic::integer(if d.negative { -m } else { m })
         }),
         ("seconds-from-duration", [arg]) => dur_component(arg, ctx, |d| {
-            let s = (d.seconds % 60) as f64
-                + match d.fraction {
-                    Some((v, dig)) => (v as f64) / pow10_f64(dig),
-                    None => 0.0,
-                };
-            Atomic::double(if d.negative { -s } else { s })
+            seconds(d.seconds % 60, d.fraction, d.negative)
         }),
         _ => {
             if let Some(res) = host.and_then(|h| h.call(qn, vals, ctx)) {
@@ -3290,7 +3439,7 @@ fn sort_with_keys(
         let keys = ctx.docs.atomize_sequence(&key_seq, ctx.atomization)?;
         keyed.push((keys, it.clone()));
     }
-    keyed.sort_by(|(a, _), (b, _)| compare_key_vecs(a, b));
+    sort_keys(&mut keyed)?;
     for (slot, (_, it)) in items.iter_mut().zip(keyed) {
         *slot = it;
     }
@@ -3313,22 +3462,80 @@ fn sort_seqs_with_keys(
         let keys = ctx.docs.atomize_sequence(&key_seq, ctx.atomization)?;
         keyed.push((keys, m.clone()));
     }
-    keyed.sort_by(|(a, _), (b, _)| compare_key_vecs(a, b));
+    sort_keys(&mut keyed)?;
     for (slot, (_, m)) in members.iter_mut().zip(keyed) {
         *slot = m;
     }
     Ok(())
 }
 
-fn compare_key_vecs(a: &[Atomic], b: &[Atomic]) -> Ordering {
-    for (x, y) in a.iter().zip(b.iter()) {
-        if let Ok(Some(ord)) = compare_atomic(x, y, false) {
+// Pairwise numeric promotion can be non-transitive. Choose a
+// common type for each key position before calling Rust's sort.
+fn sort_keys<T>(keyed: &mut [(Vec<Atomic>, T)]) -> Result<()> {
+    use AtomicType::*;
+    let mut types: Vec<AtomicType> = Vec::new();
+    for (keys, _) in keyed.iter() {
+        for (i, key) in keys.iter().enumerate() {
+            let ty = match key.atomic_type() {
+                UntypedAtomic | AnyUri => String,
+                Integer => Decimal,
+                QName | Duration | GYear | GMonth | GDay | GYearMonth
+                | GMonthDay => {
+                    return Err(Error::new(
+                        ErrorCode::Xpty0004,
+                        "unordered sort key",
+                    ));
+                }
+                ty => ty,
+            };
+            if i == types.len() {
+                types.push(ty);
+                continue;
+            }
+            let common = &mut types[i];
+            if *common != ty {
+                if !common.is_numeric() || !ty.is_numeric() {
+                    return Err(Error::new(
+                        ErrorCode::Xpty0004,
+                        "incompatible sort keys",
+                    ));
+                }
+                *common = if *common == Double || ty == Double {
+                    Double
+                } else {
+                    Float
+                };
+            }
+        }
+    }
+    for (keys, _) in keyed.iter_mut() {
+        for (key, ty) in keys.iter_mut().zip(&types) {
+            match ty {
+                Double => *key = Atomic::double(key.to_f64()?),
+                Float => *key = Atomic::float(key.to_f64()? as f32),
+                _ => (),
+            }
+        }
+    }
+    keyed.sort_by(|(a, _), (b, _)| {
+        for (x, y) in a.iter().zip(b) {
+            let ord = match compare_atomic(x, y, false) {
+                Ok(Some(order)) => order,
+                // NaNs precede other numeric keys and compare equal to
+                // each other.
+                Ok(None) => y
+                    .to_f64()
+                    .is_ok_and(f64::is_nan)
+                    .cmp(&x.to_f64().is_ok_and(f64::is_nan)),
+                Err(_) => unreachable!("validated sort keys"),
+            };
             if ord != Ordering::Equal {
                 return ord;
             }
         }
-    }
-    a.len().cmp(&b.len())
+        a.len().cmp(&b.len())
+    });
+    Ok(())
 }
 
 fn deep_equal_seq(
@@ -3492,109 +3699,6 @@ fn deep_equal_node(
     }
 }
 
-fn format_number_xpath(value: f64, picture: &str) -> String {
-    if value.is_nan() {
-        return String::from("NaN");
-    }
-    let (pos_pic, neg_pic_opt) = match picture.split_once(';') {
-        Some((p, n)) => (p, Some(n)),
-        None => (picture, None),
-    };
-    let is_neg = value.is_sign_negative();
-    let (active, prefix_minus) = if is_neg {
-        match neg_pic_opt {
-            Some(np) => (np, false),
-            None => (pos_pic, true),
-        }
-    } else {
-        (pos_pic, false)
-    };
-    let abs_val = abs_f64(value);
-    if abs_val.is_infinite() {
-        return if prefix_minus {
-            String::from("-Infinity")
-        } else {
-            String::from("Infinity")
-        };
-    }
-
-    // Split prefix, pattern body, suffix around digits / `.` / `,`
-    let is_pat = |c: char| matches!(c, '0' | '#' | '.' | ',');
-    let start = active.find(is_pat).unwrap_or(active.len());
-    let end = active.rfind(is_pat).map_or(start, |i| i + 1);
-    let prefix = &active[..start];
-    let body = &active[start..end];
-    let suffix = &active[end..];
-
-    let mut scaled = abs_val;
-    if prefix.contains('%') || suffix.contains('%') {
-        scaled *= 100.0;
-    } else if prefix.contains('‰') || suffix.contains('‰') {
-        scaled *= 1000.0;
-    }
-
-    let (int_pat, frac_pat) = match body.split_once('.') {
-        Some((i, f)) => (i, f),
-        None => (body, ""),
-    };
-    let min_int = int_pat.chars().filter(|&c| c == '0').count();
-    let min_frac = frac_pat.chars().filter(|&c| c == '0').count();
-    let max_frac = frac_pat.chars().filter(|&c| c == '0' || c == '#').count();
-
-    let group_size = int_pat
-        .rfind(',')
-        .map(|pos| {
-            int_pat[pos + 1..]
-                .chars()
-                .filter(|&c| c == '0' || c == '#')
-                .count()
-        })
-        .filter(|&n| n > 0);
-
-    let formatted = format!("{scaled:.max_frac$}");
-    let (raw_int, raw_frac) = match formatted.split_once('.') {
-        Some((i, f)) => (i, f),
-        None => (formatted.as_str(), ""),
-    };
-
-    let mut int_digits = raw_int.to_string();
-    if int_digits == "0" && min_int == 0 && !raw_frac.is_empty() {
-        int_digits.clear();
-    }
-    while int_digits.len() < min_int {
-        int_digits.insert(0, '0');
-    }
-
-    let mut out = String::new();
-    if prefix_minus {
-        out.push('-');
-    }
-    out.push_str(prefix);
-
-    if let Some(gs) = group_size {
-        let len = int_digits.len();
-        for (idx, ch) in int_digits.chars().enumerate() {
-            if idx > 0 && (len - idx) % gs == 0 {
-                out.push(',');
-            }
-            out.push(ch);
-        }
-    } else {
-        out.push_str(&int_digits);
-    }
-
-    let mut frac_digits = raw_frac.to_string();
-    while frac_digits.len() > min_frac && frac_digits.ends_with('0') {
-        frac_digits.pop();
-    }
-    if !frac_digits.is_empty() {
-        out.push('.');
-        out.push_str(&frac_digits);
-    }
-    out.push_str(suffix);
-    out
-}
-
 fn eval_xs_cast(
     local: &str,
     vals: &[Sequence],
@@ -3610,49 +3714,17 @@ fn eval_xs_cast(
         return Ok(Sequence::empty());
     }
     let atom = single_atomic(&vals[0], ctx)?;
-    let s = atom.to_xpath_string();
-    let res = match local {
-        "string" => Atomic::string(&s),
-        "untypedAtomic" => Atomic::untyped(&s),
-        "boolean" => match atom {
-            Atomic::Boolean(b) => Atomic::boolean(b),
-            _ => Atomic::boolean(parse_bool(&s)?),
-        },
-        "integer" => Atomic::Integer(Integer::parse(&s)?),
-        "decimal" => Atomic::Decimal(DecimalValue::parse(&s)?),
-        "double" => Atomic::double(atom.to_f64()?),
-        "float" => Atomic::float(atom.to_f64()? as f32),
-        "anyURI" => Atomic::any_uri(&s),
-        "date" => Atomic::DateTime(parse_date_time(DateTimeKind::Date, &s)?),
-        "dateTime" => {
-            Atomic::DateTime(parse_date_time(DateTimeKind::DateTime, &s)?)
-        }
-        "time" => Atomic::DateTime(parse_date_time(DateTimeKind::Time, &s)?),
-        "duration" => {
-            Atomic::Duration(Duration::parse(DurationKind::Duration, &s)?)
-        }
-        "yearMonthDuration" => {
-            Atomic::Duration(Duration::parse(DurationKind::YearMonth, &s)?)
-        }
-        "dayTimeDuration" => {
-            Atomic::Duration(Duration::parse(DurationKind::DayTime, &s)?)
-        }
-        _ => {
-            return Err(Error::new(
-                ErrorCode::Xpst0017,
-                format!("unknown constructor xs:{local}/1"),
-            ));
-        }
-    };
-    Ok(Sequence::from(res))
+    cast::convert(atom, local, ctx).map(Sequence::from)
 }
 
-fn pow10_f64(exp: u8) -> f64 {
-    let mut v = 1.0f64;
-    for _ in 0..exp {
-        v *= 10.0;
-    }
-    v
+fn seconds(whole: u64, fraction: Option<(u64, u8)>, negative: bool) -> Atomic {
+    let (val, digits) = fraction.unwrap_or((0, 0));
+    Atomic::Decimal(DecimalValue::Small(exi::Decimal::new(
+        negative && (whole != 0 || val != 0),
+        whole,
+        val,
+        digits,
+    )))
 }
 
 fn dt_component(
@@ -3688,6 +3760,12 @@ fn dur_component(
     }
 }
 
+fn duration_nanos(d: &Duration) -> Result<i128> {
+    d.to_signed_nanos().ok_or_else(|| {
+        Error::new(ErrorCode::Xpty0004, "expected dayTimeDuration")
+    })
+}
+
 fn eval_temporal_arith(
     op: BinaryOp,
     la: &Atomic,
@@ -3697,34 +3775,68 @@ fn eval_temporal_arith(
         (BinaryOp::Sub, Atomic::DateTime(a), Atomic::DateTime(b))
             if a.kind == b.kind =>
         {
+            if !matches!(
+                a.kind,
+                DateTimeKind::Time
+                    | DateTimeKind::Date
+                    | DateTimeKind::DateTime
+            ) {
+                return Err(Error::new(
+                    ErrorCode::Xpty0004,
+                    "cannot subtract partial dates",
+                ));
+            }
             let diff = datetime_to_utc_nanos(a) - datetime_to_utc_nanos(b);
-            Ok(Some(Atomic::Duration(Duration::from_signed_nanos(
-                DurationKind::DayTime,
-                diff,
-            )?)))
+            let duration =
+                Duration::from_signed_nanos(DurationKind::DayTime, diff)
+                    .map_err(|_| {
+                        Error::new(
+                            ErrorCode::Fodt0001,
+                            "date difference overflow",
+                        )
+                    })?;
+            Ok(Some(Atomic::Duration(duration)))
+        }
+        (BinaryOp::Add, Atomic::Duration(_), Atomic::DateTime(_)) => {
+            eval_temporal_arith(op, ra, la)
         }
         (
             BinaryOp::Add | BinaryOp::Sub,
             Atomic::DateTime(dt),
             Atomic::Duration(d),
         ) => {
-            let sign: i128 = if op == BinaryOp::Sub { -1 } else { 1 };
-            let mut out = *dt;
-            if d.months != 0 {
-                let dm = (d.months as i64)
-                    * (if d.negative { -1 } else { 1 })
-                    * (sign as i64);
-                out = add_months(&out, dm);
-            }
-            if d.seconds != 0 || d.fraction.is_some() {
-                let dn = d.to_signed_nanos().unwrap_or(0) * sign;
-                let base = datetime_to_utc_nanos(&out);
-                out = datetime_from_utc_nanos(
-                    out.kind,
-                    base + dn,
-                    out.tz_minutes,
-                );
-            }
+            let sign =
+                if (op == BinaryOp::Sub) != d.negative { -1 } else { 1 };
+            let out = match (dt.kind, d.kind) {
+                (
+                    DateTimeKind::Date | DateTimeKind::DateTime,
+                    DurationKind::YearMonth,
+                ) => add_months(dt, sign * i128::from(d.months))?,
+                (
+                    DateTimeKind::Date
+                    | DateTimeKind::DateTime
+                    | DateTimeKind::Time,
+                    DurationKind::DayTime,
+                ) => {
+                    let dn = duration_nanos(d)?;
+                    let base = datetime_to_utc_nanos(dt);
+                    datetime_from_utc_nanos(
+                        dt.kind,
+                        if op == BinaryOp::Sub {
+                            base - dn
+                        } else {
+                            base + dn
+                        },
+                        dt.tz_minutes,
+                    )?
+                }
+                _ => {
+                    return Err(Error::new(
+                        ErrorCode::Xpty0004,
+                        "incompatible date and duration",
+                    ));
+                }
+            };
             Ok(Some(Atomic::DateTime(out)))
         }
         (
@@ -3733,17 +3845,16 @@ fn eval_temporal_arith(
             Atomic::Duration(b),
         ) => {
             let sign: i128 = if op == BinaryOp::Sub { -1 } else { 1 };
-            if a.months == 0 && b.months == 0 {
-                let sum = a.to_signed_nanos().unwrap_or(0)
-                    + b.to_signed_nanos().unwrap_or(0) * sign;
+            if a.kind == DurationKind::DayTime
+                && b.kind == DurationKind::DayTime
+            {
+                let sum = duration_nanos(a)? + duration_nanos(b)? * sign;
                 Ok(Some(Atomic::Duration(Duration::from_signed_nanos(
                     DurationKind::DayTime,
                     sum,
                 )?)))
-            } else if a.seconds == 0
-                && a.fraction.is_none()
-                && b.seconds == 0
-                && b.fraction.is_none()
+            } else if a.kind == DurationKind::YearMonth
+                && b.kind == DurationKind::YearMonth
             {
                 let ma = if a.negative {
                     -(a.months as i128)
@@ -3759,7 +3870,9 @@ fn eval_temporal_arith(
                 Ok(Some(Atomic::Duration(Duration::new(
                     DurationKind::YearMonth,
                     sum < 0,
-                    sum.unsigned_abs() as u64,
+                    u64::try_from(sum.unsigned_abs()).map_err(|_| {
+                        Error::new(ErrorCode::Fodt0002, "months overflow")
+                    })?,
                     0,
                     None,
                 )?)))
@@ -3770,124 +3883,72 @@ fn eval_temporal_arith(
                 ))
             }
         }
-        (BinaryOp::Mul, Atomic::Duration(d), n)
+        (BinaryOp::Mul | BinaryOp::Div, Atomic::Duration(d), n)
         | (BinaryOp::Mul, n, Atomic::Duration(d))
             if n.atomic_type().is_numeric() =>
         {
+            if d.kind == DurationKind::Duration {
+                return Err(Error::new(
+                    ErrorCode::Xpty0004,
+                    "expected a duration subtype",
+                ));
+            }
             let f = n.to_f64()?;
-            if f.is_nan() || f.is_infinite() {
+            if f.is_nan() {
+                return Err(Error::new(
+                    ErrorCode::Foca0005,
+                    "duration factor is NaN",
+                ));
+            }
+            let divide = op == BinaryOp::Div;
+            if (divide && f == 0.0) || (!divide && f.is_infinite()) {
                 return Err(Error::new(
                     ErrorCode::Fodt0002,
-                    "duration multiplied by non-finite number",
+                    "duration overflow",
                 ));
             }
-            if d.months == 0 {
-                let nanos = (d.to_signed_nanos().unwrap_or(0) as f64) * f;
-                Ok(Some(Atomic::Duration(Duration::from_signed_nanos(
-                    DurationKind::DayTime,
-                    round_xpath_f64(nanos) as i128,
-                )?)))
+            let scale =
+                |v: f64| round_xpath_f64(if divide { v / f } else { v * f });
+            let out = if d.kind == DurationKind::DayTime {
+                let nanos = scale(duration_nanos(d)? as f64);
+                Duration::from_signed_nanos(d.kind, nanos as i128)?
             } else {
-                let m = if d.negative {
+                let n = scale(if d.negative {
                     -(d.months as f64)
                 } else {
                     d.months as f64
-                };
-                let res = round_xpath_f64(m * f) as i64;
-                Ok(Some(Atomic::Duration(Duration::new(
-                    DurationKind::YearMonth,
-                    res < 0,
-                    res.unsigned_abs(),
-                    0,
-                    None,
-                )?)))
-            }
-        }
-        (BinaryOp::Div, Atomic::Duration(d), n)
-            if n.atomic_type().is_numeric() =>
-        {
-            let f = n.to_f64()?;
-            if f == 0.0 {
-                return Err(Error::new(
-                    ErrorCode::Foar0001,
-                    "duration division by zero",
-                ));
-            }
-            if d.months == 0 {
-                let nanos = (d.to_signed_nanos().unwrap_or(0) as f64) / f;
-                Ok(Some(Atomic::Duration(Duration::from_signed_nanos(
-                    DurationKind::DayTime,
-                    round_xpath_f64(nanos) as i128,
-                )?)))
-            } else {
-                let m = if d.negative {
-                    -(d.months as f64)
-                } else {
-                    d.months as f64
-                };
-                let res = round_xpath_f64(m / f) as i64;
-                Ok(Some(Atomic::Duration(Duration::new(
-                    DurationKind::YearMonth,
-                    res < 0,
-                    res.unsigned_abs(),
-                    0,
-                    None,
-                )?)))
-            }
-        }
-        (BinaryOp::Div, Atomic::Duration(a), Atomic::Duration(b)) => {
-            if a.months == 0 && b.months == 0 {
-                let bn = b.to_signed_nanos().unwrap_or(0);
-                if bn == 0 {
+                });
+                if abs_f64(n) >= u64::MAX as f64 {
                     return Err(Error::new(
-                        ErrorCode::Foar0001,
-                        "duration division by zero",
+                        ErrorCode::Fodt0002,
+                        "duration months overflow",
                     ));
                 }
-                let ratio =
-                    (a.to_signed_nanos().unwrap_or(0) as f64) / (bn as f64);
-                Ok(Some(Atomic::double(ratio)))
-            } else {
-                Err(Error::new(
+                Duration::new(d.kind, n < 0.0, abs_f64(n) as u64, 0, None)?
+            };
+            Ok(Some(Atomic::Duration(out)))
+        }
+        (BinaryOp::Div, Atomic::Duration(a), Atomic::Duration(b)) => {
+            if a.kind != b.kind || a.kind == DurationKind::Duration {
+                return Err(Error::new(
                     ErrorCode::Xpty0004,
-                    "duration division requires dayTimeDuration operands",
-                ))
+                    "incompatible durations",
+                ));
             }
+            let units = |d: &Duration| {
+                let n = if d.kind == DurationKind::DayTime {
+                    duration_nanos(d)?
+                } else if d.negative {
+                    -i128::from(d.months)
+                } else {
+                    i128::from(d.months)
+                };
+                Integer::parse(&n.to_string()).map(Atomic::Integer)
+            };
+            numeric::arith(BinaryOp::Div, &units(a)?, &units(b)?).map(Some)
         }
         _ => Ok(None),
     }
-}
-
-fn eval_minmax(
-    seq: &Sequence,
-    is_max: bool,
-    ctx: &DynamicContext<'_, '_>,
-) -> Result<Sequence> {
-    let mut best: Option<f64> = None;
-    for item in seq.iter() {
-        let v = ctx.item_f64(item)?;
-        if v.is_nan() {
-            return Ok(Sequence::from(Atomic::double(f64::NAN)));
-        }
-        best = Some(match best {
-            None => v,
-            Some(cur) if is_max => {
-                if v > cur {
-                    v
-                } else {
-                    cur
-                }
-            }
-            Some(cur) => {
-                if v < cur {
-                    v
-                } else {
-                    cur
-                }
-            }
-        });
-    }
-    Ok(best.map(|v| Sequence::from(Atomic::double(v))).unwrap_or_default())
 }
 
 fn opt_string(seq: &Sequence, ctx: &DynamicContext<'_, '_>) -> Result<String> {

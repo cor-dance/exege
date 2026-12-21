@@ -404,6 +404,12 @@ impl<'a> Lexer<'a> {
                 ));
             }
         }
+        if self.peek().is_some_and(is_ncname_start) {
+            return Err(Error::new(
+                ErrorCode::Xpst0003,
+                "missing separator after numeric literal",
+            ));
+        }
         let text = self.src[start..self.pos].into();
         if has_exp {
             Ok(TokenKind::DoubleLit(text))
@@ -499,10 +505,12 @@ impl<'a> Lexer<'a> {
     }
 }
 
-fn is_ncname_start(c: char) -> bool {
+pub(super) fn is_ncname_start(c: char) -> bool {
     c == '_' || c.is_alphabetic()
 }
 
-fn is_ncname_char(c: char) -> bool {
-    is_ncname_start(c) || c.is_ascii_digit() || c == '-' || c == '.'
+pub(super) fn is_ncname_char(c: char) -> bool {
+    is_ncname_start(c)
+        || c.is_ascii_digit()
+        || matches!(c,'-'|'.'|'\u{B7}'|'\u{0300}'..='\u{036F}'|'\u{203F}'..='\u{2040}')
 }

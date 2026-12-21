@@ -585,3 +585,319 @@ fn fo40_additions_and_runtime_limits() {
         ErrorCode::LimitExceeded
     );
 }
+
+#[test]
+fn date_arithmetic_boundaries() {
+    let strings = pool();
+    let doc = Document::parse_xml(&strings, b"<r/>").unwrap();
+    let early = "xs:date('-25252734927766555-06-07+02:00')";
+    let late = "xs:date('25252734927766555-07-28')";
+    assert_eq!(eval_str(&format!("{early} lt {late}"), &doc), "true");
+    assert_eq!(
+        evaluate(&format!("{late} - {early}"), &doc).unwrap_err().code(),
+        ErrorCode::Fodt0001
+    );
+    for (expr, expected) in [
+        ("xs:date('2000-01-31') + xs:yearMonthDuration('P1M')", "2000-02-29"),
+        ("xs:dayTimeDuration('PT1H') + xs:time('23:30:00Z')", "00:30:00Z"),
+        ("xs:dateTime('1999-12-31T24:00:00Z')", "2000-01-01T00:00:00Z"),
+        ("xs:yearMonthDuration('P0M') + xs:yearMonthDuration('P0M')", "P0M"),
+    ] {
+        assert_eq!(eval_str(expr, &doc), expected, "{expr}");
+    }
+}
+
+#[test]
+fn atomic_casts() {
+    let strings = pool();
+    let doc = Document::parse_xml(&strings, b"<r/>").unwrap();
+    for (expr, expected) in [
+        ("xs:unsignedLong('18446744073709551615')", "18446744073709551615"),
+        ("'256' castable as xs:unsignedByte", "false"),
+        ("xs:int(-1.9)", "-1"),
+        ("xs:decimal(true())", "1"),
+        ("xs:boolean(xs:float('NaN'))", "false"),
+        ("xs:date(xs:dateTime('2000-01-01T12:00:00Z'))", "2000-01-01Z"),
+        ("xs:gMonthDay('--02-29Z')", "--02-29Z"),
+        ("xs:hexBinary(xs:base64Binary('YWJj'))", "616263"),
+        ("'YR==' castable as xs:base64Binary", "false"),
+        ("xs:date('2001-02-03') castable as xs:integer", "false"),
+    ] {
+        assert_eq!(eval_str(expr, &doc), expected, "{expr}");
+    }
+}
+
+#[test]
+fn timezone_operations() {
+    let strings = pool();
+    let doc = Document::parse_xml(&strings, b"<r/>").unwrap();
+    for (expr, expected) in [
+        (
+            "adjust-date-to-timezone(xs:date('2000-01-01Z'),xs:dayTimeDuration('-PT1H'))",
+            "1999-12-31-01:00",
+        ),
+        ("timezone-from-time(xs:time('00:00:00+05:30'))", "PT5H30M"),
+        (
+            "dateTime(xs:date('2024-02-29'),xs:time('24:00:00Z'))",
+            "2024-02-29T00:00:00Z",
+        ),
+        ("adjust-time-to-timezone(xs:time('02:03:04Z'),())", "02:03:04"),
+    ] {
+        assert_eq!(eval_str(expr, &doc), expected, "{expr}");
+    }
+    assert_eq!(evaluate("adjust-time-to-timezone(xs:time('00:00:00'),xs:dayTimeDuration('PT1S'))",&doc).unwrap_err().code(),ErrorCode::Fodt0003);
+}
+
+#[test]
+fn numeric_results_and_aggregates() {
+    let strings = pool();
+    let doc = Document::parse_xml(&strings, b"<r/>").unwrap();
+    for (expr, expected) in [
+        ("avg((1,2)) instance of xs:decimal", "true"),
+        (
+            "avg((xs:dayTimeDuration('P1D'),xs:dayTimeDuration('P2D')))",
+            "P1DT12H",
+        ),
+        ("sum((0.1,0.2))", "0.3"),
+        ("sum((),42)", "42"),
+        ("sum((9223372036854775807,1))", "9223372036854775808"),
+        ("min(('bb','aa'))", "aa"),
+        ("floor(xs:float('2.9')) instance of xs:float", "true"),
+        ("round-half-to-even(3.45,1)", "3.4"),
+        ("round-half-to-even(-350,-2)", "-400"),
+        ("round(-2.5)", "-2"),
+        ("abs(-9223372036854775808)", "9223372036854775808"),
+        ("xs:double('NaN') ne 1", "true"),
+    ] {
+        assert_eq!(eval_str(expr, &doc), expected, "{expr}");
+    }
+    assert_eq!(
+        evaluate("1 div 0", &doc).unwrap_err().code(),
+        ErrorCode::Foar0001
+    );
+}
+
+#[test]
+fn lookup_and_strings() {
+    let strings = pool();
+    let doc = Document::parse_xml(&strings, b"<r/>").unwrap();
+    for (expr, expected) in [
+        ("function-lookup(xs:QName('fn:upper-case'),1)('abc')", "ABC"),
+        ("empty(function-lookup(xs:QName('fn:upper-case'),2))", "true"),
+        ("empty(function-lookup(QName('urn:other','sum'),1))", "true"),
+        ("encode-for-uri('a/ç %')", "a%2F%C3%A7%20%25"),
+        ("iri-to-uri('a/ç %')", "a/%C3%A7%20%"),
+        ("escape-html-uri('a/ç %')", "a/%C3%A7 %"),
+        ("codepoint-equal((), 'a')", ""),
+        ("contains-token(('a b','c'), ' b ')", "true"),
+        (
+            "18446744073709551616 to 18446744073709551617",
+            "18446744073709551616,18446744073709551617",
+        ),
+    ] {
+        assert_eq!(eval_str(expr, &doc), expected, "{expr}");
+    }
+}
+
+#[cfg(all(feature = "std", not(target_os = "unknown")))]
+#[test]
+fn stable_time() {
+    let ctx = DynamicContext::new(DocSet::new());
+    let expr = parse("current-dateTime()").unwrap();
+    let first = expr.evaluate(&ctx).unwrap();
+    assert_eq!(
+        first.first().unwrap().as_atomic(),
+        expr.evaluate(&ctx).unwrap().first().unwrap().as_atomic()
+    );
+    assert_eq!(
+        parse("position()").unwrap().evaluate(&ctx).unwrap_err().code(),
+        ErrorCode::Xpdy0002
+    );
+}
+
+#[test]
+fn regex_unicode_and_subtraction() {
+    use exege::xpath::regex::Regex;
+    for (pat, input, expected) in [
+        (r"^\p{IsBasicLatin}+$", "abc", true),
+        (r"^\p{Lu}\p{Ll}\d$", "Ωδ٣", true),
+        (r"^[\p{L}-[aeiou]]+$", "bc", true),
+        (r"^[a-z-[aeiou]]+$", "abc", false),
+        (r"^(.+)\1$", "δδ", true),
+        (r"^\i\c*$", "tag-2", true),
+    ] {
+        assert_eq!(
+            Regex::compile(pat, "").unwrap().is_match(input),
+            expected,
+            "{pat}"
+        );
+    }
+    for pat in [r"\p{Bad}", r"\2", r"(\1)", r"[a-[b]c]"] {
+        assert_eq!(
+            Regex::compile(pat, "").unwrap_err().code(),
+            ErrorCode::Forx0002
+        );
+    }
+}
+
+#[test]
+fn cast_and_duration_errors() {
+    let strings = pool();
+    let doc = Document::parse_xml(&strings, b"<r/>").unwrap();
+    for (expr, code) in [
+        ("() castable as xs:NOTATION?", ErrorCode::Xpst0080),
+        ("xs:language('en-')", ErrorCode::Forg0001),
+        ("xs:duration('P1Y') div 3", ErrorCode::Xpty0004),
+        ("xs:yearMonthDuration('P1M') div 0", ErrorCode::Fodt0002),
+        ("xs:dayTimeDuration('PT1S') * xs:double('NaN')", ErrorCode::Foca0005),
+        (
+            "xs:yearMonthDuration('P1M') lt xs:dayTimeDuration('PT1S')",
+            ErrorCode::Xpty0004,
+        ),
+    ] {
+        assert_eq!(evaluate(expr, &doc).unwrap_err().code(), code, "{expr}");
+    }
+    assert_eq!(
+        eval_str("xs:duration('P1Y2D') eq xs:duration('P12M2D')", &doc),
+        "true"
+    );
+    assert_eq!(eval_str("xs:token('  a   b  ')", &doc), "a b");
+    assert_eq!(eval_str("xs:float(3.1) eq 3.1", &doc), "true");
+}
+
+#[test]
+fn ietf_dates() {
+    let strings = pool();
+    let doc = Document::parse_xml(&strings, b"<r/>").unwrap();
+    for (input, expected) in [
+        ("Sunday, 06-Nov-94 08:49:37 GMT", "1994-11-06T08:49:37Z"),
+        ("Nov 6 8:49:37.25 -530 (EST) 1994", "1994-11-06T08:49:37.25-05:30"),
+        ("6 Nov 1994 8:49PST", "1994-11-06T08:49:00-08:00"),
+    ] {
+        assert_eq!(
+            eval_str(&format!("parse-ietf-date('{input}')"), &doc),
+            expected
+        );
+    }
+    for input in
+        ["29 feb 2023 2:05", "Mon,2 Mar 1994 01:03", "1 Aug 2026 11:23 +1401"]
+    {
+        assert_eq!(
+            evaluate(&format!("parse-ietf-date('{input}')"), &doc)
+                .unwrap_err()
+                .code(),
+            ErrorCode::Forg0010
+        );
+    }
+}
+
+#[test]
+fn exact_comparisons_and_literals() {
+    let strings = pool();
+    let doc = Document::parse_xml(&strings, b"<r/>").unwrap();
+    for (expr, expected) in [
+        ("9223372036854775809 gt 9223372036854775808", "true"),
+        ("-123456789012345.123456 lt -123456789012345.123455", "true"),
+        (
+            "seconds-from-time(xs:time('00:00:12.34')) instance of xs:decimal",
+            "true",
+        ),
+        ("matches('abc','a.c','q')", "false"),
+        ("replace('a.c','.','$1','q')", "a$1c"),
+        ("'11:11:11++1:11' castable as xs:time", "false"),
+    ] {
+        assert_eq!(eval_str(expr, &doc), expected, "{expr}");
+    }
+    assert_eq!(
+        evaluate("10div 3", &doc).unwrap_err().code(),
+        ErrorCode::Xpst0003
+    );
+    assert_eq!(
+        evaluate("xs:untypedAtomic('1') eq 1", &doc).unwrap_err().code(),
+        ErrorCode::Xpty0004
+    );
+}
+
+#[test]
+fn temporal_and_integer_pictures() {
+    let strings = pool();
+    let doc = Document::parse_xml(&strings, b"<r/>").unwrap();
+    for (expr, expected) in [
+        (
+            "format-date(xs:date('2024-02-29'), '[Y0001]-[M01]-[D01] ([d])')",
+            "2024-02-29 (60)",
+        ),
+        (
+            "format-time(xs:time('14:05:06.129'), '[h]:[m]:[s].[f01] [PN]')",
+            "2:05:06.12 PM",
+        ),
+        ("format-time(xs:time('14:05:06.129'), '[f٠٠٠]')", "١٢٩"),
+        ("format-integer(12345678,'00,00,000')", "123,45,678"),
+        ("format-integer(12345678,'#,##0')", "12,345,678"),
+        ("format-integer(27,'A')", "AA"),
+        ("format-integer(1999,'i')", "mcmxcix"),
+    ] {
+        assert_eq!(eval_str(expr, &doc), expected, "{expr}");
+    }
+    assert_eq!(
+        evaluate("format-time(xs:time('12:00:00'),'[Y]')", &doc)
+            .unwrap_err()
+            .code(),
+        ErrorCode::Fofd1350
+    );
+}
+
+#[test]
+fn decimal_pictures() {
+    let strings = pool();
+    let doc = Document::parse_xml(&strings, b"<r/>").unwrap();
+    for (expr, expected) in [
+        (
+            "format-number(123456789012345678,'0.00000000000000000e00')",
+            "1.23456789012345678e17",
+        ),
+        ("format-number(12.345,'0.00')", "12.34"),
+        ("format-number(9.999,'0.00')", "10.00"),
+        ("format-number(0.002,'.000e0')", ".200e-2"),
+        ("format-number(123456789,'####,###,##,0')", "123,456,78,9"),
+        ("format-number(0,'#.##')", ".0"),
+        (
+            "format-number(1.10203040506070809,'0.00000000000000000%')",
+            "110.20304050607080900%",
+        ),
+    ] {
+        assert_eq!(eval_str(expr, &doc), expected, "{expr}");
+    }
+    assert_eq!(
+        evaluate("format-number(1,'#,')", &doc).unwrap_err().code(),
+        ErrorCode::Fodf1310
+    );
+}
+
+#[test]
+fn explicit_error_and_large_quantifiers() {
+    let ctx = DynamicContext::new(DocSet::new());
+    assert_eq!(
+        parse("error()").unwrap().evaluate(&ctx).unwrap_err().code(),
+        ErrorCode::Foer0000
+    );
+    let re = exege::xpath::regex::Regex::compile(r"^\p{L}+!$", "").unwrap();
+    assert!(re.is_match(&format!("{}!", "λ".repeat(10_000))));
+}
+
+#[test]
+fn mixed_numeric_sort() {
+    let strings = pool();
+    let doc = Document::parse_xml(&strings, b"<r/>").unwrap();
+    let values =
+        "(xs:float('1'), 1.000000001, 1.000000002, xs:double('1.000000001'))";
+    let expr = format!(
+        "count(trace(sort(for $i in 1 to 20 return {values}), 'sorted'))"
+    );
+    assert_eq!(eval_str(&expr, &doc), "80");
+    assert_eq!(eval_str("sort((3,xs:double('NaN'),-1))", &doc), "NaN,-1,3");
+    assert_eq!(
+        evaluate("sort((1,'2'))", &doc).unwrap_err().code(),
+        ErrorCode::Xpty0004
+    );
+}

@@ -917,3 +917,182 @@ fn try_catch_message_hof_function_and_limits() {
         ErrorCode::LimitExceeded
     );
 }
+
+#[test]
+fn named_entry_and_global_context() {
+    let strings = pool();
+    let src = Document::parse_xml(&strings, b"<input/>").unwrap();
+    let xsl = Document::parse_xml(&strings, br#"<xsl:stylesheet version="4.0"
+        xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+        <xsl:template match="/"><wrong/></xsl:template>
+        <xsl:template name="main"><out><xsl:value-of select="name(/*)"/></out></xsl:template>
+    </xsl:stylesheet>"#).unwrap();
+    let sheet = Stylesheet::compile(&xsl).unwrap();
+    let opts = TransformOptions::new()
+        .with_initial_template(OwnedName::new("", "main"));
+    assert_eq!(
+        sheet.transform_with(&src, &opts).unwrap().to_xml().unwrap(),
+        "<out>input</out>"
+    );
+    assert_eq!(
+        sheet
+            .transform_with(&src, &opts.clone().without_global_context())
+            .err()
+            .unwrap()
+            .code(),
+        ErrorCode::Xpdy0002
+    );
+    let other = opts.with_initial_template(OwnedName::new("", "missing"));
+    assert_eq!(
+        sheet.transform_with(&src, &other).err().unwrap().code(),
+        ErrorCode::Xtde0040
+    );
+}
+
+#[test]
+fn function_copies_temporary_node() {
+    let strings = pool();
+    let src = Document::parse_xml(&strings, b"<input/>").unwrap();
+    let xsl = br#"<xsl:stylesheet version="4.0" xmlns:f="urn:f"
+      exclude-result-prefixes="f" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+      <xsl:function name="f:copy"><xsl:param name="node"/><xsl:copy-of select="$node"/></xsl:function>
+      <xsl:template match="/"><xsl:variable name="in"><a><c>value</c></a></xsl:variable>
+        <out><xsl:value-of select="f:copy($in//c)"/></out></xsl:template>
+    </xsl:stylesheet>"#;
+    let sheet =
+        Stylesheet::compile(&Document::parse_xml(&strings, xsl).unwrap())
+            .unwrap();
+    assert_eq!(
+        sheet.transform(&src).unwrap().to_xml().unwrap(),
+        "<out>value</out>"
+    );
+}
+
+#[test]
+fn mode_builtins() {
+    let strings = pool();
+    let src =
+        Document::parse_xml(&strings, br#"<a b="1"><c>text</c></a>"#).unwrap();
+    for (rule, expected) in [
+        ("shallow-copy", r#"<out><a b="1"><d/></a></out>"#),
+        ("deep-copy", r#"<out><a b="1"><c>text</c></a></out>"#),
+        ("shallow-skip", "<out><d/></out>"),
+        ("deep-skip", "<out/>"),
+        ("text-only-copy", "<out><d/></out>"),
+        ("fail", ""),
+    ] {
+        let style = format!(
+            r#"<xsl:stylesheet version="4.0" default-mode="m"
+            xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+            <xsl:mode name="m" on-no-match="{rule}"/>
+            <xsl:template match="/"><out><xsl:apply-templates/></out></xsl:template>
+            <xsl:template match="c" mode="m"><d/></xsl:template>
+          </xsl:stylesheet>"#
+        );
+        let result = Stylesheet::compile(
+            &Document::parse_xml(&strings, style.as_bytes()).unwrap(),
+        )
+        .unwrap()
+        .transform(&src);
+        if rule == "fail" {
+            assert_eq!(result.err().unwrap().code(), ErrorCode::Xtde0555);
+        } else {
+            assert_eq!(result.unwrap().to_xml().unwrap(), expected, "{rule}");
+        }
+    }
+}
+
+#[test]
+fn simplified_stylesheet_sequences() {
+    let strings = pool();
+    let src = Document::parse_xml(&strings, br#"<doc a="abc"/>"#).unwrap();
+    let style = br#"<out xsl:version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+        <xsl:sequence select="/*/@a"/>
+        <xsl:sequence><xsl:sequence select="1 to 3"/></xsl:sequence>
+        <xsl:copy-of select="4"/><b/><xsl:sequence select="5"/>
+    </out>"#;
+    let sheet =
+        Stylesheet::compile(&Document::parse_xml(&strings, style).unwrap())
+            .unwrap();
+    assert_eq!(
+        sheet.transform(&src).unwrap().to_xml().unwrap(),
+        r#"<out a="abc">1 2 3 4<b/>5</out>"#
+    );
+}
+
+#[test]
+fn empty_constructor_fallback_and_simple_content() {
+    let strings = pool();
+    let src = Document::parse_xml(&strings, b"<doc/>").unwrap();
+    let style = br#"<out xsl:version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+        <a><xsl:sequence select="()"/><xsl:on-empty select="1 to 2"/></a>
+        <b><xsl:value-of><xsl:sequence select="1 to 3"/></xsl:value-of><xsl:on-empty>wrong</xsl:on-empty></b>
+        <c><xsl:on-empty><xsl:text>ok</xsl:text></xsl:on-empty></c>
+    </out>"#;
+    let sheet =
+        Stylesheet::compile(&Document::parse_xml(&strings, style).unwrap())
+            .unwrap();
+    assert_eq!(
+        sheet.transform(&src).unwrap().to_xml().unwrap(),
+        "<out><a>1 2</a><b>123</b><c>ok</c></out>"
+    );
+}
+
+#[test]
+fn ambiguous_mode() {
+    let strings = pool();
+    let src = Document::parse_xml(&strings, b"<doc/>").unwrap();
+    let style = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+        <xsl:mode on-multiple-match="fail"/>
+        <xsl:template match="/"><a/></xsl:template>
+        <xsl:template match="/"><b/></xsl:template>
+    </xsl:stylesheet>"#;
+    let sheet =
+        Stylesheet::compile(&Document::parse_xml(&strings, style).unwrap())
+            .unwrap();
+    assert_eq!(
+        sheet.transform(&src).err().unwrap().code(),
+        ErrorCode::Xtde0540
+    );
+}
+
+#[test]
+fn invalid_element_attribute() {
+    let strings = pool();
+    let style = br#"<out xsl:version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+        <xsl:element name="child" unknown="invalid"/>
+    </out>"#;
+    let doc = Document::parse_xml(&strings, style).unwrap();
+    assert_eq!(
+        Stylesheet::compile(&doc).err().unwrap().code(),
+        ErrorCode::Xtse0090
+    );
+}
+
+#[test]
+fn xslt_four_branches_notes_and_extension_calls() {
+    let strings = pool();
+    let src = Document::parse_xml(&strings, b"<doc/>").unwrap();
+    let style = br#"<xsl:stylesheet version="4.0" expand-text="yes"
+        xmlns:xsl="http://www.w3.org/1999/XSL/Transform"
+        xmlns:f="urn:f" extension-element-prefixes="f">
+        <xsl:note>ignored</xsl:note>
+        <xsl:template name="f:show"><xsl:param name="p"/>
+            <xsl:if test="$p=1" then="error()" else="$p"/>
+        </xsl:template>
+        <xsl:template match="/">
+            <out><f:missing><xsl:fallback><b/></xsl:fallback></f:missing>
+                <f:show p="2+3"/><a>{7<xsl:note/>*6}</a>
+                <xsl:choose><xsl:when test="false()" select="error()"/>
+                <xsl:otherwise select="'ok'"/></xsl:choose>
+            </out>
+        </xsl:template>
+    </xsl:stylesheet>"#;
+    let sheet =
+        Stylesheet::compile(&Document::parse_xml(&strings, style).unwrap())
+            .unwrap();
+    assert_eq!(
+        sheet.transform(&src).unwrap().to_xml().unwrap(),
+        "<out><b/>5<a>42</a>ok</out>"
+    );
+}

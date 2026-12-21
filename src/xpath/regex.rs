@@ -15,10 +15,12 @@
 //! `[^...]`), escapes (`\d`, `\D`, `\w`, `\W`, `\s`, `\S`, `\n`, `\r`,
 //! `\t`, and literal escapes), quantifiers (`*`, `+`, `?`, `*?`, `+?`,
 //! `??`, `{m}`, `{m,}`, `{m,n}`), alternation (`|`), capture groups
-//! (`(...)`), and flags `i`, `m`, `s`, `x`.
+//! (`(...)`), and flags `i`, `m`, `s`, `x`, `q`.
 //!
 //! Backtracking is bounded by a step budget so pathological patterns
 //! fail with [`ErrorCode::LimitExceeded`] instead of hanging.
+
+mod tables;
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -59,6 +61,7 @@ impl RegexFlags {
                 'm' => flags.multiline = true,
                 's' => flags.dot_all = true,
                 'x' => flags.ignore_ws = true,
+                'q' => (),
                 other => {
                     return Err(Error::new(
                         ErrorCode::Forx0001,
@@ -83,6 +86,7 @@ impl RegexFlags {
 #[derive(Clone, Debug)]
 pub struct Regex {
     expr: Node,
+    quoted: bool,
     flags: RegexFlags,
     group_count: usize,
 }
@@ -105,25 +109,23 @@ enum Node {
     Group { index: usize, inner: Box<Node> },
     StartAnchor,
     EndAnchor,
+    Backref(usize),
 }
 
 #[derive(Clone, Debug)]
 enum Atom {
     Literal(char),
     Any,
-    Class { negated: bool, items: Vec<ClassItem> },
+    Class { negated: bool, items: Vec<ClassItem>, subtract: Option<Box<Atom>> },
 }
 
 #[derive(Clone, Debug)]
 enum ClassItem {
     Single(char),
     Range(char, char),
-    Digit,
-    NonDigit,
-    Word,
-    NonWord,
-    Space,
-    NonSpace,
+    Escape(char),
+    Category(String, bool),
+    Block(u32, u32, bool),
 }
 
 impl Regex {
@@ -140,9 +142,20 @@ impl Regex {
     /// # Ok::<(), exege::Error>(())
     /// ```
     pub fn compile(pattern: &str, flags: &str) -> Result<Self> {
+        let quoted = flags.contains('q');
         let flags = RegexFlags::parse(flags)?;
+        if quoted {
+            let expr = Node::Seq(
+                pattern
+                    .chars()
+                    .map(|c| Node::Atom(Atom::Literal(c)))
+                    .collect(),
+            );
+            return Ok(Regex { expr, flags, group_count: 0, quoted });
+        }
         let chars: Vec<char> = pattern.chars().collect();
-        let mut p = Parser { chars, pos: 0, flags, group_count: 0 };
+        let mut p =
+            Parser { chars, pos: 0, flags, group_count: 0, open: Vec::new() };
         let expr = p.parse_alt()?;
         if p.pos != p.chars.len() {
             return Err(Error::new(
@@ -150,7 +163,7 @@ impl Regex {
                 format!("unexpected regex character {:?}", p.chars[p.pos]),
             ));
         }
-        Ok(Regex { expr, flags, group_count: p.group_count })
+        Ok(Regex { expr, flags, group_count: p.group_count, quoted })
     }
 
     /// Tests whether the pattern matches anywhere in `input`.
@@ -196,7 +209,9 @@ impl Regex {
     /// # Ok::<(), exege::Error>(())
     /// ```
     pub fn replace(&self, input: &str, replacement: &str) -> Result<String> {
-        validate_replacement(replacement)?;
+        if !self.quoted {
+            validate_replacement(replacement)?;
+        }
         let chars: Vec<char> = input.chars().collect();
         let mut out = String::new();
         let mut cursor = 0usize;
@@ -211,7 +226,11 @@ impl Regex {
             for &c in &chars[cursor..m.start] {
                 out.push(c);
             }
-            apply_replacement(replacement, &m, &mut out);
+            if self.quoted {
+                out.push_str(replacement);
+            } else {
+                apply_replacement(replacement, &m, &mut out);
+            }
             cursor = m.end;
         }
         for &c in &chars[cursor..] {
@@ -368,6 +387,17 @@ fn match_seq(
     steps: &mut usize,
     cont: Cont<'_>,
 ) -> Result<Option<usize>> {
+    // Literal runs, including quoted patterns, need no backtracking.
+    let mut pos = pos;
+    let mut nodes = nodes;
+    while let Some((Node::Atom(atom), tail)) = nodes.split_first() {
+        charge_step(steps)?;
+        if !chars.get(pos).is_some_and(|&ch| atom_matches(atom, ch, flags)) {
+            return Ok(None);
+        }
+        pos += 1;
+        nodes = tail;
+    }
     let Some((head, tail)) = nodes.split_first() else {
         return cont(pos, caps, steps);
     };
@@ -389,9 +419,31 @@ fn match_node(
     charge_step(steps)?;
     match node {
         Node::Empty => cont(pos, caps, steps),
+        Node::Backref(idx) => {
+            let Some((start, end)) = caps[*idx] else {
+                return cont(pos, caps, steps);
+            };
+            let len = end - start;
+            if pos + len > chars.len() {
+                return Ok(None);
+            }
+            for i in 0..len {
+                charge_step(steps)?;
+                if !char_eq(
+                    chars[start + i],
+                    chars[pos + i],
+                    flags.case_insensitive,
+                ) {
+                    return Ok(None);
+                }
+            }
+            cont(pos + len, caps, steps)
+        }
         Node::StartAnchor => {
             let ok = pos == 0
-                || (flags.multiline && chars.get(pos - 1) == Some(&'\n'));
+                || (flags.multiline
+                    && pos < chars.len()
+                    && chars.get(pos - 1) == Some(&'\n'));
             if ok { cont(pos, caps, steps) } else { Ok(None) }
         }
         Node::EndAnchor => {
@@ -468,6 +520,35 @@ fn match_quant(
     cont: Cont<'_>,
 ) -> Result<Option<usize>> {
     charge_step(steps)?;
+    // Repeating a single character needs no recursive capture state.
+    if let Node::Atom(atom) = inner {
+        let limit = max.unwrap_or(usize::MAX).min(chars.len() - pos);
+        let mut n = 0;
+        let saved = caps.to_vec();
+        loop {
+            charge_step(steps)?;
+            if !greedy && n >= min {
+                if let Some(end) = cont(pos + n, caps, steps)? {
+                    return Ok(Some(end));
+                }
+                caps.copy_from_slice(&saved);
+            }
+            if n == limit || !atom_matches(atom, chars[pos + n], flags) {
+                break;
+            }
+            n += 1;
+        }
+        if greedy {
+            for len in (min..=n).rev() {
+                charge_step(steps)?;
+                if let Some(end) = cont(pos + len, caps, steps)? {
+                    return Ok(Some(end));
+                }
+                caps.copy_from_slice(&saved);
+            }
+        }
+        return Ok(None);
+    }
     if max.is_some_and(|m| count >= m) {
         return cont(pos, caps, steps);
     }
@@ -519,7 +600,7 @@ fn atom_matches(atom: &Atom, ch: char, flags: &RegexFlags) -> bool {
     match atom {
         Atom::Literal(l) => char_eq(ch, *l, flags.case_insensitive),
         Atom::Any => flags.dot_all || (ch != '\n' && ch != '\r'),
-        Atom::Class { negated, items } => {
+        Atom::Class { negated, items, subtract } => {
             let hit = items.iter().any(|it| match it {
                 ClassItem::Single(c) => {
                     char_eq(ch, *c, flags.case_insensitive)
@@ -534,19 +615,44 @@ fn atom_matches(atom: &Atom, ch: char, flags: &RegexFlags) -> bool {
                         (*a..=*b).contains(&ch)
                     }
                 }
-                ClassItem::Digit => ch.is_ascii_digit(),
-                ClassItem::NonDigit => !ch.is_ascii_digit(),
-                ClassItem::Word => ch.is_alphanumeric() || ch == '_',
-                ClassItem::NonWord => !(ch.is_alphanumeric() || ch == '_'),
-                ClassItem::Space => matches!(ch, ' ' | '\t' | '\r' | '\n'),
-                ClassItem::NonSpace => !matches!(ch, ' ' | '\t' | '\r' | '\n'),
+                ClassItem::Escape(c) => {
+                    let hit = match c.to_ascii_lowercase() {
+                        's' => matches!(ch, ' ' | '\n' | '\t' | '\r'),
+                        'w' => !matches!(category(ch)[0], b'P' | b'Z' | b'C'),
+                        'd' => category(ch) == *b"Nd",
+                        'i' => ch == ':' || super::lexer::is_ncname_start(ch),
+                        'c' => ch == ':' || super::lexer::is_ncname_char(ch),
+                        _ => unreachable!(),
+                    };
+                    hit != c.is_ascii_uppercase()
+                }
+                ClassItem::Category(name, neg) => {
+                    category(ch).starts_with(name.as_bytes()) != *neg
+                }
+                ClassItem::Block(start, end, neg) => {
+                    (*start..=*end).contains(&(ch as u32)) != *neg
+                }
             });
-            if *negated { !hit } else { hit }
+            hit != *negated
+                && !subtract
+                    .as_ref()
+                    .is_some_and(|a| atom_matches(a, ch, flags))
         }
     }
 }
 
+fn category(ch: char) -> [u8; 2] {
+    let i =
+        tables::CATEGORIES.partition_point(|(first, _)| *first <= ch as u32);
+    tables::CATEGORIES[i - 1].1
+}
+
+fn syntax(msg: &'static str) -> Error {
+    Error::new(ErrorCode::Forx0002, msg)
+}
+
 struct Parser {
+    open: Vec<usize>,
     chars: Vec<char>,
     pos: usize,
     flags: RegexFlags,
@@ -705,6 +811,7 @@ impl Parser {
                     None
                 } else {
                     self.group_count += 1;
+                    self.open.push(self.group_count);
                     Some(self.group_count)
                 };
                 let inner = self.parse_alt()?;
@@ -717,12 +824,13 @@ impl Parser {
                 self.pos += 1;
                 Ok(match index {
                     Some(i) => {
+                        self.open.pop();
                         Node::Group { index: i, inner: Box::new(inner) }
                     }
                     None => inner,
                 })
             }
-            '[' => self.parse_class(),
+            '[' => self.parse_class(0).map(Node::Atom),
             '\\' => self.parse_escape_node(),
             '*' | '+' | '?' | '{' | '}' | ']' => Err(Error::new(
                 ErrorCode::Forx0002,
@@ -732,113 +840,142 @@ impl Parser {
         }
     }
 
-    fn parse_escape_node(&mut self) -> Result<Node> {
-        let Some(&ch) = self.chars.get(self.pos) else {
-            return Err(Error::new(
-                ErrorCode::Forx0002,
-                "trailing backslash in regex",
-            ));
-        };
+    fn take(&mut self) -> Result<char> {
+        let ch = *self
+            .chars
+            .get(self.pos)
+            .ok_or_else(|| syntax("incomplete regular expression"))?;
         self.pos += 1;
+        Ok(ch)
+    }
+
+    fn parse_escape_node(&mut self) -> Result<Node> {
+        if self.chars.get(self.pos).is_some_and(char::is_ascii_digit) {
+            let mut n = 0usize;
+            while let Some(digit) =
+                self.chars.get(self.pos).and_then(|c| c.to_digit(10))
+            {
+                let next = n.saturating_mul(10).saturating_add(digit as usize);
+                if next == 0 || next > self.group_count {
+                    break;
+                }
+                self.pos += 1;
+                n = next;
+            }
+            if n == 0 || self.open.contains(&n) {
+                return Err(syntax("invalid back-reference"));
+            }
+            return Ok(Node::Backref(n));
+        }
+        let item = self.escape()?;
+        Ok(Node::Atom(match item {
+            ClassItem::Single(ch) => Atom::Literal(ch),
+            _ => Atom::Class {
+                negated: false,
+                items: vec![item],
+                subtract: None,
+            },
+        }))
+    }
+
+    fn escape(&mut self) -> Result<ClassItem> {
+        let ch = self.take()?;
         match ch {
-            'd' => Ok(Node::Atom(Atom::Class {
-                negated: false,
-                items: vec![ClassItem::Digit],
-            })),
-            'D' => Ok(Node::Atom(Atom::Class {
-                negated: false,
-                items: vec![ClassItem::NonDigit],
-            })),
-            'w' => Ok(Node::Atom(Atom::Class {
-                negated: false,
-                items: vec![ClassItem::Word],
-            })),
-            'W' => Ok(Node::Atom(Atom::Class {
-                negated: false,
-                items: vec![ClassItem::NonWord],
-            })),
-            's' => Ok(Node::Atom(Atom::Class {
-                negated: false,
-                items: vec![ClassItem::Space],
-            })),
-            'S' => Ok(Node::Atom(Atom::Class {
-                negated: false,
-                items: vec![ClassItem::NonSpace],
-            })),
-            'n' => Ok(Node::Atom(Atom::Literal('\n'))),
-            'r' => Ok(Node::Atom(Atom::Literal('\r'))),
-            't' => Ok(Node::Atom(Atom::Literal('\t'))),
-            other => Ok(Node::Atom(Atom::Literal(other))),
+            'n' => Ok(ClassItem::Single('\n')),
+            'r' => Ok(ClassItem::Single('\r')),
+            't' => Ok(ClassItem::Single('\t')),
+            'p' | 'P' => self.property(ch == 'P'),
+            c if "dDsSwWcCiI".contains(c) => Ok(ClassItem::Escape(c)),
+            c if r"\|.-^?*+{}()[]$".contains(c) => Ok(ClassItem::Single(c)),
+            _ => Err(syntax("invalid regular expression escape")),
         }
     }
 
-    fn parse_class(&mut self) -> Result<Node> {
-        let negated = if self.chars.get(self.pos) == Some(&'^') {
-            self.pos += 1;
-            true
-        } else {
-            false
-        };
+    fn property(&mut self, neg: bool) -> Result<ClassItem> {
+        if self.take()? != '{' {
+            return Err(syntax("expected property name"));
+        }
+        let start = self.pos;
+        while self.take()? != '}' {}
+        let name: String = self.chars[start..self.pos - 1].iter().collect();
+        if let Some(block) = name.strip_prefix("Is") {
+            let key = match block {
+                "Greek" => "GreekandCoptic",
+                "CombiningMarksforSymbols" => {
+                    "CombiningDiacriticalMarksforSymbols"
+                }
+                "PrivateUse" => "PrivateUseArea",
+                _ => block,
+            };
+            let &(_, first, last) = tables::BLOCKS
+                .iter()
+                .find(|(name, _, _)| *name == key)
+                .ok_or_else(|| syntax("unknown Unicode block"))?;
+            return Ok(ClassItem::Block(first, last, neg));
+        }
+        if name.is_empty()
+            || !tables::CATEGORIES
+                .iter()
+                .any(|(_, cat)| cat.starts_with(name.as_bytes()))
+        {
+            return Err(syntax("unknown Unicode category"));
+        }
+        Ok(ClassItem::Category(name, neg))
+    }
+
+    fn class_item(&mut self) -> Result<ClassItem> {
+        match self.take()? {
+            '\\' => self.escape(),
+            '[' | ']' => Err(syntax("unescaped bracket in character class")),
+            c => Ok(ClassItem::Single(c)),
+        }
+    }
+
+    fn parse_class(&mut self, depth: usize) -> Result<Atom> {
+        if depth > 64 {
+            return Err(Error::new(
+                ErrorCode::LimitExceeded,
+                "nested character classes",
+            ));
+        }
+        let negated = self.chars.get(self.pos) == Some(&'^');
+        self.pos += usize::from(negated);
         let mut items = Vec::new();
-        while self.pos < self.chars.len() {
-            let ch = self.chars[self.pos];
-            if ch == ']' && !items.is_empty() {
-                self.pos += 1;
-                return Ok(Node::Atom(Atom::Class { negated, items }));
+        let mut subtract = None;
+        while self.chars.get(self.pos) != Some(&']') {
+            if self.chars[self.pos..].starts_with(&['-', '[']) {
+                self.pos += 2;
+                subtract = Some(Box::new(self.parse_class(depth + 1)?));
+                break;
             }
-            if ch == '\\' {
-                self.pos += 1;
-                let Some(&esc) = self.chars.get(self.pos) else {
-                    return Err(Error::new(
-                        ErrorCode::Forx0002,
-                        "unclosed escape in character class",
-                    ));
-                };
-                self.pos += 1;
-                match esc {
-                    'd' => items.push(ClassItem::Digit),
-                    'D' => items.push(ClassItem::NonDigit),
-                    'w' => items.push(ClassItem::Word),
-                    'W' => items.push(ClassItem::NonWord),
-                    's' => items.push(ClassItem::Space),
-                    'S' => items.push(ClassItem::NonSpace),
-                    'n' => items.push(ClassItem::Single('\n')),
-                    'r' => items.push(ClassItem::Single('\r')),
-                    't' => items.push(ClassItem::Single('\t')),
-                    other => items.push(ClassItem::Single(other)),
-                }
-                continue;
-            }
-            self.pos += 1;
+            let item = self.class_item()?;
             if self.chars.get(self.pos) == Some(&'-')
-                && self.chars.get(self.pos + 1).is_some_and(|&c| c != ']')
+                && !matches!(self.chars.get(self.pos + 1), Some(']' | '['))
             {
-                self.pos += 1; // '-'
-                let end = self.chars[self.pos];
                 self.pos += 1;
-                let end_ch = if end == '\\' {
-                    let Some(&e) = self.chars.get(self.pos) else {
-                        return Err(Error::new(
-                            ErrorCode::Forx0002,
-                            "invalid range escape",
-                        ));
-                    };
-                    self.pos += 1;
-                    e
-                } else {
-                    end
+                let (ClassItem::Single(a), ClassItem::Single(b)) =
+                    (item, self.class_item()?)
+                else {
+                    return Err(syntax("expected character range endpoints"));
                 };
-                if end_ch < ch {
-                    return Err(Error::new(
-                        ErrorCode::Forx0002,
-                        "character class range out of order",
-                    ));
+                if a > b {
+                    return Err(syntax("character class range out of order"));
                 }
-                items.push(ClassItem::Range(ch, end_ch));
+                items.push(ClassItem::Range(a, b));
             } else {
-                items.push(ClassItem::Single(ch));
+                items.push(item);
             }
         }
-        Err(Error::new(ErrorCode::Forx0002, "unclosed '[' in regex"))
+        if items.is_empty() || self.take()? != ']' {
+            return Err(syntax("invalid character class"));
+        }
+        Ok(Atom::Class { negated, items, subtract })
     }
+}
+
+pub(super) fn zero_digit(ch: char) -> Option<u32> {
+    let i =
+        tables::CATEGORIES.partition_point(|(first, _)| *first <= ch as u32);
+    let (start, cat) = tables::CATEGORIES[i - 1];
+    (cat == *b"Nd").then(|| ch as u32 - (ch as u32 - start) % 10)
 }

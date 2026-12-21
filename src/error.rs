@@ -31,6 +31,8 @@ use core::fmt;
 pub enum ErrorCode {
     /// `err:FORG0001`: invalid value for cast or constructor.
     Forg0001,
+    /// `err:FOER0000`: unidentified error raised by `fn:error()`.
+    Foer0000,
     /// `err:FORG0003`: `fn:zero-or-one` called with more than one item.
     Forg0003,
     /// `err:FORG0004`: `fn:one-or-more` called with an empty sequence.
@@ -39,6 +41,10 @@ pub enum ErrorCode {
     Forg0005,
     /// `err:FORG0006`: invalid argument type.
     Forg0006,
+    /// `err:FORG0008`: inconsistent date and time offsets.
+    Forg0008,
+    /// `err:FORG0010`: invalid IETF date.
+    Forg0010,
     /// `err:FOTY0012`: atomizing a node with no typed value.
     Foty0012,
     /// `err:FOTY0013`: atomizing a function item (including a map).
@@ -57,6 +63,16 @@ pub enum ErrorCode {
     Fodt0001,
     /// `err:FODT0002`: overflow or underflow in duration arithmetic.
     Fodt0002,
+    /// `err:FODT0003`: invalid timezone.
+    Fodt0003,
+    /// `err:FOFD1350`: missing date or time component.
+    Fofd1350,
+    /// `err:FOFD1340`: invalid date or time picture.
+    Fofd1340,
+    /// `err:FODF1310`: invalid integer picture.
+    Fodf1310,
+    /// `err:FODF1280`: unknown decimal format.
+    Fodf1280,
     /// `err:FOJS0001`: JSON syntax error in `fn:parse-json`.
     Fojs0001,
     /// `err:FORX0001`: invalid regular expression flags.
@@ -71,6 +87,12 @@ pub enum ErrorCode {
     Foay0001,
     /// `err:FOCA0002`: invalid lexical value.
     Foca0002,
+    /// `err:FOCA0005`: NaN supplied as a duration factor.
+    Foca0005,
+    /// `err:FOCH0002`: unsupported collation.
+    Foch0002,
+    /// `err:FOCH0001`: invalid XML character.
+    Foch0001,
     /// `err:XPST0003`: static syntax error.
     Xpst0003,
     /// `err:XPST0008`: undeclared variable reference.
@@ -79,6 +101,8 @@ pub enum ErrorCode {
     Xpst0017,
     /// `err:XPST0081`: unbound namespace prefix.
     Xpst0081,
+    /// `err:XPST0080`: invalid cast target.
+    Xpst0080,
     /// `err:XPDY0002`: missing dynamic context item.
     Xpdy0002,
     /// `err:XPDY0050`: `treat as` sequence type check failed.
@@ -87,6 +111,8 @@ pub enum ErrorCode {
     Xtse0010,
     /// `err:XTSE0020`: invalid attribute value on an XSLT element.
     Xtse0020,
+    /// `err:XTSE0090`: attribute not allowed on an XSLT element.
+    Xtse0090,
     /// `err:XTSE0150`: invalid stylesheet root element.
     Xtse0150,
     /// `err:XTSE0165`: failed to resolve included or imported module.
@@ -103,6 +129,10 @@ pub enum ErrorCode {
     Xtse0740,
     /// `err:XTDE0040`: named template not found.
     Xtde0040,
+    /// `err:XTDE0540`: ambiguous template rule.
+    Xtde0540,
+    /// `err:XTDE0555`: no matching rule in a mode requiring a match.
+    Xtde0555,
     /// `err:XTDE0410`: invalid result tree construction.
     Xtde0410,
     /// `err:XTDE1260`: unknown key name passed to `key()`.
@@ -125,11 +155,14 @@ impl ErrorCode {
     /// ```
     pub const fn as_str(self) -> &'static str {
         match self {
+            ErrorCode::Foer0000 => "FOER0000",
             ErrorCode::Forg0001 => "FORG0001",
             ErrorCode::Forg0003 => "FORG0003",
             ErrorCode::Forg0004 => "FORG0004",
             ErrorCode::Forg0005 => "FORG0005",
             ErrorCode::Forg0006 => "FORG0006",
+            ErrorCode::Forg0008 => "FORG0008",
+            ErrorCode::Forg0010 => "FORG0010",
             ErrorCode::Foty0012 => "FOTY0012",
             ErrorCode::Foty0013 => "FOTY0013",
             ErrorCode::Foty0014 => "FOTY0014",
@@ -139,6 +172,11 @@ impl ErrorCode {
             ErrorCode::Fodc0002 => "FODC0002",
             ErrorCode::Fodt0001 => "FODT0001",
             ErrorCode::Fodt0002 => "FODT0002",
+            ErrorCode::Fodt0003 => "FODT0003",
+            ErrorCode::Fofd1350 => "FOFD1350",
+            ErrorCode::Fofd1340 => "FOFD1340",
+            ErrorCode::Fodf1280 => "FODF1280",
+            ErrorCode::Fodf1310 => "FODF1310",
             ErrorCode::Fojs0001 => "FOJS0001",
             ErrorCode::Forx0001 => "FORX0001",
             ErrorCode::Forx0002 => "FORX0002",
@@ -146,14 +184,19 @@ impl ErrorCode {
             ErrorCode::Forx0004 => "FORX0004",
             ErrorCode::Foay0001 => "FOAY0001",
             ErrorCode::Foca0002 => "FOCA0002",
+            ErrorCode::Foca0005 => "FOCA0005",
+            ErrorCode::Foch0002 => "FOCH0002",
+            ErrorCode::Foch0001 => "FOCH0001",
             ErrorCode::Xpst0003 => "XPST0003",
             ErrorCode::Xpst0008 => "XPST0008",
             ErrorCode::Xpst0017 => "XPST0017",
             ErrorCode::Xpst0081 => "XPST0081",
+            ErrorCode::Xpst0080 => "XPST0080",
             ErrorCode::Xpdy0002 => "XPDY0002",
             ErrorCode::Xpdy0050 => "XPDY0050",
             ErrorCode::Xtse0010 => "XTSE0010",
             ErrorCode::Xtse0020 => "XTSE0020",
+            ErrorCode::Xtse0090 => "XTSE0090",
             ErrorCode::Xtse0150 => "XTSE0150",
             ErrorCode::Xtse0165 => "XTSE0165",
             ErrorCode::Xtse0180 => "XTSE0180",
@@ -161,6 +204,8 @@ impl ErrorCode {
             ErrorCode::Xtse0210 => "XTSE0210",
             ErrorCode::Xtse0340 => "XTSE0340",
             ErrorCode::Xtse0740 => "XTSE0740",
+            ErrorCode::Xtde0540 => "XTDE0540",
+            ErrorCode::Xtde0555 => "XTDE0555",
             ErrorCode::Xtde0040 => "XTDE0040",
             ErrorCode::Xtde0410 => "XTDE0410",
             ErrorCode::Xtde1260 => "XTDE1260",

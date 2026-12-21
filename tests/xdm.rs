@@ -412,7 +412,7 @@ fn numeric_and_duration_formatting() {
     assert_eq!(exi_float_to_f64(f64_to_exi_float(3.25e-8)), 3.25e-8);
     assert_eq!(Atomic::double(-0.0).to_xpath_string(), "-0");
     assert_eq!(Atomic::double(999_999.0).to_xpath_string(), "999999");
-    assert_eq!(Atomic::double(1_000_000.0).to_xpath_string(), "1E6");
+    assert_eq!(Atomic::double(1_000_000.0).to_xpath_string(), "1.0E6");
 }
 
 #[test]

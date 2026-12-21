@@ -39,6 +39,16 @@ pub enum ModeName {
     Current,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OnNoMatch {
+    TextOnlyCopy,
+    ShallowCopy,
+    DeepCopy,
+    ShallowSkip,
+    DeepSkip,
+    Fail,
+}
+
 impl ModeName {
     /// Tests whether a template mode matches an active mode.
     pub(crate) fn matches(&self, active: &ModeName) -> bool {
@@ -46,7 +56,7 @@ impl ModeName {
             (ModeName::All, _) | (_, ModeName::All) => true,
             (ModeName::Default, ModeName::Default) => true,
             (ModeName::Named(a), ModeName::Named(b)) => {
-                a.as_name() == b.as_name()
+                a.as_name().is(b.as_name().uri(), b.as_name().local_name())
             }
             _ => false,
         }
@@ -246,6 +256,7 @@ pub enum Instruction {
         static_ctx: StaticContext,
     },
     CallTemplate {
+        fallback: Option<Vec<Instruction>>,
         name: OwnedName,
         with_params: Vec<ParamDecl>,
         static_ctx: StaticContext,
@@ -303,6 +314,8 @@ pub enum Instruction {
         body: Vec<Instruction>,
         static_ctx: StaticContext,
     },
+    SequenceBody(Vec<Instruction>),
+    OnEmpty(Vec<Instruction>),
     Sequence {
         select: Expr,
         static_ctx: StaticContext,
@@ -1034,6 +1047,9 @@ pub(crate) struct GlobalDecl {
 /// ```
 #[derive(Clone, Debug)]
 pub struct Stylesheet {
+    pub(crate) multiple_match: Vec<(ModeName, bool)>,
+    pub(crate) modes: Vec<(ModeName, OnNoMatch)>,
+    pub(crate) default_mode: ModeName,
     pub(crate) version: Box<str>,
     pub(crate) templates: Vec<Template>,
     pub(crate) keys: Vec<KeyDecl>,
@@ -1048,6 +1064,9 @@ struct ModuleCompiler<'r, 'g> {
     opts: &'r CompileOptions<'r, 'g>,
     active_stack: Vec<Box<str>>,
     visited: Vec<Box<str>>,
+    multiple_match: Vec<(ModeName, bool)>,
+    modes: Vec<(ModeName, OnNoMatch)>,
+    default_mode: ModeName,
     loaded_modules: usize,
     next_precedence: usize,
     templates: Vec<Template>,
@@ -1085,6 +1104,39 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                 "stylesheet root has no name",
             ));
         };
+        let base_state = CompileState {
+            default_mode: ModeName::Default,
+            expand_text: false,
+            extension_uris: Vec::new(),
+            excluded_uris: vec![XSL_NS.into()],
+            default_xpath_ns: "".into(),
+        };
+        if root_name.uri() != XSL_NS {
+            if let Some(version) = doc.attribute(root, (XSL_NS, "version")) {
+                let precedence = forced_precedence.unwrap_or_else(|| {
+                    let prec = self.next_precedence;
+                    self.next_precedence += 1;
+                    prec
+                });
+                self.templates.push(Template {
+                    match_pattern: Some(Pattern::parse("/")?),
+                    name: None,
+                    modes: vec![ModeName::Default],
+                    priority: None,
+                    precedence,
+                    order: self.templates.len(),
+                    params: Vec::new(),
+                    body: vec![compile_literal_element(
+                        root,
+                        root_name.to_owned(),
+                        &view,
+                        &base_state,
+                    )?],
+                    static_ctx: build_static_context(root, &view, &base_state),
+                });
+                return Ok(version.into_boxed_str());
+            }
+        }
         if root_name.uri() != XSL_NS
             || !matches!(root_name.local_name(), "stylesheet" | "transform")
         {
@@ -1096,13 +1148,11 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
         let version = doc.attribute(root, "version").ok_or_else(|| {
             Error::new(ErrorCode::Xtse0010, "missing version attribute")
         })?;
-        let base_state = CompileState {
-            expand_text: false,
-            excluded_uris: vec![XSL_NS.into()],
-            default_xpath_ns: "".into(),
-        };
         let root_state = update_state(root, &view, &base_state, true)?;
 
+        if self.loaded_modules == 1 {
+            self.default_mode = root_state.default_mode.clone();
+        }
         let mut seen_non_import = false;
         let mut my_precedence: Option<usize> = forced_precedence;
 
@@ -1117,6 +1167,9 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                 continue;
             }
             let local = name.local_name();
+            if local == "note" {
+                continue;
+            }
             if local == "import" {
                 if seen_non_import {
                     return Err(Error::new(
@@ -1260,6 +1313,73 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                         static_ctx: p.static_ctx,
                     });
                 }
+                "mode" => {
+                    check_attributes(
+                        child,
+                        &view,
+                        &[
+                            "name",
+                            "streamable",
+                            "use-accumulators",
+                            "copy-namespaces",
+                            "on-no-match",
+                            "on-multiple-match",
+                            "warning-on-no-match",
+                            "warning-on-multiple-match",
+                            "typed",
+                            "visibility",
+                            "as",
+                        ],
+                    )?;
+                    for flag in [
+                        "warning-on-multiple-match",
+                        "warning-on-no-match",
+                        "streamable",
+                    ] {
+                        if let Some(value) = doc.attribute(child, flag) {
+                            parse_xsl_bool(&value, flag)?;
+                        }
+                    }
+
+                    let mode = match doc.attribute(child, "name") {
+                        None => ModeName::Default,
+                        Some(q) => ModeName::Named(resolve_attr_qname(
+                            &q, child, &view,
+                        )?),
+                    };
+                    if let Some(rule) =
+                        doc.attribute(child, "on-multiple-match")
+                    {
+                        let fail = match rule.trim() {
+                            "fail" => true,
+                            "use-last" => false,
+                            _ => {
+                                return Err(Error::new(
+                                    ErrorCode::Xtse0020,
+                                    "invalid on-multiple-match",
+                                ));
+                            }
+                        };
+                        self.multiple_match.push((mode.clone(), fail));
+                    }
+                    if let Some(rule) = doc.attribute(child, "on-no-match") {
+                        let rule = match rule.trim() {
+                            "text-only-copy" => OnNoMatch::TextOnlyCopy,
+                            "deep-copy" => OnNoMatch::DeepCopy,
+                            "shallow-copy" => OnNoMatch::ShallowCopy,
+                            "deep-skip" => OnNoMatch::DeepSkip,
+                            "shallow-skip" => OnNoMatch::ShallowSkip,
+                            "fail" => OnNoMatch::Fail,
+                            _ => {
+                                return Err(Error::new(
+                                    ErrorCode::Xtse0020,
+                                    "invalid on-no-match",
+                                ));
+                            }
+                        };
+                        self.modes.push((mode, rule));
+                    }
+                }
                 "output" => {
                     let doc = view.document();
                     if let Some(m) = doc.attribute(child, "method") {
@@ -1402,6 +1522,9 @@ impl Stylesheet {
             opts,
             active_stack,
             visited,
+            multiple_match: Vec::new(),
+            modes: Vec::new(),
+            default_mode: ModeName::Default,
             loaded_modules: 1,
             next_precedence: 0,
             templates: Vec::new(),
@@ -1416,6 +1539,9 @@ impl Stylesheet {
             compiler.compile_module(doc, opts.base_uri.as_deref(), None)?;
         Ok(Stylesheet {
             version,
+            multiple_match: compiler.multiple_match,
+            modes: compiler.modes,
+            default_mode: compiler.default_mode,
             templates: compiler.templates,
             keys: compiler.keys,
             functions: compiler.functions,
@@ -1518,7 +1644,9 @@ impl Stylesheet {
 
 #[derive(Clone)]
 struct CompileState {
+    default_mode: ModeName,
     expand_text: bool,
+    extension_uris: Vec<Box<str>>,
     excluded_uris: Vec<Box<str>>,
     default_xpath_ns: Box<str>,
 }
@@ -1540,6 +1668,17 @@ fn update_state(
     let doc = view.document();
     let mut state = parent.clone();
 
+    let default_mode = if is_xsl {
+        doc.attribute(el, "default-mode")
+    } else {
+        doc.attribute(el, (XSL_NS, "default-mode"))
+    };
+    if let Some(name) = default_mode {
+        state.default_mode = match name.trim() {
+            "#unnamed" => ModeName::Default,
+            q => ModeName::Named(resolve_attr_qname(q, el, view)?),
+        };
+    }
     let expand_attr = if is_xsl {
         doc.attribute(el, "expand-text")
     } else {
@@ -1558,6 +1697,20 @@ fn update_state(
         state.default_xpath_ns = uri.into_boxed_str();
     }
 
+    let extensions = if is_xsl {
+        doc.attribute(el, "extension-element-prefixes")
+    } else {
+        doc.attribute(el, (XSL_NS, "extension-element-prefixes"))
+    };
+    if let Some(list) = extensions {
+        for prefix in list.split_ascii_whitespace() {
+            let prefix = (prefix != "#default").then_some(prefix);
+            if let Some(uri) = doc.search_ns(el, prefix) {
+                state.extension_uris.push(uri.into());
+                state.excluded_uris.push(uri.into());
+            }
+        }
+    }
     let excl_attr = if is_xsl {
         doc.attribute(el, "exclude-result-prefixes")
     } else {
@@ -1627,6 +1780,11 @@ fn resolve_attr_qname(
     view: &TreeView<'_, '_>,
 ) -> Result<OwnedName> {
     let raw = raw.trim_matches([' ', '\t', '\r', '\n']);
+    if let Some((uri, local)) =
+        raw.strip_prefix("Q{").and_then(|q| q.split_once('}'))
+    {
+        return Ok(OwnedName::new(uri, local));
+    }
     if let Some((prefix, local)) = raw.split_once(':') {
         let uri =
             view.document().search_ns(el, Some(prefix)).ok_or_else(|| {
@@ -1642,12 +1800,13 @@ fn resolve_attr_qname(
 }
 
 fn parse_modes(
+    default: &ModeName,
     raw: Option<String>,
     el: NodeId,
     view: &TreeView<'_, '_>,
 ) -> Result<Vec<ModeName>> {
     let Some(s) = raw else {
-        return Ok(vec![ModeName::Default]);
+        return Ok(vec![default.clone()]);
     };
     let mut out = Vec::new();
     for tok in s.split([' ', '\t', '\r', '\n']) {
@@ -1655,7 +1814,8 @@ fn parse_modes(
             continue;
         }
         match tok {
-            "#default" | "#unnamed" => out.push(ModeName::Default),
+            "#default" => out.push(default.clone()),
+            "#unnamed" => out.push(ModeName::Default),
             "#all" => out.push(ModeName::All),
             "#current" => out.push(ModeName::Current),
             q => out.push(ModeName::Named(resolve_attr_qname(q, el, view)?)),
@@ -1690,7 +1850,8 @@ fn compile_template(
             "xsl:template requires 'match' or 'name'",
         ));
     }
-    let modes = parse_modes(doc.attribute(el, "mode"), el, view)?;
+    let modes =
+        parse_modes(&state.default_mode, doc.attribute(el, "mode"), el, view)?;
     let priority = match doc.attribute(el, "priority") {
         Some(p) => Some(p.trim().parse::<f64>().map_err(|_| {
             Error::new(ErrorCode::Xtse0020, format!("invalid priority {p:?}"))
@@ -1773,12 +1934,46 @@ fn compile_body(
     state: &CompileState,
 ) -> Result<Vec<Instruction>> {
     let mut out = Vec::new();
-    for child in view.children(parent) {
-        if let Some(instr) = compile_node(child, view, state)? {
+    let mut children = view.children(parent).into_iter().peekable();
+    while let Some(child) = children.next() {
+        if view.kind(child) == Some(XdmNodeKind::Text) {
+            // Remove notes before whitespace stripping and TVT parsing.
+            let mut text = view.string_value(child);
+            while let Some(&next) = children.peek() {
+                if view.kind(next) == Some(XdmNodeKind::Text) {
+                    text.push_str(&view.string_value(next));
+                } else if !is_xsl_element(next, view, "note") {
+                    break;
+                }
+                children.next();
+            }
+            if let Some(instr) = compile_text(text, parent, view, state)? {
+                out.push(instr);
+            }
+        } else if let Some(instr) = compile_node(child, view, state)? {
             out.push(instr);
         }
     }
     Ok(out)
+}
+
+fn compile_text(
+    text: String,
+    parent: NodeId,
+    view: &TreeView<'_, '_>,
+    state: &CompileState,
+) -> Result<Option<Instruction>> {
+    if text.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')) {
+        return Ok(None);
+    }
+    if state.expand_text {
+        Ok(Some(Instruction::TextTemplate {
+            template: ValueTemplate::parse(&text)?,
+            static_ctx: build_static_context(parent, view, state),
+        }))
+    } else {
+        Ok(Some(Instruction::LiteralText(text.into_boxed_str())))
+    }
 }
 
 fn compile_node(
@@ -1787,30 +1982,20 @@ fn compile_node(
     state: &CompileState,
 ) -> Result<Option<Instruction>> {
     match view.kind(node) {
-        Some(XdmNodeKind::Text) => {
-            let text = view.string_value(node);
-            if text.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-            {
-                return Ok(None);
-            }
-            if state.expand_text {
-                Ok(Some(Instruction::TextTemplate {
-                    template: ValueTemplate::parse(&text)?,
-                    static_ctx: build_static_context(
-                        view.parent(node).unwrap_or(node),
-                        view,
-                        state,
-                    ),
-                }))
-            } else {
-                Ok(Some(Instruction::LiteralText(text.into_boxed_str())))
-            }
-        }
+        Some(XdmNodeKind::Text) => compile_text(
+            view.string_value(node),
+            view.parent(node).unwrap_or(node),
+            view,
+            state,
+        ),
         Some(XdmNodeKind::Element) => {
             let Some(name) = view.node_name(node) else {
                 return Ok(None);
             };
             if name.uri() == XSL_NS {
+                if name.local_name() == "note" {
+                    return Ok(None);
+                }
                 compile_xsl_instr(node, name.local_name(), view, state)
             } else {
                 compile_literal_element(node, name.to_owned(), view, state)
@@ -1830,6 +2015,37 @@ fn compile_literal_element(
     let doc = view.document();
     let state = update_state(el, view, parent_state, false)?;
     let sc = build_static_context(el, view, &state);
+    if state.extension_uris.iter().any(|u| u.as_ref() == name.as_name().uri())
+    {
+        let (_, mut with_params) = compile_sorts_and_params(el, view, &state)?;
+        for attr in view.attributes(el) {
+            let Some(q) = view.node_name(attr) else { continue };
+            if q.uri() == XSL_NS {
+                continue;
+            }
+            with_params.push(ParamDecl {
+                name: q.to_owned(),
+                tunnel: false,
+                default: Some(VarValue::Select(parse(&doc.content(attr))?)),
+                static_ctx: sc.clone(),
+            });
+        }
+        let mut fallback = None;
+        for child in view.children(el) {
+            if is_xsl_element(child, view, "fallback") {
+                let local = update_state(child, view, &state, true)?;
+                fallback
+                    .get_or_insert_with(Vec::new)
+                    .extend(compile_body(child, view, &local)?);
+            }
+        }
+        return Ok(Instruction::CallTemplate {
+            fallback,
+            name,
+            with_params,
+            static_ctx: sc,
+        });
+    }
     let mut attrs = Vec::new();
     for attr_id in view.attributes(el) {
         let Some(aname) = view.node_name(attr_id) else {
@@ -1883,6 +2099,70 @@ fn parse_qname_list(
     Ok(out)
 }
 
+fn check_attributes(
+    el: NodeId,
+    view: &TreeView<'_, '_>,
+    allowed: &[&str],
+) -> Result<()> {
+    for attr in view.attributes(el) {
+        let Some(name) = view.node_name(attr) else { continue };
+        if !name.uri().is_empty() && name.uri() != XSL_NS {
+            continue;
+        }
+        let local = name.local_name();
+        let key = local.strip_prefix('_').unwrap_or(local);
+        if name.uri().is_empty()
+            && (allowed.contains(&key)
+                || matches!(
+                    key,
+                    "version"
+                        | "default-collation"
+                        | "default-mode"
+                        | "default-validation"
+                        | "exclude-result-prefixes"
+                        | "expand-text"
+                        | "extension-element-prefixes"
+                        | "schema-role"
+                        | "use-when"
+                        | "xpath-default-namespace"
+                ))
+        {
+            continue;
+        }
+        return Err(Error::new(
+            ErrorCode::Xtse0090,
+            format!(
+                "unexpected attribute {local} on {}",
+                view.document().node_name(el)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn compile_branch(
+    el: NodeId,
+    attr: &str,
+    view: &TreeView<'_, '_>,
+    state: &CompileState,
+    sc: &StaticContext,
+) -> Result<Vec<Instruction>> {
+    let body = compile_body(el, view, state)?;
+    let Some(raw) = view.document().attribute(el, attr) else {
+        return Ok(body);
+    };
+    if !body.is_empty() {
+        return Err(Error::new(
+            ErrorCode::Xtse0010,
+            "branch has both expression and content",
+        ));
+    }
+    Ok(vec![Instruction::Sequence {
+        select: parse(&raw)?,
+        static_ctx: sc.clone(),
+    }])
+}
+
 fn compile_xsl_instr(
     el: NodeId,
     local: &str,
@@ -1927,7 +2207,12 @@ fn compile_xsl_instr(
         "apply-templates" => {
             let select =
                 doc.attribute(el, "select").map(|s| parse(&s)).transpose()?;
-            let modes = parse_modes(doc.attribute(el, "mode"), el, view)?;
+            let modes = parse_modes(
+                &state.default_mode,
+                doc.attribute(el, "mode"),
+                el,
+                view,
+            )?;
             let mode = modes.into_iter().next().unwrap_or(ModeName::Default);
             let (sorts, with_params) =
                 compile_sorts_and_params(el, view, &state)?;
@@ -1948,7 +2233,12 @@ fn compile_xsl_instr(
             })?;
             let name = resolve_attr_qname(&raw_name, el, view)?;
             let (_, with_params) = compile_sorts_and_params(el, view, &state)?;
-            Instruction::CallTemplate { name, with_params, static_ctx: sc }
+            Instruction::CallTemplate {
+                fallback: None,
+                name,
+                with_params,
+                static_ctx: sc,
+            }
         }
         "for-each" => {
             let raw_sel = doc.attribute(el, "select").ok_or_else(|| {
@@ -1978,8 +2268,16 @@ fn compile_xsl_instr(
                 Error::new(ErrorCode::Xtse0010, "xsl:if missing 'test'")
             })?;
             let test = parse(&raw_test)?;
-            let body = compile_body(el, view, &state)?;
-            Instruction::If { test, body, static_ctx: sc }
+            let body = compile_branch(el, "then", view, &state, &sc)?;
+            if let Some(raw) = doc.attribute(el, "else") {
+                let otherwise = vec![Instruction::Sequence {
+                    select: parse(&raw)?,
+                    static_ctx: sc.clone(),
+                }];
+                Instruction::Choose { when: vec![(test, body, sc)], otherwise }
+            } else {
+                Instruction::If { test, body, static_ctx: sc }
+            }
         }
         "choose" => {
             let mut when = Vec::new();
@@ -2007,12 +2305,13 @@ fn compile_xsl_instr(
                             })?;
                         when.push((
                             parse(&raw)?,
-                            compile_body(child, view, &cst)?,
+                            compile_branch(child, "select", view, &cst, &csc)?,
                             csc,
                         ));
                     }
                     "otherwise" => {
-                        otherwise = compile_body(child, view, &cst)?;
+                        otherwise =
+                            compile_branch(child, "select", view, &cst, &csc)?;
                     }
                     other => {
                         return Err(Error::new(
@@ -2048,6 +2347,18 @@ fn compile_xsl_instr(
             Instruction::CopyOf { select: parse(&raw_sel)?, static_ctx: sc }
         }
         "element" => {
+            check_attributes(
+                el,
+                view,
+                &[
+                    "name",
+                    "namespace",
+                    "inherit-namespaces",
+                    "use-attribute-sets",
+                    "type",
+                    "validation",
+                ],
+            )?;
             let raw_name = doc.attribute(el, "name").ok_or_else(|| {
                 Error::new(ErrorCode::Xtse0010, "xsl:element missing 'name'")
             })?;
@@ -2122,15 +2433,39 @@ fn compile_xsl_instr(
                 static_ctx: sc,
             }
         }
-        "sequence" => {
-            let raw_sel = doc.attribute(el, "select").ok_or_else(|| {
-                Error::new(
+        "on-empty" => {
+            if view.following_siblings(el).into_iter().any(|n| {
+                match view.kind(n) {
+                    Some(XdmNodeKind::Element) => {
+                        !is_xsl_element(n, view, "on-empty")
+                            && !is_xsl_element(n, view, "fallback")
+                    }
+                    Some(XdmNodeKind::Text) => {
+                        !view.string_value(n).trim().is_empty()
+                    }
+                    _ => false,
+                }
+            }) {
+                return Err(Error::new(
                     ErrorCode::Xtse0010,
-                    "xsl:sequence missing 'select'",
-                )
-            })?;
-            Instruction::Sequence { select: parse(&raw_sel)?, static_ctx: sc }
+                    "xsl:on-empty must come last",
+                ));
+            }
+            let body = match doc.attribute(el, "select") {
+                Some(raw) => vec![Instruction::Sequence {
+                    select: parse(&raw)?,
+                    static_ctx: sc,
+                }],
+                None => compile_body(el, view, &state)?,
+            };
+            Instruction::OnEmpty(body)
         }
+        "sequence" => match doc.attribute(el, "select") {
+            Some(raw) => {
+                Instruction::Sequence { select: parse(&raw)?, static_ctx: sc }
+            }
+            None => Instruction::SequenceBody(compile_body(el, view, &state)?),
+        },
         "for-each-group" => {
             let raw_sel = doc.attribute(el, "select").ok_or_else(|| {
                 Error::new(
