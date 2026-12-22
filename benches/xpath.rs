@@ -100,6 +100,62 @@ fn main() {
             );
             measure(&mut csv, name, rows, run);
         }
+        for (name, source, expected) in [
+            ("phase4-reuse", "count(/feed/row[1]/value) + (2 * 3 + 4)", 11),
+            ("phase4-range", "(1 to 10000)[42]", 42),
+        ] {
+            if name == "phase4-reuse" && selected("phase4-compiled") {
+                let compiled = ctx.static_context().compile(source).unwrap();
+                let result = compiled.evaluate(&ctx).unwrap();
+                assert_eq!(
+                    result.first().unwrap().as_atomic(),
+                    Some(&exege::xdm::Atomic::integer(expected))
+                );
+                measure(&mut csv, "phase4-compiled", rows, || {
+                    black_box(compiled.evaluate(black_box(&ctx)).unwrap());
+                });
+            }
+            if selected(name) {
+                let parsed = parse(source).unwrap();
+                let result = parsed.evaluate(&ctx).unwrap();
+                assert_eq!(
+                    result.first().unwrap().as_atomic(),
+                    Some(&exege::xdm::Atomic::integer(expected))
+                );
+                measure(&mut csv, name, rows, || {
+                    black_box(parsed.evaluate(black_box(&ctx)).unwrap());
+                });
+            }
+        }
+        #[cfg(feature = "xslt")]
+        for (name, count) in [("phase4-small", 0), ("phase4-dispatch", 128)] {
+            if !selected(name) {
+                continue;
+            }
+            let mut style = String::from(
+                r#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+              <xsl:template match="/"><out><xsl:apply-templates select="feed/row"/></out></xsl:template>
+              <xsl:template match="row"><xsl:value-of select="@id"/></xsl:template>"#,
+            );
+            for i in 0..count {
+                write!(
+                    style,
+                    r#"<xsl:template match="other{i}"><bad/></xsl:template>"#
+                )
+                .unwrap();
+            }
+            style.push_str("</xsl:stylesheet>");
+            let sheet = exege::xslt::Stylesheet::compile(
+                &Document::parse_xml(&strings, style.as_bytes()).unwrap(),
+            )
+            .unwrap();
+            let out = sheet.transform(&doc).unwrap();
+            let expected: String = (0..rows).map(|i| i.to_string()).collect();
+            assert_eq!(out.content(out.root().unwrap()), expected);
+            measure(&mut csv, name, rows, || {
+                black_box(sheet.transform(black_box(&doc)).unwrap());
+            });
+        }
         #[cfg(feature = "xslt")]
         if selected("xslt-key") {
             use exege::xslt::Stylesheet;

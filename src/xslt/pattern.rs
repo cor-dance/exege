@@ -436,6 +436,33 @@ impl Pattern {
         self.matched_priority_inner(node, ctx, static_ctx, None)
     }
 
+    // Only index a rule when every match must have this expanded
+    // name. Selection, item and union patterns use the general list.
+    pub(super) fn target_name(
+        &self,
+        sc: &StaticContext,
+    ) -> Option<exi::OwnedName> {
+        let [branch] = self.branches.as_slice() else { return None };
+        if branch.item.is_some() || branch.selection.is_some() {
+            return None;
+        }
+        let last = branch.steps.last()?;
+        match &last.test {
+            NodeTest::Name(NameTest::Name(q)) => match last.axis {
+                Axis::Namespace => None,
+                Axis::Attribute => sc.resolve_attr_name(q).ok(),
+                _ => sc.resolve_element_name(q).ok(),
+            },
+            NodeTest::Element(Some(NameTest::Name(q))) => {
+                sc.resolve_element_name(q).ok()
+            }
+            NodeTest::Attribute(Some(NameTest::Name(q))) => {
+                sc.resolve_attr_name(q).ok()
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn match_item<'g>(
         &self,
         item: &Item,

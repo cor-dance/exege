@@ -1860,3 +1860,68 @@ fn axis_text_runs_keep_the_first_nonempty_node() {
         "end"
     );
 }
+
+#[test]
+fn compiled_xpath_keeps_static_names_and_reads_dynamic_values() {
+    let mut sc = StaticContext::new();
+    sc.bind_namespace("p", "urn:a");
+    sc.set_default_element_namespace("urn:r");
+    let query =
+        sc.compile("/r/p:n[@id=$id]/@v ! (xs:integer(.) + 2 * 3)").unwrap();
+    sc.bind_namespace("p", "urn:b");
+    for (id, expected) in [("a", 7), ("b", 8)] {
+        let strings = pool();
+        let doc = Document::parse_xml(&strings, br#"<r xmlns="urn:r" xmlns:a="urn:a"><a:n id="a" v="1"/><a:n id="b" v="2"/></r>"#).unwrap();
+        let mut ctx = DynamicContext::from_doc(&doc).with_static(sc.clone());
+        ctx.bind_var(exi::OwnedName::new("", "id"), Atomic::string(id).into());
+        let result = query.evaluate(&ctx).unwrap();
+        assert_eq!(
+            result.first().unwrap().as_atomic(),
+            Some(&Atomic::integer(expected))
+        );
+    }
+    assert_eq!(
+        sc.compile("if (true()) then 1 else missing:x").unwrap_err().code(),
+        ErrorCode::Xpst0081
+    );
+    let ctx = DynamicContext::new(DocSet::new());
+    let skipped = sc.compile("if (true()) then 7 else 1 idiv 0").unwrap();
+    assert_eq!(
+        skipped.evaluate(&ctx).unwrap().first().unwrap().as_atomic(),
+        Some(&Atomic::integer(7))
+    );
+    assert_eq!(
+        sc.compile("1 idiv 0").unwrap().evaluate(&ctx).unwrap_err().code(),
+        ErrorCode::Foar0001
+    );
+}
+
+#[test]
+fn range_positions_do_not_materialize_unselected_items() {
+    let ctx = DynamicContext::new(DocSet::new()).with_max_sequence_len(2);
+    for expr in [
+        "(10 to 3000000000)[3] eq 12",
+        "(1 to 3000000000)[2999999999][1] eq 2999999999",
+        "empty((1 to 3000000000)[0])",
+        "empty((1 to 3000000000)[3000000001])",
+        "empty((4 to 3)[1])",
+        "head(42 to 3000000000) eq 42",
+        "exists(1 to 3000000000)",
+        "not(empty(1 to 3000000000))",
+        "(1000000000000000000000 to 1000000000000000000042)[3] eq 1000000000000000000002",
+    ] {
+        assert!(
+            parse(expr)
+                .unwrap()
+                .evaluate(&ctx)
+                .unwrap()
+                .effective_boolean_value()
+                .unwrap(),
+            "{expr}"
+        );
+    }
+    assert_eq!(
+        parse("1 to 3000000000").unwrap().evaluate(&ctx).unwrap_err().code(),
+        ErrorCode::LimitExceeded
+    );
+}

@@ -1742,3 +1742,25 @@ fn shared_eqname_resolution_preserves_default_namespaces_and_errors() {
         assert_eq!(run(expr).unwrap_err().code(), code, "{expr}");
     }
 }
+
+#[test]
+fn dispatch_keeps_namespace_mode_priority_and_next_match() {
+    let strings = pool();
+    let src = Document::parse_xml(&strings, br#"<r xmlns:a="urn:a" xmlns:b="urn:b"><a:x id="i"/><b:x/><x/><y/></r>"#).unwrap();
+    let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns:a="urn:a" xmlns:b="urn:b" exclude-result-prefixes="a b">
+      <xsl:template match="/"><out><xsl:apply-templates select="r/*" mode="m"/></out></xsl:template>
+      <xsl:template match="a:x">wrong mode</xsl:template>
+      <xsl:template match="*" mode="m">W</xsl:template>
+      <xsl:template match="a:x" mode="m">A<xsl:apply-templates select="@*" mode="m"/></xsl:template>
+      <xsl:template match="@id" mode="m">I</xsl:template>
+      <xsl:template match="r/a:x[@id]" mode="m">P<xsl:next-match/></xsl:template>
+      <xsl:template match="b:x|z" mode="m">B</xsl:template>
+      <xsl:template match="x" mode="m">X</xsl:template>
+      <xsl:template match="y" mode="m" priority="-1">wrong priority</xsl:template>
+    </xsl:stylesheet>"#;
+    let sheet =
+        Stylesheet::compile(&Document::parse_xml(&strings, xsl).unwrap())
+            .unwrap();
+    let out = sheet.transform(&src).unwrap();
+    assert_eq!(out.content(out.root().unwrap()), "PAIBXW");
+}

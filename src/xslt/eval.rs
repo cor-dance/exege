@@ -2987,7 +2987,12 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
     ) -> Result<Option<(&'s Template, ActiveTemplate)>> {
         let mut ambiguous = false;
         let mut best: Option<(&'s Template, usize, f64, usize)> = None;
-        for tmpl in &self.sheet.templates {
+        let target = match item.as_node().and_then(Node::as_dom) {
+            Some((doc, id)) => ctx.view(doc)?.node_name(id),
+            None => None,
+        };
+        for i in self.sheet.template_index.candidates(target) {
+            let tmpl = &self.sheet.templates[i];
             let Some(pat) = &tmpl.match_pattern else {
                 continue;
             };

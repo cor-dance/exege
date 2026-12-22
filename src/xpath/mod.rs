@@ -49,6 +49,7 @@ pub use ast::{
 };
 pub use decimal_format::DecimalFormat;
 pub use eval::{
-    DynamicContext, HostFunctions, StaticContext, TextResolver, evaluate,
+    CompiledXPath, DynamicContext, HostFunctions, StaticContext, TextResolver,
+    evaluate,
 };
 pub use parser::parse;

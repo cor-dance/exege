@@ -249,6 +249,55 @@ pub struct Template {
     pub static_ctx: StaticContext,
 }
 
+#[derive(Clone, Debug, Default)]
+pub(super) struct TemplateIndex {
+    // Local name, namespace URI, then stylesheet order.
+    named: BTreeMap<Box<str>, BTreeMap<Box<str>, Vec<usize>>>,
+    general: Vec<usize>,
+}
+
+impl TemplateIndex {
+    fn build(templates: &[Template]) -> Self {
+        let mut index = Self::default();
+        for (i, template) in templates.iter().enumerate() {
+            let Some(pattern) = &template.match_pattern else { continue };
+            if let Some(name) = pattern.target_name(&template.static_ctx) {
+                let name = name.as_name();
+                index
+                    .named
+                    .entry(name.local_name().into())
+                    .or_default()
+                    .entry(name.uri().into())
+                    .or_default()
+                    .push(i);
+            } else {
+                index.general.push(i);
+            }
+        }
+        index
+    }
+
+    // Preserve the original order for ties, predicate errors and
+    // next-match. No allocation per dispatched item.
+    pub(super) fn candidates(
+        &self,
+        name: Option<exi::Name<'_>>,
+    ) -> impl Iterator<Item = usize> + '_ {
+        let mut specific = name
+            .and_then(|n| self.named.get(n.local_name())?.get(n.uri()))
+            .into_iter()
+            .flatten()
+            .copied()
+            .peekable();
+        let mut general = self.general.iter().copied().peekable();
+        core::iter::from_fn(move || match (specific.peek(), general.peek()) {
+            (Some(a), Some(b)) if a < b => specific.next(),
+            (_, Some(_)) => general.next(),
+            _ => specific.next(),
+        })
+    }
+}
+
 /// An output definition: the `<xsl:output>` declarations with one name,
 /// merged (XSLT 4.0 §26.2).
 ///
@@ -1574,6 +1623,7 @@ pub struct Stylesheet {
     /// Whether modes may go undeclared.
     pub(crate) open_modes: bool,
     pub(crate) version: Box<str>,
+    pub(super) template_index: TemplateIndex,
     pub(crate) templates: Vec<Template>,
     pub(crate) keys: Vec<KeyDecl>,
     pub(crate) functions: Vec<FunctionDecl>,
@@ -4249,6 +4299,7 @@ impl Stylesheet {
             modes: compiler.modes,
             default_mode: compiler.local.default_mode,
             open_modes: !compiler.local.strict_modes,
+            template_index: TemplateIndex::build(&compiler.templates),
             templates: compiler.templates,
             keys: compiler.keys,
             functions: compiler.functions,

@@ -31,8 +31,10 @@ mod cast;
 use crate::xdm::lexical::{is_xml_char, normalize_space};
 pub(crate) use crate::xdm::lexical::{ncname, split_qname};
 mod collation;
+mod compile;
 #[cfg(feature = "xslt")]
 pub(crate) use collation::Collation;
+pub use compile::CompiledXPath;
 mod collections;
 mod functions;
 mod ietf;
@@ -755,21 +757,27 @@ impl StaticContext {
         q: &QNameRef,
         default_uri: &str,
     ) -> Result<OwnedName> {
-        match q {
-            QNameRef::Braced { uri, local } => Ok(OwnedName::new(uri, local)),
-            QNameRef::Prefixed { prefix: None, local } => {
-                Ok(OwnedName::new(default_uri, local))
-            }
-            QNameRef::Prefixed { prefix: Some(p), local } => {
-                let uri = self.namespace_uri(p).ok_or_else(|| {
+        Ok(self.expanded_name(q, default_uri)?.to_owned())
+    }
+
+    fn expanded_name<'a>(
+        &'a self,
+        q: &'a QNameRef,
+        default_uri: &'a str,
+    ) -> Result<exi::Name<'a>> {
+        let uri = match q {
+            QNameRef::Braced { uri, .. } => uri,
+            QNameRef::Prefixed { prefix: None, .. } => default_uri,
+            QNameRef::Prefixed { prefix: Some(p), .. } => {
+                self.namespace_uri(p).ok_or_else(|| {
                     Error::new(
                         ErrorCode::Xpst0081,
                         format!("unbound prefix '{p}'"),
                     )
-                })?;
-                Ok(OwnedName::new(uri, local))
+                })?
             }
-        }
+        };
+        Ok(exi::Name::new(uri, q.local()))
     }
 }
 
@@ -1712,6 +1720,14 @@ pub(crate) fn eval_expr<'g>(
         Expr::Step(step) => eval_step(step, ctx, host),
         Expr::Path { base, step } => eval_path(base, step, ctx, host),
         Expr::Filter { base, predicates } => {
+            if let Some((Expr::Literal(Atomic::Integer(pos)), rest)) =
+                predicates.split_first()
+            {
+                if let Some(r) = compact_range(base, ctx, host)? {
+                    let seq = range_position(r, pos, ctx.max_sequence_len)?;
+                    return apply_predicates(seq, rest, false, ctx, host);
+                }
+            }
             let seq = eval_expr(base, ctx, host)?;
             apply_predicates(seq, predicates, false, ctx, host)
         }
@@ -2960,16 +2976,19 @@ fn eval_quantified<'g>(
     Ok(every)
 }
 
-fn resolve_axis_name(
-    sc: &StaticContext,
+fn resolve_axis_name<'a>(
+    sc: &'a StaticContext,
     axis: Axis,
-    q: &QNameRef,
-) -> Result<OwnedName> {
-    if axis == Axis::Attribute {
-        sc.resolve_attr_name(q)
-    } else {
-        sc.resolve_element_name(q)
-    }
+    q: &'a QNameRef,
+) -> Result<exi::Name<'a>> {
+    sc.expanded_name(
+        q,
+        if axis == Axis::Attribute {
+            ""
+        } else {
+            sc.default_element_namespace()
+        },
+    )
 }
 
 // A simple name step needs no per-item focus. Global names belong
@@ -3001,14 +3020,13 @@ fn named_path(
             continue;
         }
         if axis == Axis::Attribute {
-            if let Some(attr) = d.attribute_node(*id, name.as_name()) {
+            if let Some(attr) = d.attribute_node(*id, name) {
                 nodes.push(Node::dom(*doc, attr));
             }
             continue;
         }
         if last_doc != Some(*doc) {
-            let n = name.as_name();
-            wanted = view.lookup_name(n.uri(), n.local_name());
+            wanted = view.lookup_name(name.uri(), name.local_name());
             last_doc = Some(*doc);
         }
         if let Some(gid) = wanted {
@@ -3118,8 +3136,8 @@ fn eval_step<'g>(
             if axis != Axis::Namespace =>
         {
             let name = resolve_axis_name(sc, axis, q)?;
-            let n = name.as_name();
-            let Some(gid) = view.lookup_name(n.uri(), n.local_name()) else {
+            let Some(gid) = view.lookup_name(name.uri(), name.local_name())
+            else {
                 return Ok(Sequence::empty());
             };
             Some(gid)
@@ -3440,8 +3458,8 @@ fn match_name_test(
             let Ok(name) = resolve_axis_name(sc, axis, q) else {
                 return false;
             };
-            let n = name.as_name();
-            let Some(want_gid) = view.lookup_name(n.uri(), n.local_name())
+            let Some(want_gid) =
+                view.lookup_name(name.uri(), name.local_name())
             else {
                 return false;
             };
@@ -3706,6 +3724,27 @@ fn subsequence_window(
         return Ok((1, 1));
     }
     Ok(((first as i128).max(1), (end as i128).max(1)))
+}
+
+fn range_position(
+    range: core::ops::RangeInclusive<i128>,
+    position: &Integer,
+    limit: usize,
+) -> Result<Sequence> {
+    let (lo, hi) = range.into_inner();
+    let pos = match position.as_i64() {
+        Some(n) if n > 0 => n as u128,
+        Some(_) => return Ok(Sequence::empty()),
+        None => match position.to_string().parse::<u128>() {
+            Ok(n) if n > 0 => n,
+            _ => return Ok(Sequence::empty()),
+        },
+    };
+    if hi < lo || pos - 1 > hi.abs_diff(lo) {
+        return Ok(Sequence::empty());
+    }
+    let n = lo.wrapping_add_unsigned(pos - 1);
+    numeric::range(n..=n, limit)
 }
 
 // Count and slice ranges before applying the materialized sequence
@@ -4248,6 +4287,20 @@ fn eval_call<'g>(
                         text.push(xml_codepoint(n)?);
                     }
                     return Ok(Sequence::from(Atomic::string(&text)));
+                }
+            }
+            (local @ ("head" | "exists" | "empty"), [arg]) => {
+                if let Some(r) = compact_range(arg, ctx, host)? {
+                    if local == "head" {
+                        return range_position(
+                            r,
+                            &Integer::Small(1),
+                            ctx.max_sequence_len,
+                        );
+                    }
+                    return Ok(Sequence::from(Atomic::boolean(
+                        r.is_empty() == (local == "empty"),
+                    )));
                 }
             }
             ("count", [arg]) => {
