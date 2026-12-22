@@ -1247,6 +1247,19 @@ impl Stylesheet {
 }
 
 type KeyEntry = (Atomic, Node);
+
+// These types share string equality in Atomic::same_key. Keep the
+// other keys together for type-specific comparisons and promotion.
+fn key_text(value: &Atomic) -> Option<&str> {
+    match value {
+        Atomic::String(s)
+        | Atomic::DerivedString(s, _)
+        | Atomic::UntypedAtomic(s)
+        | Atomic::AnyUri(s) => Some(s),
+        _ => None,
+    }
+}
+
 struct KeyIndex {
     name: OwnedName,
     package: usize,
@@ -1884,30 +1897,52 @@ impl<'s, 'd, 'g> XsltHost<'s, 'd, 'g> {
             Node::Namespace(ns) => ns.parent(),
         };
         let root = view.document_node();
-        if anchor != root && !view.ancestors(anchor).contains(&root) {
+        if anchor != root && !view.ancestor_iter(anchor).any(|n| n == root) {
             return Err(invalid());
         }
-        let values =
+        let mut values =
             ctx.docs().atomize_sequence(&args[1], self.atomization)?;
         let entries = self.key_entries(qn, doc, ctx)?;
         let mut nodes = Vec::new();
-        for (k, n) in entries.iter() {
-            // XSLT 4.0 keys distinguish absent and explicit timezones.
-            if !values.iter().any(|v| match k {
-                Atomic::DateTime(_) => k.same_key(v),
-                _ => crate::xpath::eval::value_matches(k, v),
-            }) {
-                continue;
-            }
+        let mut add = |n: &Node| {
             if args.len() == 3 && anchor != root && n != node {
-                let Some((_, id)) = n.as_dom() else {
-                    continue;
-                };
-                if !view.ancestors(id).contains(&anchor) {
-                    continue;
+                let Some((_, id)) = n.as_dom() else { return };
+                if !view.ancestor_iter(id).any(|p| p == anchor) {
+                    return;
                 }
             }
             nodes.push(n.clone());
+        };
+        // Probe each distinct string once, even for repeated arguments.
+        values.sort_unstable_by(|a, b| key_text(a).cmp(&key_text(b)));
+        let mut previous = None;
+        for text in values.iter().filter_map(key_text) {
+            if previous == Some(text) {
+                continue;
+            }
+            previous = Some(text);
+            let start =
+                entries.partition_point(|(k, _)| key_text(k) < Some(text));
+            for (k, n) in &entries[start..] {
+                if key_text(k) != Some(text) {
+                    break;
+                }
+                add(n);
+            }
+        }
+        let typed = values.partition_point(|v| key_text(v).is_none());
+        if typed > 0 {
+            for (k, n) in
+                entries.iter().take_while(|(k, _)| key_text(k).is_none())
+            {
+                // XSLT keys distinguish absent and explicit timezones.
+                if values[..typed].iter().any(|v| match k {
+                    Atomic::DateTime(_) => k.same_key(v),
+                    _ => crate::xpath::eval::value_matches(k, v),
+                }) {
+                    add(n);
+                }
+            }
         }
         nodes.sort_by(|a, b| view.compare_nodes(a, b));
         nodes.dedup();
@@ -2097,6 +2132,7 @@ impl<'s, 'd, 'g> XsltHost<'s, 'd, 'g> {
                 }
             }
         }
+        entries.sort_by(|(a, _), (b, _)| key_text(a).cmp(&key_text(b)));
         Ok(entries.into())
     }
 
@@ -2454,15 +2490,14 @@ fn collect_key_nodes(
     view: &TreeView<'_, '_>,
     out: &mut Vec<Node>,
 ) {
-    let doc_id = view.doc_id();
-    for attr in view.attributes(id) {
-        out.push(Node::dom(doc_id, attr));
-    }
-    for child in view.children(id) {
-        out.push(Node::dom(doc_id, child));
-        if view.kind(child) == Some(XdmNodeKind::Element) {
-            collect_key_nodes(child, view, out);
+    let doc = view.doc_id();
+    for node in core::iter::once(id).chain(view.walk(id, true)) {
+        if node != id {
+            out.push(Node::dom(doc, node));
         }
+        out.extend(
+            view.document().attributes(node).map(|a| Node::dom(doc, a)),
+        );
     }
 }
 
