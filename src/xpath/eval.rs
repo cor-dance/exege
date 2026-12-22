@@ -34,6 +34,7 @@ mod collation;
 #[cfg(feature = "xslt")]
 pub(crate) use collation::Collation;
 mod collections;
+mod compat;
 mod functions;
 mod ietf;
 mod jsonfn;
@@ -129,6 +130,33 @@ const ARRAY_NS: &str = "http://www.w3.org/2005/xpath-functions/array";
 pub trait HostFunctions<'g> {
     /// Attempts to evaluate `name(args)` in `ctx`. Return `None` to
     /// fall through to [`ErrorCode::Xpst0017`].
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, DocSet, Sequence};
+    /// use exege::xpath::{DynamicContext, HostFunctions, parse};
+    /// use exege::{ErrorCode, Result};
+    /// use exi::OwnedName;
+    ///
+    /// struct Arity;
+    /// impl HostFunctions<'_> for Arity {
+    ///     fn call(
+    ///         &self,
+    ///         name: &OwnedName,
+    ///         args: &[Sequence],
+    ///         _: &DynamicContext<'_, '_>,
+    ///     ) -> Option<Result<Sequence>> {
+    ///         let n = Atomic::integer(args.len() as i64);
+    ///         name.as_name().is("urn:h", "arity").then(|| Ok(n.into()))
+    ///     }
+    /// }
+    /// let ctx = DynamicContext::new(DocSet::new());
+    /// let run = |xpath| parse(xpath)?.evaluate_with_host(&ctx, &Arity);
+    /// let n = run("Q{urn:h}arity((), 'a')")?;
+    /// assert_eq!(n.first().unwrap().as_atomic(), Some(&Atomic::integer(2)));
+    /// let e = run("Q{urn:h}other()").unwrap_err();
+    /// assert_eq!(e.code(), ErrorCode::Xpst0017);
+    /// # Ok::<(), exege::Error>(())
+    /// ```
     fn call(
         &self,
         name: &OwnedName,
@@ -138,6 +166,37 @@ pub trait HostFunctions<'g> {
 
     /// The value of a variable that `ctx` does not bind, such as a
     /// global that is evaluated on first use. The default has none.
+    ///
+    /// ```
+    /// use exege::Result;
+    /// use exege::xdm::{Atomic, DocSet, Sequence};
+    /// use exege::xpath::{DynamicContext, HostFunctions, parse};
+    /// use exi::OwnedName;
+    ///
+    /// struct Globals;
+    /// impl HostFunctions<'_> for Globals {
+    ///     fn call(
+    ///         &self,
+    ///         _: &OwnedName,
+    ///         _: &[Sequence],
+    ///         _: &DynamicContext<'_, '_>,
+    ///     ) -> Option<Result<Sequence>> {
+    ///         None
+    ///     }
+    ///     fn variable(
+    ///         &self,
+    ///         name: &OwnedName,
+    ///         _: &DynamicContext<'_, '_>,
+    ///     ) -> Option<Result<Sequence>> {
+    ///         let six = Atomic::integer(6);
+    ///         name.as_name().is("", "six").then(|| Ok(six.into()))
+    ///     }
+    /// }
+    /// let ctx = DynamicContext::new(DocSet::new());
+    /// let v = parse("$six * 7")?.evaluate_with_host(&ctx, &Globals)?;
+    /// assert_eq!(v.first().unwrap().as_atomic(), Some(&Atomic::integer(42)));
+    /// # Ok::<(), exege::Error>(())
+    /// ```
     fn variable(
         &self,
         _name: &OwnedName,
@@ -149,6 +208,36 @@ pub trait HostFunctions<'g> {
     /// The function item for a function of the host's own. Without one
     /// (the default), a reference is resolved by [`Self::call`] when
     /// it is invoked.
+    ///
+    /// ```
+    /// use exege::Result;
+    /// use exege::xdm::{Atomic, DocSet, Item, Sequence};
+    /// use exege::xpath::{DynamicContext, HostFunctions, parse};
+    /// use exi::OwnedName;
+    ///
+    /// struct Inc(Item);
+    /// impl HostFunctions<'_> for Inc {
+    ///     fn call(
+    ///         &self,
+    ///         _: &OwnedName,
+    ///         _: &[Sequence],
+    ///         _: &DynamicContext<'_, '_>,
+    ///     ) -> Option<Result<Sequence>> {
+    ///         None
+    ///     }
+    ///     fn function(&self, name: &OwnedName, arity: usize) -> Option<Item> {
+    ///         (name.as_name().is("urn:h", "inc") && arity == 1)
+    ///             .then(|| self.0.clone())
+    ///     }
+    /// }
+    /// let ctx = DynamicContext::new(DocSet::new());
+    /// let inc = parse("function($n) { $n + 1 }")?.evaluate(&ctx)?;
+    /// let host = Inc(inc.first().unwrap().clone());
+    /// let v = parse("for-each((1, 2), Q{urn:h}inc#1)[2]")?
+    ///     .evaluate_with_host(&ctx, &host)?;
+    /// assert_eq!(v.first().unwrap().as_atomic(), Some(&Atomic::integer(3)));
+    /// # Ok::<(), exege::Error>(())
+    /// ```
     fn function(&self, _name: &OwnedName, _arity: usize) -> Option<Item> {
         None
     }
@@ -184,11 +273,63 @@ pub trait TextResolver {
     /// Returns the text at `uri`, decoded from `encoding` if given.
     /// Fail with [`ErrorCode::Fout1170`] when there is none, and with
     /// [`ErrorCode::Fout1190`] when it cannot be decoded.
+    ///
+    /// ```
+    /// use exege::xdm::DocSet;
+    /// use exege::xpath::{DynamicContext, TextResolver, parse};
+    /// use exege::{Error, ErrorCode, Result};
+    /// use std::rc::Rc;
+    ///
+    /// struct Latin1;
+    /// impl TextResolver for Latin1 {
+    ///     fn text(&self, uri: &str, encoding: Option<&str>) -> Result<String> {
+    ///         match (uri, encoding) {
+    ///             ("a.txt", Some("iso-8859-1")) => {
+    ///                 Ok(b"caf\xE9".iter().map(|&b| b as char).collect())
+    ///             }
+    ///             ("a.txt", _) => Err(Error::new(ErrorCode::Fout1190, "encoding")),
+    ///             _ => Err(Error::new(ErrorCode::Fout1170, "not found")),
+    ///         }
+    ///     }
+    /// }
+    /// let ctx = DynamicContext::new(DocSet::new())
+    ///     .with_text_resolver(Rc::new(Latin1));
+    /// let run = |xpath| parse(xpath)?.evaluate(&ctx);
+    /// let text = run("unparsed-text('a.txt', 'iso-8859-1')")?;
+    /// let text = text.first().unwrap().as_atomic().unwrap();
+    /// assert_eq!(text.to_xpath_string(), "café");
+    /// let e = run("unparsed-text('b.txt')").unwrap_err();
+    /// assert_eq!(e.code(), ErrorCode::Fout1170);
+    /// # Ok::<(), exege::Error>(())
+    /// ```
     fn text(&self, uri: &str, encoding: Option<&str>) -> Result<String>;
 
     /// The URIs of the documents in a collection, or in the default
     /// collection without a URI. `None` means there is no such
     /// collection.
+    ///
+    /// ```
+    /// use exege::xdm::DocSet;
+    /// use exege::xpath::{DynamicContext, TextResolver, parse};
+    /// use exege::{Error, ErrorCode, Result};
+    /// use std::rc::Rc;
+    ///
+    /// struct Shelf;
+    /// impl TextResolver for Shelf {
+    ///     fn text(&self, _: &str, _: Option<&str>) -> Result<String> {
+    ///         Err(Error::new(ErrorCode::Fout1170, "not found"))
+    ///     }
+    ///     fn collection(&self, uri: Option<&str>) -> Option<Vec<String>> {
+    ///         uri.is_none().then(|| vec!["a.xml".into(), "b.xml".into()])
+    ///     }
+    /// }
+    /// let ctx = DynamicContext::new(DocSet::new())
+    ///     .with_text_resolver(Rc::new(Shelf));
+    /// let uris = parse("uri-collection()")?.evaluate(&ctx)?;
+    /// assert_eq!(uris.len(), 2);
+    /// assert!(parse("uri-collection('urn:x')")?.evaluate(&ctx).is_err());
+    /// # Ok::<(), exege::Error>(())
+    /// ```
     fn collection(&self, _uri: Option<&str>) -> Option<Vec<String>> {
         None
     }
@@ -773,6 +914,15 @@ impl StaticContext {
     }
 }
 
+const DEFAULT_MAX_CALL_DEPTH: usize = 256;
+const DEFAULT_MAX_SEQUENCE_LEN: usize = 1_000_000;
+
+struct Capture {
+    name: Option<Box<str>>,
+    position: usize,
+    value: Box<str>,
+}
+
 /// Dynamic evaluation context for XPath 4.0 expressions.
 ///
 /// ```
@@ -786,15 +936,6 @@ impl StaticContext {
 /// assert_eq!(seq.first().unwrap().as_atomic().unwrap().to_xpath_string(), "15");
 /// # Ok::<(), Box<dyn core::error::Error>>(())
 /// ```
-const DEFAULT_MAX_CALL_DEPTH: usize = 256;
-const DEFAULT_MAX_SEQUENCE_LEN: usize = 1_000_000;
-
-struct Capture {
-    name: Option<Box<str>>,
-    position: usize,
-    value: Box<str>,
-}
-
 #[derive(Clone)]
 pub struct DynamicContext<'d, 'g> {
     #[cfg(feature = "xslt")]
@@ -1687,10 +1828,13 @@ pub(crate) fn eval_expr<'g>(
         }
         Expr::Unary { op, expr } => {
             let seq = eval_expr(expr, ctx, host)?;
-            if seq.is_empty() {
+            let atom = if ctx.static_ctx.compat {
+                compat::operand(&seq, ctx)?
+            } else if seq.is_empty() {
                 return Ok(Sequence::empty());
-            }
-            let atom = single_atomic(&seq, ctx)?;
+            } else {
+                single_atomic(&seq, ctx)?
+            };
             if let Atomic::Integer(Integer::Small(i)) = atom {
                 let res = match op {
                     UnaryOp::Plus => Some(i),
@@ -3604,11 +3748,13 @@ fn eval_arith<'g>(
 ) -> Result<Sequence> {
     let l = eval_expr(left, ctx, host)?;
     let r = eval_expr(right, ctx, host)?;
-    if l.is_empty() || r.is_empty() {
+    let (la, ra) = if ctx.static_ctx.compat {
+        (compat::operand(&l, ctx)?, compat::operand(&r, ctx)?)
+    } else if l.is_empty() || r.is_empty() {
         return Ok(Sequence::empty());
-    }
-    let la = single_atomic(&l, ctx)?;
-    let ra = single_atomic(&r, ctx)?;
+    } else {
+        (single_atomic(&l, ctx)?, single_atomic(&r, ctx)?)
+    };
     if let Some(temporal) = eval_temporal_arith(op, &la, &ra)? {
         return Ok(Sequence::from(temporal));
     }
@@ -3765,6 +3911,12 @@ fn eval_general_cmp<'g>(
     ctx: &DynamicContext<'_, 'g>,
     host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
+    if ctx.static_ctx.compat {
+        let l = eval_expr(left, ctx, host)?;
+        let r = eval_expr(right, ctx, host)?;
+        let found = compat::compare(op, &l, &r, ctx)?;
+        return Ok(Sequence::from(Atomic::boolean(found)));
+    }
     // An existential comparison against an integer interval needs only
     // its endpoints and, for equality, a membership check.
     for (value, range, reverse) in [(left, right, false), (right, left, true)]
@@ -4281,6 +4433,9 @@ fn eval_call<'g>(
     let mut vals = Vec::with_capacity(args.len());
     for a in args {
         vals.push(eval_expr(a, ctx, host)?);
+    }
+    if ctx.static_ctx.compat && qn.as_name().uri() == FN_NS {
+        vals = compat::arguments(qn.as_name().local_name(), &vals, ctx)?;
     }
     eval_resolved_call(&qn, &vals, ctx, host)
 }

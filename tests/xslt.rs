@@ -1742,3 +1742,85 @@ fn shared_eqname_resolution_preserves_default_namespaces_and_errors() {
         assert_eq!(run(expr).unwrap_err().code(), code, "{expr}");
     }
 }
+
+/// Transforms `<r><a>3</a><a>x</a><b/></r>` with the body of `/`.
+fn run_version(version: &str, body: &str) -> Result<String, exege::Error> {
+    let strings = pool();
+    let xml = format!(
+        r#"<xsl:stylesheet version="{version}" xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns:e="http://exslt.org/common" xmlns:x="urn:x" extension-element-prefixes="x" exclude-result-prefixes="e">
+        <xsl:template match="/"><o>{body}</o></xsl:template>
+        <xsl:template match="a"><xsl:param name="p"/><xsl:value-of select="$p"/><xsl:value-of select="."/>;</xsl:template>
+        </xsl:stylesheet>"#
+    );
+    let src =
+        Document::parse_xml(&strings, b"<r><a>3</a><a>x</a><b/></r>").unwrap();
+    let sheet = Document::parse_xml(&strings, xml.as_bytes()).unwrap();
+    let out = Stylesheet::compile(&sheet)?.transform(&src)?;
+    Ok(out.content(out.root().unwrap()))
+}
+
+#[test]
+fn version_1_uses_xpath_1_compatibility_mode() {
+    for (expr, value) in [
+        // Comparisons.
+        ("0 != '0'", "false"),
+        ("//a = 3", "true"),
+        ("//b = false()", "false"),
+        ("//none = false()", "true"),
+        ("'10' > '9'", "true"),
+        ("'x' = 1", "false"),
+        // Arithmetic.
+        ("//a + 1", "4"),
+        ("-//b", "NaN"),
+        ("//none * 2", "NaN"),
+        ("'2' * '3'", "6"),
+        ("1 div 0", "INF"),
+        // Function arguments.
+        ("concat(//a, '-')", "3-"),
+        ("string-length(12345)", "5"),
+        ("contains(//none, '')", "true"),
+        ("substring('abcd', '2')", "bcd"),
+        ("floor(//b)", "NaN"),
+        ("string(//a)", "3"),
+        // xsl:value-of takes the first item.
+        ("//a", "3"),
+    ] {
+        let body = format!(r#"<xsl:value-of select="{expr}"/>"#);
+        assert_eq!(run_version("1.0", &body).unwrap(), value, "{expr}");
+    }
+    for expr in ["0 != '0'", "'2' * '3'", "concat(//a, '-')"] {
+        let body = format!(r#"<xsl:value-of select="{expr}"/>"#);
+        let e = run_version("3.0", &body).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::Xpty0004, "{expr}");
+    }
+    let list = r#"<xsl:value-of select="//a"/>"#;
+    assert_eq!(run_version("3.0", list).unwrap(), "3 x");
+    // An element may set the version for itself.
+    let body = r#"<p xsl:version="1.0"><xsl:value-of select="//a"/></p>"#;
+    assert_eq!(run_version("3.0", body).unwrap(), "3");
+}
+
+#[test]
+fn node_set_returns_the_tree_and_is_available() {
+    let body = r#"<xsl:variable name="t"><a>1</a></xsl:variable><xsl:value-of select="function-available('e:node-set')"/>:<xsl:value-of select="e:node-set($t)/a"/>"#;
+    assert_eq!(run_version("1.0", body).unwrap(), "true:1");
+}
+
+#[test]
+fn sorts_and_parameters_come_in_any_order() {
+    let body = r#"<xsl:apply-templates select="//a"><xsl:with-param name="p" select="'-'"/><xsl:sort select="." order="descending"/></xsl:apply-templates>"#;
+    assert_eq!(run_version("3.0", body).unwrap(), "-x;-3;");
+}
+
+#[test]
+fn extension_attributes_may_be_anything() {
+    let body = r#"<x:write file="not an %% expression"><xsl:fallback>ok</xsl:fallback></x:write>"#;
+    assert_eq!(run_version("3.0", body).unwrap(), "ok");
+}
+
+#[test]
+fn compile_errors_say_where() {
+    let e = run_version("3.0", r#"<xsl:value-of select="1 +"/>"#).unwrap_err();
+    let text = e.to_string();
+    assert!(text.contains("1 +") && text.contains("value-of"), "{text}");
+}

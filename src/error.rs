@@ -1878,6 +1878,13 @@ impl Error {
         Error { code, detail: detail.into(), name: None }
     }
 
+    /// Appends where the error is to its description.
+    #[cfg(feature = "xslt")]
+    pub(crate) fn with_context(mut self, place: &str) -> Self {
+        self.detail = alloc::format!("{} at {place}", self.detail).into();
+        self
+    }
+
     /// The error's code as a QName, for `err:code`.
     #[cfg(any(feature = "xquery", feature = "xslt"))]
     pub(crate) fn qname(&self) -> exi::OwnedName {

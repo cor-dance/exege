@@ -30,6 +30,27 @@ std = ["exi/std"]
 xml = ["exi/xml"]
 xslt = []
 xquery = []
+# The exege command, which reads XML and EXI and runs all three languages.
+cli = [
+    "std",
+    "xml",
+    "xslt",
+    "xquery",
+    "exi/bit-packed",
+    "exi/compression",
+    "exi/header-options",
+]
+
+[[bin]]
+name = "exege"
+path = "src/cli/main.rs"
+required-features = ["cli"]
+doc = false
+bench = false
+
+[[test]]
+name = "cli"
+required-features = ["cli"]
 
 [[bench]]
 name = "xpath"

@@ -33,6 +33,14 @@ use crate::{Error, ErrorCode, Result};
 const MAX_STEPS: usize = 500_000;
 
 /// Parsed regex flags (`i`, `m`, `s`, `x`).
+///
+/// ```
+/// use exege::xpath::regex::RegexFlags;
+/// let flags = RegexFlags::parse("sx")?;
+/// assert!(flags.dot_all && flags.ignore_ws);
+/// assert!(!flags.case_insensitive && !flags.multiline);
+/// # Ok::<(), exege::Error>(())
+/// ```
 #[derive(Copy, Clone, Debug, Default)]
 pub struct RegexFlags {
     pub case_insensitive: bool,
@@ -99,6 +107,16 @@ pub struct Regex {
 pub(crate) type Spans = Vec<Option<(usize, usize)>>;
 
 /// A single match span (char indices) and captured substrings.
+///
+/// ```
+/// use exege::xpath::regex::Regex;
+/// let found = Regex::compile("(é)|(x)", "")?.find_all("née")?;
+/// // Positions count characters, not bytes.
+/// assert_eq!((found[0].start, found[0].end), (1, 2));
+/// // A group that took no part is `None`.
+/// assert_eq!(found[0].groups.last(), Some(&None));
+/// # Ok::<(), exege::Error>(())
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Match {
     pub start: usize,
@@ -240,8 +258,18 @@ impl Regex {
             .is_some()
     }
 
-    /// Finds the leftmost match starting at or after character index
-    /// `start`.
+    /// Finds every match that does not overlap the one before it, from
+    /// left to right.
+    ///
+    /// ```
+    /// use exege::xpath::regex::Regex;
+    /// let re = Regex::compile("[0-9]+", "")?;
+    /// let spans: Vec<_> =
+    ///     re.find_all("a12b345")?.iter().map(|m| (m.start, m.end)).collect();
+    /// assert_eq!(spans, [(1, 3), (4, 7)]);
+    /// assert!(re.find_all("none")?.is_empty());
+    /// # Ok::<(), exege::Error>(())
+    /// ```
     pub fn find_all(&self, input: &str) -> Result<Vec<Match>> {
         let chars: Vec<char> = input.chars().collect();
         let mut matches = Vec::new();

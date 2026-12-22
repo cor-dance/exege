@@ -91,6 +91,32 @@ Default features: `std`, `xslt`.
 | `std` | Enables `exi/std`, `DirResolver`, and standard library conveniences |
 | `xslt` | Enables the XSLT 4.0 compiler and transformer (`src/xslt/`) |
 | `xquery` | Enables the XQuery compiler and evaluator (`src/xquery/`) |
+| `cli` | The `exege` command, with all of the above |
+
+## Command line
+
+```sh
+cargo install --path . --features cli
+exege xpath 'count(//item)' feed.xml
+exege xslt -p title=News -o news.html feed.xsl feed.xml
+exege xquery -m json -e 'map { "n": count(//item) }' feed.xml
+```
+
+Input is XML or EXI, from files or standard input (`-`). `exege help`
+lists the options. The command reads local files only, and
+`xsl:result-document` writes only below the output directory.
+
+It runs the DocBook XSL 1.79 stylesheets for HTML, which are XSLT 1.0:
+
+```sh
+exege xslt -o book.html docbook-xsl/html/docbook.xsl book.xml
+```
+
+An external DTD is not read. If a document uses an entity that only the
+DTD declares, `exege` reports an error. Declare the entity in the
+document's DOCTYPE instead. EXSLT is not supported, except for
+`exsl:node-set`, so stylesheets that write several files through it, such
+as DocBook's `xhtml5`, do not work yet.
 
 ## Building and testing
 

@@ -52,6 +52,23 @@ pub struct Token {
 }
 
 /// Token kinds produced by [`tokenize`].
+///
+/// ```
+/// use exege::xpath::lexer::{TokenKind, tokenize};
+/// let kinds: Vec<_> =
+///     tokenize("p:a ? 1.5 =!> *:b")?.into_iter().map(|t| t.kind).collect();
+/// assert_eq!(
+///     kinds,
+///     [
+///         TokenKind::PrefixedName { prefix: "p".into(), local: "a".into() },
+///         TokenKind::Question,
+///         TokenKind::DecimalLit("1.5".into()),
+///         TokenKind::MapArrow,
+///         TokenKind::LocalWildcard("b".into()),
+///     ]
+/// );
+/// # Ok::<(), exege::Error>(())
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TokenKind {
     StringLit(Box<str>),
