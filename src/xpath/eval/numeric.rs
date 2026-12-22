@@ -106,7 +106,19 @@ fn exact(op: BinaryOp, a: &Atomic, b: &Atomic) -> Result<Atomic> {
     from_fixed(n.ok_or_else(overflow)?, scale, integer)
 }
 
-pub(super) fn arith(op: BinaryOp, a: &Atomic, b: &Atomic) -> Result<Atomic> {
+/// `a` rounded to an integer, in decimal digits. `None` when it has no
+/// such value.
+#[cfg(feature = "xslt")]
+pub(crate) fn rounded(a: &Atomic) -> Option<String> {
+    if matches!(a, Atomic::Integer(_) | Atomic::Decimal(_)) {
+        let n = unary("round", a.clone(), 0).ok()?.to_xpath_string();
+        return Some(if n == "-0" { "0".into() } else { n });
+    }
+    let f = floor_f64(a.to_f64().ok()? + 0.5);
+    f.is_finite().then(|| format!("{:.0}", if f == 0.0 { 0.0 } else { f }))
+}
+
+pub(crate) fn arith(op: BinaryOp, a: &Atomic, b: &Atomic) -> Result<Atomic> {
     for v in [a, b] {
         if !v.atomic_type().is_numeric()
             && !matches!(v, Atomic::UntypedAtomic(_))

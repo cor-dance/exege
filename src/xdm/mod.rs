@@ -58,4 +58,6 @@ pub use item::{
     DocId, Item, NamespaceNode, Node, Sequence, SequenceIter, XdmArray,
     XdmFunction, XdmMap,
 };
+#[cfg(feature = "xslt")]
+pub(crate) use tree::Detached;
 pub use tree::{AtomizationMode, DocSet, TreeView, XdmNodeKind};

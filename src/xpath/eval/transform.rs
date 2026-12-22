@@ -1,6 +1,6 @@
 // F&O fn:transform (https://www.w3.org/TR/xpath-functions-31/#func-transform)
 use super::*;
-use crate::xslt::eval::{Output, Outputs};
+use crate::xslt::eval::{Output, Outputs, ResultValue};
 use crate::xslt::{CompileOptions, Stylesheet, TransformOptions};
 
 pub(crate) const MAX_DEPTH: usize = 4;
@@ -182,8 +182,11 @@ pub(super) fn call<'g>(
         raw,
     )?;
     let mut result = XdmMap::new();
-    let mut deliver = |uri: Option<&str>, output: Output<'g>| -> Result<()> {
-        let mut value = match output {
+    let mut deliver = |uri: Option<&str>,
+                       output: ResultValue<'g>|
+     -> Result<()> {
+        let ResultValue { value, output } = output;
+        let mut value = match value {
             Output::Raw(value) => value,
             Output::Document(doc) => {
                 let root = doc.document_node();
@@ -192,12 +195,12 @@ pub(super) fn call<'g>(
             }
         };
         if serialized {
-            value = serialize::transform_result(
+            value = Sequence::from(Atomic::string(&serialize_output(
                 &value,
-                &sheet,
+                &output,
                 get("serialization-params"),
                 ctx,
-            )?;
+            )?));
         }
         if let Some(post) = get("post-process") {
             let key = uri
@@ -216,7 +219,7 @@ pub(super) fn call<'g>(
         result.insert(key, value);
         Ok(())
     };
-    let empty = match &output.primary {
+    let empty = match &output.primary.value {
         Output::Document(doc) => {
             doc.first_child(doc.document_node()).is_none()
         }
@@ -340,7 +343,14 @@ fn run<'g>(
         );
         &empty
     };
-    sheet.run_transform(input, &opts, None, false, raw.then_some(&ctx.docs))
+    sheet.run_transform(
+        input,
+        &opts,
+        None,
+        false,
+        raw.then_some(&ctx.docs),
+        raw.then_some(false),
+    )
 }
 struct Modules<'a, 'd, 'g>(&'a DynamicContext<'d, 'g>);
 

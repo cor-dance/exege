@@ -49,15 +49,23 @@ fn subtype(a: &SequenceType, b: &SequenceType) -> bool {
     if !(p == q || *q == ZeroOrMore || *p == One) {
         return false;
     }
+    item_subtype(x, y)
+}
+
+pub(crate) fn item_subtype(x: &ItemType, y: &ItemType) -> bool {
     use ItemType::*;
     match (x, y) {
+        (Choice(xs), _) => xs.iter().all(|x| item_subtype(x, y)),
+        (_, Choice(ys)) => ys.iter().any(|y| item_subtype(x, y)),
+        (Enum(a), Enum(b)) => a.iter().all(|a| b.contains(a)),
+        (Enum(_), Atomic(b)) => atomic_subtype("string", b.local()),
         (_, AnyItem) => true,
         (Atomic(a), Atomic(b)) => atomic_subtype(a.local(), b.local()),
         (Node(_), Node(NodeTest::AnyNode)) => true,
-        (Map { .. } | Record(_), AnyMap) | (Array(_), AnyArray) => true,
+        (Map { .. } | Record { .. }, AnyMap) | (Array(_), AnyArray) => true,
         (
             Map { .. }
-            | Record(_)
+            | Record { .. }
             | AnyMap
             | Array(_)
             | AnyArray
@@ -65,7 +73,7 @@ fn subtype(a: &SequenceType, b: &SequenceType) -> bool {
             AnyFunction,
         ) => true,
         (Map { key: k, value: v }, Map { key: l, value: w }) => {
-            atomic_subtype(k.local(), l.local()) && subtype(v, w)
+            item_subtype(k, l) && subtype(v, w)
         }
         (Array(a), Array(b)) => subtype(a, b),
         (Function { params: a, ret: r }, Function { params: b, ret: s }) => {

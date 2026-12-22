@@ -31,7 +31,7 @@ use crate::xpath::eval::{
 use crate::xpath::{
     DynamicContext, Expr, HostFunctions, NameTest, SequenceType,
 };
-use crate::{Error, ErrorCode, Result};
+use crate::{ErrorCode, Result};
 
 pub(super) const ERR_NS: &str = "http://www.w3.org/2005/xqt-errors";
 
@@ -193,17 +193,6 @@ fn typeswitch<'g>(
     Ok(Sequence::empty())
 }
 
-/// The error's code as a QName.
-fn code(e: &Error) -> OwnedName {
-    if let Some((uri, local)) =
-        e.name().and_then(|n| n.strip_prefix("Q{")?.split_once('}'))
-    {
-        let name = OwnedName::new(uri, local);
-        return if uri == ERR_NS { name.with_prefix("err") } else { name };
-    }
-    OwnedName::new(ERR_NS, e.code().as_str()).with_prefix("err")
-}
-
 fn catches_name(test: &NameTest, name: &OwnedName) -> bool {
     let n = name.as_name();
     match test {
@@ -225,7 +214,7 @@ fn try_catch<'g>(
         Err(e) if e.code() != ErrorCode::LimitExceeded => e,
         other => return other,
     };
-    let name = code(&e);
+    let name = e.qname();
     let Some((_, handler)) = catches
         .iter()
         .find(|(tests, _)| tests.iter().any(|t| catches_name(t, &name)))

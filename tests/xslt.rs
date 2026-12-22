@@ -250,13 +250,8 @@ fn xslt_error_codes() {
     )
     .unwrap();
     assert_eq!(
-        Stylesheet::compile(&missing_tmpl)
-            .unwrap()
-            .transform(&src)
-            .err()
-            .unwrap()
-            .code(),
-        ErrorCode::Xtde0040
+        Stylesheet::compile(&missing_tmpl).unwrap_err().code(),
+        ErrorCode::Xtse0650
     );
 
     let late_attr = Document::parse_xml(
@@ -348,7 +343,7 @@ fn xsl_function_recursion_and_errors() {
 
     let bad_fn = Document::parse_xml(
         &strings,
-        br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:function name="bare"><xsl:sequence select="1"/></xsl:function></xsl:stylesheet>"#,
+        br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:function name="bare" visibility="public"><xsl:sequence select="1"/></xsl:function></xsl:stylesheet>"#,
     )
     .unwrap();
     assert_eq!(
@@ -600,7 +595,8 @@ fn include_import_cycles_diamonds_and_limits() {
         ErrorCode::Xtse0210
     );
 
-    // Diamond import deduplicates `common.xsl`.
+    // A module imported twice counts twice, each time with its own
+    // import precedence (XSLT 4.0 §3.12.3).
     let common = Document::parse_xml(
         &strings,
         br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:template match="c"><c/></xsl:template></xsl:stylesheet>"#,
@@ -630,7 +626,7 @@ fn include_import_cycles_diamonds_and_limits() {
         &CompileOptions::new().with_resolver(&r_dia).with_base_uri("top.xsl"),
     )
     .unwrap();
-    assert_eq!(sheet.template_count(), 3);
+    assert_eq!(sheet.template_count(), 4);
 
     // max_depth and max_modules limits -> XTSE0165.
     assert_eq!(
@@ -1135,7 +1131,7 @@ fn switch_short_circuits_and_preserves_focus() {
             <xsl:switch select="3">
                 <xsl:when test="1 to 2" select="error()"/>
                 <xsl:otherwise>!</xsl:otherwise>
-                <xsl:fallback select="error()"/>
+                <xsl:fallback><xsl:sequence select="error()"/></xsl:fallback>
             </xsl:switch></out>
         </xsl:template>
     </xsl:stylesheet>"#;
@@ -1546,4 +1542,149 @@ fn declared_sequence_types() {
             code
         );
     }
+}
+
+/// Compiles `body` as a stylesheet and returns its result, or the code
+/// of the error.
+fn run_or_error(body: &str) -> Result<String, ErrorCode> {
+    let strings = pool();
+    let src = Document::parse_xml(
+        &strings,
+        b"<a xmlns:p='urn:p' x='1'><b><c/></b><b/></a>",
+    )
+    .unwrap();
+    let style = format!(
+        r##"<xsl:stylesheet version="4.0"
+            xmlns:xsl="http://www.w3.org/1999/XSL/Transform"
+            xmlns:xs="http://www.w3.org/2001/XMLSchema"
+            xmlns:err="http://www.w3.org/2005/xqt-errors"
+            exclude-result-prefixes="#all">{body}</xsl:stylesheet>"##
+    );
+    let doc = Document::parse_xml(&strings, style.as_bytes()).unwrap();
+    let sheet = Stylesheet::compile(&doc).map_err(|e| e.code())?;
+    let out = sheet.transform(&src).map_err(|e| e.code())?;
+    Ok(out.to_xml().unwrap())
+}
+
+fn template(body: &str) -> Result<String, ErrorCode> {
+    run_or_error(&format!(r#"<xsl:template match="/">{body}</xsl:template>"#))
+}
+
+#[test]
+fn try_select_and_error_variables() {
+    let out = template(
+        r#"<o><xsl:try select="1 idiv 0">
+            <xsl:catch errors="err:FOAR0001"
+                select="local-name-from-QName($err:code)"/>
+        </xsl:try></o>"#,
+    );
+    assert_eq!(out.unwrap(), "<o>FOAR0001</o>");
+    // Nothing is left of a body that failed.
+    let out = template(
+        r#"<o><xsl:try><lost/><xsl:sequence select="error()"/>
+            <xsl:catch><kept/></xsl:catch></xsl:try></o>"#,
+    );
+    assert_eq!(out.unwrap(), "<o><kept/></o>");
+    let out = template(
+        r#"<o><xsl:try select="1 idiv 0">
+            <xsl:catch errors="err:FOTY0014"/></xsl:try></o>"#,
+    );
+    assert_eq!(out.unwrap_err(), ErrorCode::Foar0001);
+}
+
+#[test]
+fn evaluate_sees_parameters_only() {
+    let out = template(
+        r#"<o><xsl:evaluate xpath="'$n + count(b)'" as="xs:integer"
+            context-item="a"><xsl:with-param name="n" select="40"/>
+        </xsl:evaluate></o>"#,
+    );
+    assert_eq!(out.unwrap(), "<o>42</o>");
+    let out = template(
+        r#"<xsl:variable name="hidden" select="1"/>
+        <o><xsl:evaluate xpath="'$hidden'"/></o>"#,
+    );
+    assert_eq!(out.unwrap_err(), ErrorCode::Xtde3160);
+}
+
+#[test]
+fn copies_are_new_trees() {
+    let out = template(
+        r#"<o><xsl:value-of select="exists(copy-of(a/b[1])/..),
+            count(snapshot(a/b[1])/ancestor::node()),
+            count(snapshot(a/b[1])/../node()),
+            exists(snapshot(a/b[1])/../@x)"/></o>"#,
+    );
+    assert_eq!(out.unwrap(), "<o>false 2 1 true</o>");
+}
+
+#[test]
+fn copies_keep_or_drop_namespaces() {
+    let count = |attribute: &str| {
+        template(&format!(
+            r#"<xsl:variable name="v"><xsl:copy-of select="a" {attribute}/>
+            </xsl:variable>
+            <o><xsl:value-of select="count(in-scope-prefixes($v/a))"/></o>"#
+        ))
+        .unwrap()
+    };
+    assert_eq!(count(""), "<o>2</o>");
+    assert_eq!(count(r#"copy-namespaces="no""#), "<o>1</o>");
+}
+
+#[test]
+fn record_types_check_their_fields() {
+    let types = r#"<xsl:record-type name="point" where="?x ge 0">
+        <xsl:field name="x" as="xs:integer"/>
+        <xsl:field name="y" as="xs:integer" select="7"/>
+    </xsl:record-type>"#;
+    let with = |select: &str| {
+        run_or_error(&format!(
+            r#"{types}<xsl:template match="/"><o><xsl:value-of
+                select="{select}"/></o></xsl:template>"#
+        ))
+    };
+    assert_eq!(with("point(3)?y").unwrap(), "<o>7</o>");
+    assert!(with("point('a')?y").is_err());
+    assert!(with("point(-1)?y").is_err());
+}
+
+#[test]
+fn enclosed_modes_hold_their_rules() {
+    let out = run_or_error(
+        r#"<xsl:mode name="m"><xsl:template match="b"><in/></xsl:template>
+        </xsl:mode>
+        <xsl:template match="/"><o><xsl:apply-templates
+            select="a/b" mode="m"/></o></xsl:template>"#,
+    );
+    assert_eq!(out.unwrap(), "<o><in/><in/></o>");
+    let out = run_or_error(
+        r#"<xsl:mode name="m"><xsl:template match="b"/></xsl:mode>
+        <xsl:template match="b" mode="m"/>"#,
+    );
+    assert_eq!(out.unwrap_err(), ErrorCode::Xtse4020);
+}
+
+#[test]
+fn declarations_are_checked() {
+    let code = |body: &str| run_or_error(body).unwrap_err();
+    assert_eq!(
+        code(r#"<xsl:template match="b" nope="1"/>"#),
+        ErrorCode::Xtse0090
+    );
+    assert_eq!(
+        code(
+            r#"<xsl:variable name="v" select="1"/>
+            <xsl:variable name="v" select="2"/>"#
+        ),
+        ErrorCode::Xtse0630
+    );
+    assert_eq!(
+        code(
+            r#"<xsl:template name="t"/><xsl:template match="/">
+            <xsl:call-template name="t"><xsl:with-param name="p"/>
+            </xsl:call-template></xsl:template>"#
+        ),
+        ErrorCode::Xtse0680
+    );
 }

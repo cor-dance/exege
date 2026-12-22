@@ -54,32 +54,122 @@ pub(super) fn call(
     })
 }
 
+/// Serializes `seq` as `output` says. `params` overrides it.
 #[cfg(feature = "xslt")]
-pub(super) fn transform_result(
+pub(crate) fn serialize_output(
     seq: &Sequence,
-    sheet: &crate::xslt::Stylesheet,
+    output: &crate::xslt::OutputProperties,
     params: Option<&Sequence>,
     ctx: &DynamicContext<'_, '_>,
-) -> Result<Sequence> {
-    let output = sheet.output_properties();
-    let mut p = Params {
-        indent: output.indent(),
-        method: method(output.method()).ok_or_else(|| type_error("method"))?,
-        ..Params::default()
-    };
-    if let Some(params) = params {
-        p.apply_map(single_map(params)?)?;
+) -> Result<String> {
+    let mut p = Params::from_output(output)?;
+    if output.get("method").is_none() {
+        p.method = default_method(seq, ctx)?;
+        if p.method == Method::Html && output.get("indent").is_none() {
+            p.indent = true;
+        }
     }
-    let names = |q: &OwnedName| {
-        (q.as_name().uri().to_string(), q.as_name().local_name().to_string())
+    if let Some(params) = params {
+        // Lists add to those of `xsl:output`, as the attributes of
+        // `xsl:result-document` do. The first replacement for a
+        // character counts.
+        let (cdata, suppress, char_maps) = (
+            core::mem::take(&mut p.cdata),
+            core::mem::take(&mut p.suppress),
+            core::mem::take(&mut p.char_maps),
+        );
+        p.apply_map(single_map(params)?)?;
+        p.cdata.extend(cdata);
+        p.suppress.extend(suppress);
+        p.char_maps.extend(char_maps);
+    }
+    serialize(seq, &p, ctx)
+}
+
+/// The method when `xsl:output` names none (XSLT 4.0 §26.2): `html` or
+/// `xhtml` when the first element is `html` and only whitespace comes
+/// before it.
+#[cfg(feature = "xslt")]
+fn default_method(
+    seq: &Sequence,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Method> {
+    let Some(Item::Node(Node::Dom { doc, id })) = seq.first() else {
+        return Ok(Method::Xml);
     };
-    p.cdata.extend(sheet.serialization.cdata.iter().map(names));
-    p.suppress.extend(sheet.serialization.suppress.iter().map(names));
-    // The serializer uses the first replacement for a character.
-    p.char_maps.extend(
-        sheet.serialization.replacements.iter().map(|(k, v)| (*k, v.clone())),
-    );
-    Ok(Sequence::from(Atomic::string(&serialize(seq, &p, ctx)?)))
+    let view = ctx.view(*doc)?;
+    let nodes = match view.kind(*id) {
+        Some(XdmNodeKind::Document) => view.children(*id),
+        _ => vec![*id],
+    };
+    for n in nodes {
+        match view.kind(n) {
+            Some(XdmNodeKind::Element) => {
+                let name = view.node_name(n).unwrap();
+                return Ok(
+                    if name.uri().is_empty()
+                        && name.local_name().eq_ignore_ascii_case("html")
+                    {
+                        Method::Html
+                    } else if name.is(XHTML_NS, "html") {
+                        Method::Xhtml
+                    } else {
+                        Method::Xml
+                    },
+                );
+            }
+            Some(XdmNodeKind::Text)
+                if !view.string_value(n).trim().is_empty() =>
+            {
+                break;
+            }
+            _ => {}
+        }
+    }
+    Ok(Method::Xml)
+}
+
+/// Reads an `output:serialization-parameters` document for
+/// `parameter-document` on `xsl:output`.
+#[cfg(feature = "xslt")]
+pub(crate) fn parameter_document(
+    view: &TreeView<'_, '_>,
+) -> Result<crate::xslt::OutputProperties> {
+    let mut out = crate::xslt::OutputProperties::default();
+    let Some(root) = view.document().root() else {
+        return Err(type_error("parameters"));
+    };
+    Params::from_element(view, root)?;
+    for child in view.children(root) {
+        let Some(name) =
+            view.node_name(child).filter(|n| n.uri() == OUTPUT_NS)
+        else {
+            continue;
+        };
+        let value = view.document().attribute(child, "value");
+        match (kind(name.local_name()), value) {
+            (Some(Kind::CharMap), _) => {
+                out.replacements.extend(element_char_map(view, child)?);
+            }
+            (Some(Kind::Names), Some(v)) => {
+                let Some(Val::Names(names)) =
+                    element_value(view, child, Kind::Names, &v)
+                else {
+                    continue;
+                };
+                let names =
+                    names.iter().map(|(u, l)| exi::OwnedName::new(u, l));
+                if name.local_name() == "suppress-indentation" {
+                    out.suppress.extend(names);
+                } else {
+                    out.cdata.extend(names);
+                }
+            }
+            (Some(_), Some(v)) => out.set(name.local_name(), &v)?,
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -286,6 +376,57 @@ fn yes_no(s: &str) -> Option<bool> {
 }
 
 impl Params {
+    #[cfg(feature = "xslt")]
+    fn from_output(output: &crate::xslt::OutputProperties) -> Result<Self> {
+        let mut p = Params { omit_declaration: false, ..Params::default() };
+        for (name, value) in &output.values {
+            let name = name.as_ref();
+            let flag = || Val::Bool(yes_no(value));
+            let val = match kind(name) {
+                Some(Kind::Bool) => flag(),
+                Some(Kind::OptBool) => Val::Bool(match value.as_ref() {
+                    "omit" => None,
+                    v => yes_no(v),
+                }),
+                Some(Kind::Str) => Val::Str(Some(value.to_string())),
+                Some(Kind::Decimal) => {
+                    Val::Num(value.trim().parse().unwrap_or(5.0))
+                }
+                Some(Kind::Method) => {
+                    Val::Method(method(value).ok_or_else(|| {
+                        sepm(
+                            ErrorCode::Sepm0016,
+                            "unknown serialization method",
+                        )
+                    })?)
+                }
+                _ => continue,
+            };
+            p.apply(name, val);
+        }
+        // For HTML, `version` is the HTML version unless `html-version`
+        // says otherwise.
+        if let Some(v) = output.get("output-version") {
+            p.version = v.to_string();
+            if output.get("html-version").is_none() {
+                if let Ok(v) = v.parse() {
+                    if p.method != Method::Xml {
+                        p.html_version = v;
+                    }
+                }
+            }
+        }
+        let names = |q: &exi::OwnedName| {
+            let q = q.as_name();
+            (q.uri().to_string(), q.local_name().to_string())
+        };
+        p.cdata = output.cdata.iter().map(names).collect();
+        p.suppress = output.suppress.iter().map(names).collect();
+        p.char_maps =
+            output.replacements.iter().map(|(k, v)| (*k, v.clone())).collect();
+        Ok(p)
+    }
+
     fn from_arg(arg: &Sequence, ctx: &DynamicContext<'_, '_>) -> Result<Self> {
         match arg.len() {
             0 => Ok(Params::default()),

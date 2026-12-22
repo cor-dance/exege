@@ -19,9 +19,11 @@ use super::*;
 /// True if `fn:{local}#{n}` is defined here.
 pub(super) fn available(local: &str, n: usize) -> bool {
     match local {
-        "innermost" | "outermost" | "unordered" | "in-scope-prefixes" => {
-            n == 1
-        }
+        "innermost"
+        | "outermost"
+        | "distinct-ordered-nodes"
+        | "unordered"
+        | "in-scope-prefixes" => n == 1,
         #[cfg(feature = "xml")]
         "parse-xml" | "parse-xml-fragment" => n == 1,
         "nilled" | "has-children" | "generate-id" | "path" | "node-name" => {
@@ -47,6 +49,17 @@ pub(super) fn call<'g>(
         return None;
     }
     Some(match (local, vals) {
+        ("distinct-ordered-nodes", [nodes]) => {
+            let list = nodes.iter().map(|i| i.as_node().cloned());
+            let Some(mut list) = list.collect::<Option<Vec<_>>>() else {
+                return Some(Err(Error::new(
+                    ErrorCode::Xpty0004,
+                    "expected nodes",
+                )));
+            };
+            sort_and_dedup_nodes(&mut list, ctx);
+            Ok(list.into_iter().map(Item::Node).collect())
+        }
         ("innermost" | "outermost", [nodes]) => {
             nested(nodes, local == "innermost", ctx)
         }
@@ -77,12 +90,9 @@ pub(super) fn call<'g>(
             };
             Ok(Sequence::from(Atomic::boolean(yes)))
         }),
-        ("generate-id", _) => node_arg(vals, 0, ctx).and_then(|n| {
-            let id = match n {
-                Some(n) => generate_id(&n, ctx)?,
-                None => String::new(),
-            };
-            Ok(Sequence::from(Atomic::string(&id)))
+        ("generate-id", _) => node_arg(vals, 0, ctx).map(|n| {
+            let id = n.map_or_else(String::new, |n| generate_id(&n));
+            Sequence::from(Atomic::string(&id))
         }),
         ("path", _) => node_arg(vals, 0, ctx).and_then(|n| match n {
             Some(n) => Ok(Sequence::from(Atomic::string(&path(&n, ctx)?))),
@@ -259,46 +269,46 @@ fn lang(view: &TreeView<'_, '_>, mut id: NodeId) -> Option<String> {
     }
 }
 
-/// Numbers `id` by its place in document order. Attributes count
-/// after their element, before its children.
-fn ordinal(view: &TreeView<'_, '_>, id: NodeId) -> usize {
-    let mut n = 0;
-    let mut root = id;
-    while let Some(p) = view.parent(root) {
-        root = p;
-    }
-    let mut stack = vec![root];
-    while let Some(cur) = stack.pop() {
-        if cur == id {
-            return n;
-        }
-        n += 1;
-        for a in view.attributes(cur) {
-            if a == id {
-                return n;
+/// The number of a node within its document. exi keeps ids opaque, so
+/// this reads the two halves that identify a node as they are hashed.
+fn node_number(id: NodeId) -> u64 {
+    use core::hash::{Hash, Hasher};
+    #[derive(Default)]
+    struct Halves(u64);
+    impl Hasher for Halves {
+        fn write(&mut self, bytes: &[u8]) {
+            for b in bytes {
+                self.0 = self.0 << 8 | u64::from(*b);
             }
-            n += 1;
         }
-        stack.extend(view.children(cur).into_iter().rev());
+        fn write_u32(&mut self, n: u32) {
+            self.0 = self.0 << 32 | u64::from(n);
+        }
+        fn finish(&self) -> u64 {
+            // The node's index is written first. Later generations of
+            // one index are rare, so this keeps ids short.
+            self.0.rotate_left(32)
+        }
     }
-    n
+    let mut halves = Halves::default();
+    id.hash(&mut halves);
+    halves.finish()
 }
 
-fn generate_id(node: &Node, ctx: &DynamicContext<'_, '_>) -> Result<String> {
-    Ok(match node {
+fn generate_id(node: &Node) -> String {
+    match node {
         Node::Dom { doc, id } => {
-            format!("d{}n{}", doc.0, ordinal(&ctx.view(*doc)?, *id))
+            format!("d{}n{}", doc.0, node_number(*id))
         }
         Node::Namespace(ns) => {
-            let view = ctx.view(ns.doc_id())?;
             format!(
                 "d{}n{}ns{}",
                 ns.doc_id().0,
-                ordinal(&view, ns.parent()),
+                node_number(ns.parent()),
                 ns.prefix().unwrap_or("")
             )
         }
-    })
+    }
 }
 
 /// One step of `fn:path`, counting earlier siblings like `node`.

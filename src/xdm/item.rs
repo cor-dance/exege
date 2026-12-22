@@ -315,7 +315,7 @@ pub struct XdmMap {
 /// value, so `1`, `1.0` and `1e0` meet; strings, untyped atomics and
 /// URIs hash by their text. Durations share one hash, and any other
 /// type one per type, which is correct but slower.
-fn key_hash(key: &Atomic) -> u64 {
+pub(crate) fn key_hash(key: &Atomic) -> u64 {
     // FNV-1a, which needs no `std`.
     let fnv = |tag: u8, bytes: &[u8]| {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ u64::from(tag);

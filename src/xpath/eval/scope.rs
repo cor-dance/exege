@@ -54,6 +54,7 @@ impl Vars {
         None
     }
 
+    #[cfg(any(feature = "xslt", feature = "xquery"))]
     pub(crate) fn clear(&mut self) {
         *self = Vars::default();
     }

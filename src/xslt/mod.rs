@@ -38,16 +38,23 @@
 pub mod avt;
 pub mod compile;
 pub mod eval;
+mod number;
+mod package;
 pub mod pattern;
+mod refs;
+mod sort;
+mod syntax;
 
 pub use avt::{TemplatePart, ValueTemplate};
 #[cfg(feature = "std")]
 pub use compile::DirResolver;
 pub use compile::{
-    CatchClause, CompileOptions, DocumentResolver, FunctionDecl, GroupSpec,
-    Instruction, KeyDecl, MemoryDocResolver, MemoryResolver, ModeName,
-    ModuleResolver, NumberLevel, OutputProperties, ParamDecl, ResolvedModule,
-    SortKey, Stylesheet, Template, VarValue, XSL_NS,
+    CatchClause, CompileOptions, DocumentResolver, EvaluateSpec, FunctionDecl,
+    GroupSpec, Instruction, KeyDecl, MemoryDocResolver, MemoryResolver,
+    ModeName, ModuleResolver, NumberLevel, OutputProperties, ParamDecl,
+    ResolvedModule, SortKey, Stylesheet, Template, VarValue, XSL_NS,
 };
-pub use eval::{TransformOptions, TransformOutput};
+pub use eval::{
+    MessageListener, ResultDocument, TransformOptions, TransformOutput,
+};
 pub use pattern::Pattern;

@@ -33,11 +33,12 @@
 //!   schema-informed EXI types directly.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::{Cell, OnceCell};
+use core::cell::{Cell, OnceCell, RefCell};
 use core::cmp::Ordering;
 
 use exi::dom::{Document, NodeId, NodeKind};
@@ -562,7 +563,14 @@ impl<'d, 'g> TreeView<'d, 'g> {
         self.detached.is_some_and(|d| d.holder)
     }
 
-    #[cfg(feature = "xquery")]
+    /// The view of a tree not stored yet.
+    #[cfg(feature = "xslt")]
+    pub(crate) fn with_detached(mut self, detached: &'d Detached) -> Self {
+        self.detached = Some(detached);
+        self
+    }
+
+    #[cfg(any(feature = "xquery", feature = "xslt"))]
     pub(crate) fn has_isolated(&self) -> bool {
         self.detached.is_some_and(|d| !d.isolated.is_empty())
     }
@@ -1145,7 +1153,7 @@ impl<'g> DocEntry<'_, 'g> {
 /// ```
 #[derive(Clone, Default)]
 pub struct DocSet<'d, 'g> {
-    // Shared, so that a context clones in constant time.
+    /// Shared, because every change of focus clones this.
     docs: Rc<Vec<DocEntry<'d, 'g>>>,
     created: Rc<Created<'g>>,
     strings: Option<&'g GlobalStrings>,
@@ -1166,6 +1174,8 @@ const FIRST_CHUNK: usize = 8;
 #[derive(Default)]
 struct Created<'g> {
     len: Cell<usize>,
+    /// Documents by URL. The first with a URL keeps it.
+    urls: RefCell<BTreeMap<Box<str>, DocId>>,
     first: OnceCell<Box<Chunk<'g>>>,
 }
 
@@ -1373,12 +1383,10 @@ impl<'d, 'g> DocSet<'d, 'g> {
     /// # Ok::<(), exi::Error>(())
     /// ```
     pub fn find_url(&self, url: &str) -> Option<DocId> {
-        let added = (0..self.docs.len() as u32).map(DocId);
-        let made = (0..self.created.len.get() as u32)
-            .map(|i| DocId(CREATED_BASE + i));
-        added
-            .chain(made)
+        (0..self.docs.len() as u32)
+            .map(DocId)
             .find(|&id| self.get_doc(id).and_then(Document::url) == Some(url))
+            .or_else(|| self.created.urls.borrow().get(url).copied())
     }
 
     /// Adds a document built during evaluation, such as the result of
@@ -1428,6 +1436,11 @@ impl<'d, 'g> DocSet<'d, 'g> {
     ) -> DocId {
         let index = self.created.len.get();
         self.created.len.set(index + 1);
+        if let Some(url) = doc.url() {
+            let id = DocId(CREATED_BASE + index as u32);
+            let mut urls = self.created.urls.borrow_mut();
+            urls.entry(url.into()).or_insert(id);
+        }
         let cell = self.created.cell(index, true).unwrap();
         let _ = cell.set(CreatedDoc {
             doc,

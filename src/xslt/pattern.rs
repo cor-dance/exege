@@ -19,12 +19,17 @@
 //! | `*`, `@*`, `node()`, `text()`, `comment()`, `document-node()`, `/`, no predicates | `-0.5` |
 //! | Multi-step path or any branch with predicates | `0.5` |
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::xdm::{Item, Node, Sequence, TreeView, XdmNodeKind};
-use crate::xpath::eval::match_node_test;
+use crate::xpath::ast::{
+    ItemPattern, ItemType, Occurrence, SequencePattern, SequenceType,
+};
+use crate::xpath::eval::{match_node_test, matches_item_type};
+use crate::xpath::parser::item_pattern;
 use crate::xpath::{
     Axis, BinaryOp, DynamicContext, Expr, HostFunctions, NameTest, NodeTest,
     StaticContext, Step, parse,
@@ -37,6 +42,8 @@ struct PatternStep {
     axis: Axis,
     test: NodeTest,
     predicates: Vec<Expr>,
+    /// Whether a predicate may depend on the position of the node.
+    positional: bool,
     /// True when separated from the previous step by `//`.
     descendant_gap: bool,
 }
@@ -50,7 +57,213 @@ struct PatternBranch {
     /// For `.` and `.[P]` (XSLT 4.0 predicate patterns): the
     /// predicates, each tested with the item as the only one in focus.
     item: Option<Vec<Expr>>,
-    selection: Option<alloc::boxed::Box<Expr>>,
+    /// For an item pattern, what the item must be (§6.3.4 on).
+    shape: Option<Shape>,
+    selection: Option<Box<Expr>>,
+}
+
+/// What an item pattern asks of an item.
+#[derive(Clone, Debug, PartialEq)]
+enum Shape {
+    Type(ItemType),
+    Map { entries: Vec<(Expr, Option<Several>)>, open: bool },
+    Array(Several),
+    Pattern(Pattern),
+}
+
+/// A pattern for a sequence. No pattern matches no items.
+#[derive(Clone, Debug, PartialEq)]
+struct Several {
+    each: Option<Box<(Shape, Vec<Expr>)>>,
+    occurrence: Occurrence,
+}
+
+impl Shape {
+    fn compile(pattern: ItemPattern) -> Result<Self> {
+        Ok(match pattern {
+            ItemPattern::Type(ty) => Shape::Type(ty),
+            ItemPattern::Array(members) => {
+                Shape::Array(Several::compile(members)?)
+            }
+            ItemPattern::Map { entries, open } => Shape::Map {
+                entries: entries
+                    .into_iter()
+                    .map(|(key, value)| {
+                        Ok((key, value.map(Several::compile).transpose()?))
+                    })
+                    .collect::<Result<_>>()?,
+                open,
+            },
+            ItemPattern::Expr(expr) => {
+                Shape::Pattern(Pattern::from_expr(&expr, "")?)
+            }
+        })
+    }
+
+    fn matches<'g>(
+        &self,
+        item: &Item,
+        ctx: &DynamicContext<'_, 'g>,
+        host: Option<&dyn HostFunctions<'g>>,
+    ) -> Result<bool> {
+        let sc = ctx.static_context();
+        match self {
+            Shape::Type(ty) => matches_item_type(item, ty, ctx),
+            Shape::Pattern(pattern) => {
+                Ok(pattern.match_inner(item, ctx, sc, host)?.is_some())
+            }
+            Shape::Array(members) => {
+                let Item::Array(array) = item else { return Ok(false) };
+                for member in array.members() {
+                    if !members.matches(member, ctx, host)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Shape::Map { entries, open } => {
+                let Item::Map(map) = item else { return Ok(false) };
+                if !open && map.len() != entries.len() {
+                    return Ok(false);
+                }
+                for (key, pattern) in entries {
+                    let key = ctx.atomize(&key.evaluate(ctx)?)?;
+                    let Some(value) = map.get(&key[0]) else {
+                        return Ok(false);
+                    };
+                    if let Some(pattern) = pattern {
+                        if !pattern.matches(value, ctx, host)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    fn exprs<'a>(&'a self, out: &mut Vec<&'a Expr>) {
+        match self {
+            Shape::Type(_) => {}
+            Shape::Pattern(pattern) => out.extend(pattern.exprs()),
+            Shape::Array(members) => members.exprs(out),
+            Shape::Map { entries, .. } => {
+                for (key, value) in entries {
+                    out.push(key);
+                    if let Some(value) = value {
+                        value.exprs(out);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The default priority, before predicates (§6.4.2 on).
+    fn priority(&self) -> f64 {
+        match self {
+            Shape::Type(ty) => type_priority(ty),
+            Shape::Map { entries, open } => {
+                if entries.iter().any(|(_, value)| value.is_some()) {
+                    0.25
+                } else if !entries.is_empty() {
+                    0.0
+                } else if *open {
+                    -0.25
+                } else {
+                    0.5
+                }
+            }
+            Shape::Array(members) => match members.each.as_deref() {
+                Some((shape, preds)) if preds.is_empty() => shape.priority(),
+                _ => 0.5,
+            },
+            Shape::Pattern(pattern) => pattern
+                .branches
+                .iter()
+                .map(|b| b.default_priority)
+                .fold(0.5, f64::min),
+        }
+    }
+}
+
+impl Several {
+    fn exprs<'a>(&'a self, out: &mut Vec<&'a Expr>) {
+        if let Some((shape, predicates)) = self.each.as_deref() {
+            shape.exprs(out);
+            out.extend(predicates);
+        }
+    }
+
+    fn compile(pattern: SequencePattern) -> Result<Self> {
+        let each = pattern
+            .pattern
+            .map(|p| Ok::<_, Error>(Box::new((Shape::compile(p.0)?, p.1))))
+            .transpose()?;
+        Ok(Several { each, occurrence: pattern.occurrence })
+    }
+
+    fn matches<'g>(
+        &self,
+        seq: &Sequence,
+        ctx: &DynamicContext<'_, 'g>,
+        host: Option<&dyn HostFunctions<'g>>,
+    ) -> Result<bool> {
+        let Some(each) = &self.each else { return Ok(seq.is_empty()) };
+        let count = match self.occurrence {
+            Occurrence::One => seq.len() == 1,
+            Occurrence::ZeroOrOne => seq.len() <= 1,
+            Occurrence::OneOrMore => !seq.is_empty(),
+            Occurrence::ZeroOrMore => true,
+        };
+        if !count {
+            return Ok(false);
+        }
+        let sc = ctx.static_context();
+        for item in seq.iter() {
+            if !each.0.matches(item, ctx, host)?
+                || !predicate_pattern(item, &each.1, ctx, sc, host)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// The default priority of a type pattern. For atomic types it is
+/// 0.5 - 2^-N, where N counts derivation steps from
+/// `xs:anyAtomicType` (§6.4.3).
+fn type_priority(ty: &ItemType) -> f64 {
+    match ty {
+        ItemType::AnyItem => -1.0,
+        ItemType::Atomic(q) => {
+            let depth = match q.local() {
+                "anyAtomicType" => return -0.5,
+                "integer" | "normalizedString" | "dayTimeDuration"
+                | "yearMonthDuration" | "dateTimeStamp" => 2,
+                "long" | "nonNegativeInteger" | "nonPositiveInteger"
+                | "token" => 3,
+                "int" | "unsignedLong" | "positiveInteger"
+                | "negativeInteger" | "language" | "Name" | "NMTOKEN" => 4,
+                "short" | "unsignedInt" | "NCName" => 5,
+                "byte" | "unsignedShort" | "ID" | "IDREF" | "ENTITY" => 6,
+                "unsignedByte" => 7,
+                _ => 1,
+            };
+            0.5 - (0..depth).fold(1.0, |n, _| n / 2.0)
+        }
+        ItemType::Choice(types) => {
+            types.iter().map(type_priority).fold(0.5, f64::min)
+        }
+        ItemType::Node(test) => test_priority(test),
+        ItemType::Array(member) => match member.as_ref() {
+            SequenceType::Items { item, .. } => type_priority(item),
+            SequenceType::Empty => 0.5,
+        },
+        ItemType::AnyMap | ItemType::AnyArray | ItemType::AnyFunction => -0.5,
+        ItemType::Record { extensible: true, .. } => -0.25,
+        _ => 0.0,
+    }
 }
 
 /// A compiled XSLT 4.0 match pattern.
@@ -88,14 +301,33 @@ impl Pattern {
     /// # Ok::<(), exege::Error>(())
     /// ```
     pub fn parse(input: &str) -> Result<Self> {
-        let expr = parse(input).map_err(|e| {
+        let invalid = |e: Error| {
             Error::new(
                 ErrorCode::Xtse0340,
                 format!("invalid match pattern {input:?}: {}", e.detail()),
             )
-        })?;
+        };
+        if let Some((item, preds)) = item_pattern(input).map_err(invalid)? {
+            let shape = Shape::compile(item)?;
+            let default_priority =
+                if preds.is_empty() { shape.priority() } else { 0.5 };
+            return Ok(Pattern {
+                branches: vec![PatternBranch {
+                    rooted: false,
+                    steps: Vec::new(),
+                    default_priority,
+                    selection: None,
+                    item: Some(preds),
+                    shape: Some(shape),
+                }],
+            });
+        }
+        Self::from_expr(&parse(input).map_err(invalid)?, input)
+    }
+
+    fn from_expr(expr: &Expr, input: &str) -> Result<Self> {
         let mut union_exprs = Vec::new();
-        flatten_union(&expr, &mut union_exprs);
+        flatten_union(expr, &mut union_exprs);
         let mut branches = Vec::with_capacity(union_exprs.len());
         for u in union_exprs {
             branches.push(compile_branch(u)?);
@@ -143,35 +375,33 @@ impl Pattern {
         Ok(Pattern { branches })
     }
 
-    pub(crate) fn validate(
-        &self,
-        sc: &StaticContext,
-        globals: &[super::compile::GlobalDecl],
-    ) -> Result<()> {
+    /// The expressions inside the pattern.
+    pub(crate) fn exprs(&self) -> Vec<&Expr> {
+        let mut out = Vec::new();
         for branch in &self.branches {
+            out.extend(branch.selection.as_deref());
+            out.extend(branch.item.iter().flatten());
+            for step in &branch.steps {
+                out.extend(&step.predicates);
+            }
+            if let Some(shape) = &branch.shape {
+                shape.exprs(&mut out);
+            }
+        }
+        out
+    }
+
+    /// Checks the names of node tests and types.
+    pub(crate) fn validate(&self, sc: &StaticContext) -> Result<()> {
+        for branch in &self.branches {
+            if let Some(Shape::Type(ty)) = &branch.shape {
+                crate::xpath::eval::validate_item_type(ty, sc)?;
+            }
             for step in &branch.steps {
                 crate::xpath::eval::validate_node_test(&step.test, sc)?;
             }
             if let Some(expr) = &branch.selection {
                 crate::xpath::eval::validate_names(expr, sc)?;
-                let mut head = expr.as_ref();
-                while let Expr::Path { base, .. } | Expr::Filter { base, .. } =
-                    head
-                {
-                    head = base;
-                }
-                if let Expr::VarRef(q) = head {
-                    let name = sc.resolve_var_name(q)?;
-                    if !globals
-                        .iter()
-                        .any(|g| g.name.as_name() == name.as_name())
-                    {
-                        return Err(Error::new(
-                            ErrorCode::Xpst0008,
-                            "unknown pattern variable",
-                        ));
-                    }
-                }
             }
         }
         Ok(())
@@ -213,14 +443,22 @@ impl Pattern {
         sc: &StaticContext,
         host: &dyn HostFunctions<'g>,
     ) -> Result<Option<f64>> {
+        self.match_inner(item, ctx, sc, Some(host))
+    }
+
+    fn match_inner<'g>(
+        &self,
+        item: &Item,
+        ctx: &DynamicContext<'_, 'g>,
+        sc: &StaticContext,
+        host: Option<&dyn HostFunctions<'g>>,
+    ) -> Result<Option<f64>> {
         if let Item::Node(node) = item {
-            return self.matched_priority_with_host(node, ctx, sc, host);
+            return self.matched_priority_inner(node, ctx, sc, host);
         }
         for branch in &self.branches {
-            if let Some(preds) = &branch.item {
-                if predicate_pattern(item, preds, ctx, sc, Some(host))? {
-                    return Ok(Some(branch.default_priority));
-                }
+            if branch.matches_item(item, ctx, sc, host)? {
+                return Ok(Some(branch.default_priority));
             }
         }
         Ok(None)
@@ -260,8 +498,29 @@ impl Pattern {
     }
 }
 
+impl PatternBranch {
+    /// Matches an item pattern: `.`, a type or a shape, with its
+    /// predicates.
+    fn matches_item<'g>(
+        &self,
+        item: &Item,
+        ctx: &DynamicContext<'_, 'g>,
+        sc: &StaticContext,
+        host: Option<&dyn HostFunctions<'g>>,
+    ) -> Result<bool> {
+        let Some(preds) = &self.item else { return Ok(false) };
+        if let Some(shape) = &self.shape {
+            let ctx = ctx.clone().with_static(sc.clone());
+            if !shape.matches(item, &ctx, host)? {
+                return Ok(false);
+            }
+        }
+        predicate_pattern(item, preds, ctx, sc, host)
+    }
+}
+
 /// `input` after leading whitespace and XPath comments.
-fn skip_comments(mut input: &str) -> &str {
+pub(super) fn skip_comments(mut input: &str) -> &str {
     loop {
         input = input.trim_start();
         let Some(rest) = input.strip_prefix("(:") else { return input };
@@ -357,6 +616,7 @@ fn compile_branch(expr: &Expr) -> Result<PatternBranch> {
             default_priority: -0.5,
             selection: None,
             item: None,
+            shape: None,
         });
     }
     // Predicate patterns: `.` has priority -1, `.[P]` has 1.
@@ -376,6 +636,7 @@ fn compile_branch(expr: &Expr) -> Result<PatternBranch> {
             default_priority: if preds.is_empty() { -1.0 } else { 1.0 },
             selection: None,
             item: Some(preds),
+            shape: None,
         });
     }
     let mut rooted = false;
@@ -389,7 +650,8 @@ fn compile_branch(expr: &Expr) -> Result<PatternBranch> {
             steps: Vec::new(),
             default_priority: 0.5,
             item: None,
-            selection: Some(alloc::boxed::Box::new(expr.clone())),
+            shape: None,
+            selection: Some(Box::new(expr.clone())),
         });
     }
     if raw_steps.is_empty() {
@@ -403,6 +665,7 @@ fn compile_branch(expr: &Expr) -> Result<PatternBranch> {
         .map(|(s, gap)| PatternStep {
             axis: s.axis,
             test: s.test.clone(),
+            positional: s.predicates.iter().any(positional),
             predicates: s.predicates.clone(),
             descendant_gap: gap,
         })
@@ -414,7 +677,55 @@ fn compile_branch(expr: &Expr) -> Result<PatternBranch> {
         default_priority,
         selection: None,
         item: None,
+        shape: None,
     })
+}
+
+/// Whether `pred` may be a number or use `position()` or `last()`.
+/// Finding a node's position means visiting its siblings, so this is
+/// worth knowing in advance.
+fn positional(pred: &Expr) -> bool {
+    let truth = match pred {
+        Expr::Step(_) | Expr::Path { .. } => true,
+        Expr::FunctionCall { name, .. } => matches!(
+            name.local(),
+            "not"
+                | "exists"
+                | "empty"
+                | "boolean"
+                | "contains"
+                | "matches"
+                | "starts-with"
+                | "ends-with"
+                | "true"
+                | "false"
+                | "key"
+        ),
+        Expr::Binary { op, .. } => matches!(
+            op,
+            BinaryOp::And
+                | BinaryOp::Or
+                | BinaryOp::GenEq
+                | BinaryOp::GenNe
+                | BinaryOp::GenLt
+                | BinaryOp::GenLe
+                | BinaryOp::GenGt
+                | BinaryOp::GenGe
+                | BinaryOp::ValEq
+                | BinaryOp::ValNe
+                | BinaryOp::ValLt
+                | BinaryOp::ValLe
+                | BinaryOp::ValGt
+                | BinaryOp::ValGe
+                | BinaryOp::Is
+        ),
+        _ => false,
+    };
+    if !truth {
+        return true;
+    }
+    let text = format!("{pred:?}");
+    text.contains("\"position\"") || text.contains("\"last\"")
 }
 
 fn collect_path_steps<'a>(
@@ -502,7 +813,16 @@ fn compute_default_priority(rooted: bool, steps: &[PatternStep]) -> f64 {
     if !step.predicates.is_empty() || step.descendant_gap {
         return 0.5;
     }
-    match &step.test {
+    test_priority(&step.test)
+}
+
+fn test_priority(test: &NodeTest) -> f64 {
+    match test {
+        // The lowest of the alternatives (§6.4.1).
+        NodeTest::Choice(tests) => {
+            tests.iter().map(test_priority).fold(0.5, f64::min)
+        }
+        NodeTest::Document(Some(test)) => test_priority(test),
         NodeTest::Name(nt)
         | NodeTest::Element(Some(nt))
         | NodeTest::Attribute(Some(nt)) => match nt {
@@ -530,14 +850,9 @@ fn branch_matches<'g>(
     sc: &StaticContext,
     host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<bool> {
-    if let Some(preds) = &branch.item {
-        return predicate_pattern(
-            &Item::Node(node.clone()),
-            preds,
-            ctx,
-            sc,
-            host,
-        );
+    if branch.item.is_some() {
+        let item = Item::Node(node.clone());
+        return branch.matches_item(&item, ctx, sc, host);
     }
     if let Some(expr) = &branch.selection {
         let base = ctx
@@ -675,6 +990,20 @@ fn predicates_match<'g>(
     sc: &StaticContext,
     host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<bool> {
+    if !step.positional {
+        let focus =
+            ctx.with_focus(node.clone().into(), 1, 1).with_static(sc.clone());
+        for pred in &step.predicates {
+            let value = match host {
+                Some(h) => pred.evaluate_with_host(&focus, h)?,
+                None => pred.evaluate(&focus)?,
+            };
+            if !value.effective_boolean_value()? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
     // Sibling peers matching this step's NodeTest supply positional
     // context for numeric predicates like `item[1]`.
     let peers: Vec<Node> = match (step.axis, node) {

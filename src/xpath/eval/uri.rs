@@ -86,7 +86,7 @@ pub(super) fn call(
 }
 
 /// The document node for `uri`, loading it the first time.
-pub(super) fn doc(uri: &str, ctx: &DynamicContext<'_, '_>) -> Result<Node> {
+pub(crate) fn doc(uri: &str, ctx: &DynamicContext<'_, '_>) -> Result<Node> {
     let unread = |msg: String| Error::new(ErrorCode::Fodc0002, msg);
     let uri =
         resolve_ref(uri, ctx.static_ctx.base_uri()).map_err(|e| {

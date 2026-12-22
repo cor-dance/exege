@@ -112,7 +112,18 @@ impl Checker<'_> {
 
     pub(super) fn expr(&mut self, expr: &Expr) -> Result<()> {
         match expr {
-            Expr::Literal(_) | Expr::ContextItem | Expr::Root => Ok(()),
+            Expr::Literal(_)
+            | Expr::ContextItem
+            | Expr::Root
+            | Expr::QName(_) => Ok(()),
+            Expr::ForEach { name, value, position, input, body, .. } => {
+                self.expr(input)?;
+                self.scoped(|c| {
+                    let vars = [name, value, position];
+                    c.scope.extend(vars.into_iter().flatten().map(owned));
+                    c.expr(body)
+                })
+            }
             Expr::XQuery(e) => self.xq(e),
             Expr::VarRef(q) => self.bound(&owned(q)),
             Expr::NamedFunctionRef { name, arity } => self.call(name, *arity),
@@ -175,12 +186,16 @@ impl Checker<'_> {
                     }
                     c.expr(body)
                 }),
-            Expr::InstanceOf { expr, ty } | Expr::TreatAs { expr, ty } => {
+            Expr::InstanceOf { expr, ty }
+            | Expr::Convert { expr, ty }
+            | Expr::TreatAs { expr, ty } => {
                 self.ty(Some(ty))?;
                 self.expr(expr)
             }
             Expr::CastableAs { expr, ty } | Expr::CastAs { expr, ty } => {
-                cast_target(&owned(&ty.name))?;
+                if ty.item.is_none() {
+                    cast_target(&owned(&ty.name))?;
+                }
                 self.expr(expr)
             }
             Expr::InlineFunction { params, ret, body } => {

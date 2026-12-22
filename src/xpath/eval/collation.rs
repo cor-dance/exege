@@ -75,8 +75,8 @@ enum Alternate {
     Shifted,
 }
 
-#[derive(Clone)]
-pub(super) struct Uca {
+#[derive(Clone, PartialEq)]
+pub(crate) struct Uca {
     strength: u8,
     alternate: Alternate,
     upper_first: bool,
@@ -84,8 +84,8 @@ pub(super) struct Uca {
     numeric: bool,
 }
 
-#[derive(Clone)]
-pub(super) enum Collation {
+#[derive(Clone, PartialEq)]
+pub(crate) enum Collation {
     Codepoint,
     AsciiCase,
     Uca(Uca),
@@ -133,8 +133,21 @@ pub(super) fn resolve_arg(
 }
 
 impl Collation {
+    /// The order for a language, with the case that comes first.
+    /// Languages share the root order.
+    #[cfg(feature = "xslt")]
+    pub(crate) fn language(upper_first: bool) -> Self {
+        Collation::Uca(Uca {
+            strength: 3,
+            alternate: Alternate::NonIgnorable,
+            upper_first,
+            case_level: false,
+            numeric: false,
+        })
+    }
+
     /// Resolves a collation URI.
-    pub(super) fn resolve(uri: &str) -> Result<Self> {
+    pub(crate) fn resolve(uri: &str) -> Result<Self> {
         if uri == CODEPOINT {
             return Ok(Collation::Codepoint);
         }
@@ -359,7 +372,7 @@ impl Collation {
         out
     }
 
-    pub(super) fn compare(&self, a: &str, b: &str) -> Ordering {
+    pub(crate) fn compare(&self, a: &str, b: &str) -> Ordering {
         if let Collation::Codepoint = self {
             return a.cmp(b);
         }
@@ -374,7 +387,7 @@ impl Collation {
     }
 
     /// A key whose byte order is this collation's order.
-    pub(super) fn key(&self, s: &str) -> Vec<u8> {
+    pub(crate) fn key(&self, s: &str) -> Vec<u8> {
         let mut out = Vec::new();
         let push = |out: &mut Vec<u8>, w: u32| {
             out.extend_from_slice(&w.saturating_add(1).to_be_bytes());

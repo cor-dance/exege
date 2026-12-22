@@ -242,6 +242,82 @@ fn english_picture(value: u64, token: &str, ordinal: bool) -> String {
     s
 }
 
+type Ranges = &'static [(u32, u32, u32)];
+
+/// The first digit of each run of numbering symbols, with its value
+/// and the length of the run. Unicode has gaps between some runs.
+const SYMBOLS: &[(char, Ranges)] = &[
+    (
+        '\u{2460}',
+        &[(0x24ea, 0, 1), (0x2460, 1, 20), (0x3251, 21, 15), (0x32b1, 36, 15)],
+    ),
+    ('\u{2474}', &[(0x2474, 1, 20)]),
+    ('\u{2488}', &[(0x1f100, 0, 1), (0x2488, 1, 20)]),
+    ('\u{2776}', &[(0x24ff, 0, 1), (0x2776, 1, 10), (0x24eb, 11, 10)]),
+    ('\u{24f5}', &[(0x24f5, 1, 10)]),
+    ('\u{2780}', &[(0x1f10b, 0, 1), (0x2780, 1, 10)]),
+    ('\u{278a}', &[(0x1f10c, 0, 1), (0x278a, 1, 10)]),
+    ('\u{3220}', &[(0x3220, 1, 10)]),
+    ('\u{3280}', &[(0x3280, 1, 10)]),
+    ('\u{10107}', &[(0x10107, 1, 10)]),
+    ('\u{102e1}', &[(0x102e1, 1, 10)]),
+    ('\u{10e60}', &[(0x10e60, 1, 10)]),
+    ('\u{11052}', &[(0x11052, 1, 10)]),
+    ('\u{111e1}', &[(0x111e1, 1, 10)]),
+    ('\u{1d360}', &[(0x1d360, 1, 9)]),
+    ('\u{1e8c7}', &[(0x1e8c7, 1, 9)]),
+    ('\u{1f102}', &[(0x1f101, 0, 10)]),
+];
+
+/// The number `raw`, decimal digits without a sign, in the numbering
+/// sequence `token` names other than decimal digits: words, letters,
+/// Roman numerals or numbered symbols. `None` when the token names no
+/// such sequence or the number is outside it, where §4.6.1 of the
+/// functions specification asks for decimal digits.
+pub(crate) fn sequence(
+    raw: &str,
+    token: &str,
+    ordinal: bool,
+) -> Option<String> {
+    let n = raw.parse::<u64>().ok()?;
+    if matches!(token, "w" | "W" | "Ww") {
+        return Some(english_picture(n, token, ordinal));
+    }
+    let mut chars = token.chars();
+    let first = chars.next().filter(|_| chars.next().is_none())?;
+    let mut text = match first {
+        'a' | 'A' if n > 0 => letters(n, false),
+        'i' | 'I' if (1..=3999).contains(&n) => letters(n, true),
+        '\u{3b1}' | '\u{391}' if n > 0 => {
+            // Capital sigma has no final form.
+            let size = if first == '\u{3b1}' { 25 } else { 24 };
+            let (mut n, mut text) = (n, String::new());
+            while n > 0 {
+                n -= 1;
+                let mut at = (n % size) as u32;
+                if size == 24 && at >= 17 {
+                    at += 1;
+                }
+                text.insert(0, char::from_u32(first as u32 + at)?);
+                n /= size;
+            }
+            text
+        }
+        _ => {
+            let (_, runs) = SYMBOLS.iter().find(|(one, _)| *one == first)?;
+            let n = u32::try_from(n).ok()?;
+            let (base, from, _) = runs
+                .iter()
+                .find(|(_, from, len)| n >= *from && n - from < *len)?;
+            char::from_u32(base + n - from)?.into()
+        }
+    };
+    if matches!(token, "a" | "i") {
+        text.make_ascii_lowercase();
+    }
+    Some(text)
+}
+
 pub(super) fn integer(
     args: &[Sequence],
     ctx: &DynamicContext<'_, '_>,
@@ -266,26 +342,14 @@ pub(super) fn integer(
     let raw = text.trim_start_matches('-');
     let words =
         matches!(token, "w" | "W" | "Ww") && raw.parse::<u64>().is_ok();
-    let mut out = if words {
-        english_picture(raw.parse().unwrap(), token, modifier.starts_with('o'))
-    } else if token
-        .chars()
-        .any(|c| crate::xpath::regex::zero_digit(c).is_some())
-    {
+    let digits =
+        token.chars().any(|c| crate::xpath::regex::zero_digit(c).is_some());
+    let mut out = if digits {
         let d = Digits::parse(token, false)?;
         d.render(&format!("{raw:0>width$}", width = d.mandatory), false)
-    } else if matches!(token, "a" | "A" | "i" | "I") && raw != "0" {
-        let roman = matches!(token, "i" | "I");
-        let mut s = match raw.parse::<u64>() {
-            Ok(v) if !roman || v <= 3999 => letters(v, roman),
-            _ => raw.into(),
-        };
-        if matches!(token, "a" | "i") {
-            s.make_ascii_lowercase();
-        }
-        s
     } else {
-        raw.into()
+        sequence(raw, token, modifier.starts_with('o'))
+            .unwrap_or_else(|| raw.into())
     };
     if !words && modifier.starts_with('o') {
         out.push_str(ordinal_suffix(raw));
@@ -296,7 +360,7 @@ pub(super) fn integer(
     Ok(Sequence::from(Atomic::string(&out)))
 }
 
-fn ordinal_suffix(raw: &str) -> &'static str {
+pub(crate) fn ordinal_suffix(raw: &str) -> &'static str {
     if raw.ends_with("11") || raw.ends_with("12") || raw.ends_with("13") {
         "th"
     } else {

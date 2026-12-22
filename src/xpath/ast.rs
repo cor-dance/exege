@@ -77,6 +77,14 @@ pub enum Axis {
     PrecedingSibling,
     Preceding,
     AncestorOrSelf,
+    /// `following-or-self::` (XPath 4.0).
+    FollowingOrSelf,
+    /// `preceding-or-self::` (XPath 4.0).
+    PrecedingOrSelf,
+    /// `following-sibling-or-self::` (XPath 4.0).
+    FollowingSiblingOrSelf,
+    /// `preceding-sibling-or-self::` (XPath 4.0).
+    PrecedingSiblingOrSelf,
 }
 
 impl Axis {
@@ -102,6 +110,10 @@ impl Axis {
             "preceding-sibling" => Some(Axis::PrecedingSibling),
             "preceding" => Some(Axis::Preceding),
             "ancestor-or-self" => Some(Axis::AncestorOrSelf),
+            "following-or-self" => Some(Axis::FollowingOrSelf),
+            "preceding-or-self" => Some(Axis::PrecedingOrSelf),
+            "following-sibling-or-self" => Some(Axis::FollowingSiblingOrSelf),
+            "preceding-sibling-or-self" => Some(Axis::PrecedingSiblingOrSelf),
             _ => None,
         }
     }
@@ -122,6 +134,8 @@ impl Axis {
                 | Axis::AncestorOrSelf
                 | Axis::PrecedingSibling
                 | Axis::Preceding
+                | Axis::PrecedingOrSelf
+                | Axis::PrecedingSiblingOrSelf
         )
     }
 }
@@ -148,6 +162,8 @@ pub enum NodeTest {
     Element(Option<NameTest>),
     Attribute(Option<NameTest>),
     NamespaceNode,
+    /// `(a|b)` or `element(a|b)`: any of several tests (XPath 4.0).
+    Choice(Vec<NodeTest>),
     /// A declaration required by `schema-element()`.
     SchemaElement(QNameRef),
     /// A declaration required by `schema-attribute()`.
@@ -209,6 +225,8 @@ pub enum BinaryOp {
     Intersect,
     Except,
     SimpleMap,
+    /// `otherwise`: the right operand when the left is empty.
+    Otherwise,
 }
 
 /// A key specifier for postfix or unary `?` lookup (XPath 4.0 §3.11.3).
@@ -239,6 +257,17 @@ pub enum Occurrence {
     OneOrMore,
 }
 
+/// One field of a record type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordField {
+    /// The key, a string.
+    pub name: Box<str>,
+    /// The type of the value.
+    pub ty: SequenceType,
+    /// Whether the key may be absent: `record(a?)`.
+    pub optional: bool,
+}
+
 /// An item type in a [`SequenceType`] (XPath 4.0 §2.5.4.2).
 ///
 /// ```
@@ -251,10 +280,24 @@ pub enum ItemType {
     Node(NodeTest),
     Atomic(QNameRef),
     AnyFunction,
-    Function { params: Vec<SequenceType>, ret: Box<SequenceType> },
+    Function {
+        params: Vec<SequenceType>,
+        ret: Box<SequenceType>,
+    },
     AnyMap,
-    Record(Vec<(Box<str>, SequenceType)>),
-    Map { key: QNameRef, value: Box<SequenceType> },
+    Record {
+        fields: Vec<RecordField>,
+        /// Whether other keys are allowed: `record(a, *)`.
+        extensible: bool,
+    },
+    /// `(A | B)`: any of several item types.
+    Choice(Vec<ItemType>),
+    /// `enum('a', 'b')`: one of several strings.
+    Enum(Vec<Box<str>>),
+    Map {
+        key: Box<ItemType>,
+        value: Box<SequenceType>,
+    },
     AnyArray,
     Array(Box<SequenceType>),
 }
@@ -280,13 +323,54 @@ pub enum SequenceType {
 ///
 /// ```
 /// use exege::xpath::{QNameRef, SingleType};
-/// let st = SingleType { name: QNameRef::unprefixed("integer"), optional: true };
+/// let st = SingleType {
+///     name: QNameRef::unprefixed("integer"),
+///     item: None,
+///     optional: true,
+/// };
 /// assert!(st.optional);
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SingleType {
+    /// An item type other than a name, such as `(xs:date|xs:time)` or
+    /// `enum('a')` (XPath 4.0). The name is then empty.
+    pub item: Option<Box<ItemType>>,
     pub name: QNameRef,
     pub optional: bool,
+}
+
+/// What [`Expr::ForEach`] walks.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ForEachKind {
+    /// The items of a sequence.
+    Item,
+    /// The members of an array.
+    Member,
+    /// The entries of a map.
+    Entry,
+}
+
+/// An item pattern of XSLT 4.0 (§6.3.3), for `xsl:template match`.
+#[cfg(feature = "xslt")]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ItemPattern {
+    /// `~T`, `atomic(T)`, `record(...)`.
+    Type(ItemType),
+    /// `{'a': P, *}`.
+    Map { entries: Vec<(Expr, Option<SequencePattern>)>, open: bool },
+    /// `array(P*)`.
+    Array(SequencePattern),
+    /// A pattern in expression form.
+    Expr(Expr),
+}
+
+/// An item pattern with predicates and an occurrence indicator.
+/// `None` for the pattern is `empty-sequence()`.
+#[cfg(feature = "xslt")]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SequencePattern {
+    pub(crate) pattern: Option<Box<(ItemPattern, Vec<Expr>)>>,
+    pub(crate) occurrence: Occurrence,
 }
 
 /// An XPath 4.0 expression node.
@@ -320,6 +404,31 @@ pub enum Expr {
     },
     UnaryLookup(LookupKey),
     Sequence(Vec<Expr>),
+    /// `#name`: an `xs:QName` literal (XPath 4.0).
+    QName(QNameRef),
+    /// `E` converted to a declared type, by the coercion rules.
+    Convert {
+        /// The value.
+        expr: Box<Expr>,
+        /// The declared type.
+        ty: SequenceType,
+    },
+    /// `for member $m in E`, `for key $k value $v in E` and
+    /// `for $x at $p in E` (XPath 4.0).
+    ForEach {
+        /// What each step binds.
+        over: ForEachKind,
+        /// The variable for the item, member or map key.
+        name: Option<QNameRef>,
+        /// The variable for the map value.
+        value: Option<QNameRef>,
+        /// The variable for the position.
+        position: Option<QNameRef>,
+        /// The input.
+        input: Box<Expr>,
+        /// The result for each step.
+        body: Box<Expr>,
+    },
     Unary {
         op: UnaryOp,
         expr: Box<Expr>,

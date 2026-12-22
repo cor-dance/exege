@@ -30,6 +30,8 @@ mod analyze;
 mod cast;
 pub(crate) use cast::ncname;
 mod collation;
+#[cfg(feature = "xslt")]
+pub(crate) use collation::Collation;
 mod collections;
 mod functions;
 mod ietf;
@@ -37,8 +39,8 @@ mod jsonfn;
 #[cfg(feature = "std")]
 mod mathfn;
 mod nodefn;
-mod numeric;
-mod picture;
+pub(crate) mod numeric;
+pub(crate) mod picture;
 mod rng;
 mod scope;
 pub(crate) mod serialize;
@@ -50,7 +52,11 @@ mod uri;
 #[cfg(any(feature = "xslt", feature = "xquery"))]
 pub(crate) use functions::available as function_available;
 #[cfg(feature = "xslt")]
+pub(crate) use serialize::{parameter_document, serialize_output};
+#[cfg(feature = "xslt")]
 pub(crate) use uri::base_uri;
+#[cfg(all(feature = "xslt", feature = "xml"))]
+pub(crate) use uri::doc as read_doc;
 #[cfg(any(feature = "xslt", feature = "xquery"))]
 pub(crate) use uri::resolve_ref;
 
@@ -75,8 +81,8 @@ use crate::xdm::{
     XdmFunction, XdmMap, XdmNodeKind, parse_date_time,
 };
 use crate::xpath::ast::{
-    Axis, BinaryOp, Expr, ItemType, LookupKey, NameTest, NodeTest, Occurrence,
-    QNameRef, SequenceType, SingleType, Step, UnaryOp,
+    Axis, BinaryOp, Expr, ForEachKind, ItemType, LookupKey, NameTest,
+    NodeTest, Occurrence, QNameRef, SequenceType, SingleType, Step, UnaryOp,
 };
 use crate::xpath::decimal_format::DecimalFormat;
 use crate::xpath::parser::parse;
@@ -178,7 +184,34 @@ pub trait TextResolver {
     /// Fail with [`ErrorCode::Fout1170`] when there is none, and with
     /// [`ErrorCode::Fout1190`] when it cannot be decoded.
     fn text(&self, uri: &str, encoding: Option<&str>) -> Result<String>;
+
+    /// The URIs of the documents in a collection, or in the default
+    /// collection without a URI. `None` means there is no such
+    /// collection.
+    fn collection(&self, _uri: Option<&str>) -> Option<Vec<String>> {
+        None
+    }
 }
+
+/// An item type with a name: `xsl:item-type` or `xsl:record-type`.
+#[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "xslt"), allow(dead_code))]
+pub(crate) struct NamedType {
+    pub name: OwnedName,
+    pub ty: ItemType,
+    /// The initial values of a record's fields, and whether they are
+    /// fixed.
+    pub fields: Vec<(Box<str>, Expr, bool)>,
+    /// What an instance must satisfy.
+    pub checks: Vec<Expr>,
+    /// The static context of the declaration.
+    pub scope: Option<Rc<StaticContext>>,
+}
+
+/// Functions in no namespace, with their arities.
+#[cfg(feature = "xslt")]
+pub(crate) type BareFunctions =
+    Vec<(Box<str>, core::ops::RangeInclusive<usize>)>;
 
 /// Static context for namespace resolution during XPath evaluation.
 ///
@@ -200,12 +233,24 @@ pub struct StaticContext {
     namespaces: Rc<Vec<(Box<str>, Box<str>)>>,
     default_element_ns: Rc<str>,
     default_collation: Option<Rc<str>>,
+    /// XPath 1.0 compatibility mode.
+    compat: bool,
     /// Variables a query may use without declaring them.
     #[cfg(feature = "xquery")]
     pub(crate) variables: Rc<Vec<OwnedName>>,
     /// Shared, because the evaluator clones static contexts often.
     decimal_formats: Rc<Vec<(Option<OwnedName>, DecimalFormat)>>,
     base_uri: Option<Rc<str>>,
+    item_types: Rc<Vec<NamedType>>,
+    /// The stylesheet functions in no namespace, and their arities.
+    #[cfg(feature = "xslt")]
+    bare_functions: Rc<BareFunctions>,
+    /// The XSLT package this belongs to.
+    #[cfg(feature = "xslt")]
+    pub(crate) package: usize,
+    /// What `xsl:original` means: a name and its package.
+    #[cfg(feature = "xslt")]
+    pub(crate) original: Option<Rc<(OwnedName, usize)>>,
 }
 
 impl Default for StaticContext {
@@ -234,13 +279,146 @@ impl StaticContext {
                 ("math".into(), mathfn::MATH_NS.into()),
             ]),
             default_collation: None,
+            compat: false,
             #[cfg(feature = "xquery")]
             variables: Rc::default(),
             default_element_ns: "".into(),
             decimal_formats: Rc::new(vec![(None, DecimalFormat::new())]),
             xpath31: false,
             base_uri: None,
+            item_types: Rc::default(),
+            #[cfg(feature = "xslt")]
+            bare_functions: Rc::default(),
+            #[cfg(feature = "xslt")]
+            package: 0,
+            #[cfg(feature = "xslt")]
+            original: None,
         }
+    }
+
+    /// Declares the item types that types can use by name. Each must
+    /// come from [`StaticContext::expand_type`].
+    #[cfg(feature = "xslt")]
+    pub(crate) fn set_item_types(&mut self, types: Rc<Vec<NamedType>>) {
+        self.item_types = types;
+    }
+
+    /// Declares the functions that calls without a prefix prefer
+    /// (XSLT 4.0 §10.3.1).
+    #[cfg(feature = "xslt")]
+    pub(crate) fn set_bare_functions(&mut self, names: Rc<BareFunctions>) {
+        self.bare_functions = names;
+    }
+
+    /// Removes every namespace binding.
+    #[cfg(feature = "xslt")]
+    pub(crate) fn clear_namespaces(&mut self) {
+        self.namespaces = Rc::default();
+    }
+
+    /// The function a call of `q` with `arity` arguments names.
+    pub(crate) fn resolve_call(
+        &self,
+        q: &QNameRef,
+        arity: usize,
+    ) -> Result<OwnedName> {
+        #[cfg(feature = "xslt")]
+        if let QNameRef::Prefixed { prefix: None, local } = q {
+            let own = self
+                .bare_functions
+                .iter()
+                .any(|(n, arities)| n == local && arities.contains(&arity));
+            if own {
+                return Ok(OwnedName::new("", local));
+            }
+        }
+        let _ = arity;
+        self.resolve_function_name(q)
+    }
+
+    /// The declaration of the item type `name`.
+    #[cfg(feature = "xslt")]
+    pub(crate) fn named_type(&self, name: &OwnedName) -> Option<&NamedType> {
+        self.item_types.iter().find(|t| t.name.as_name() == name.as_name())
+    }
+
+    /// Replaces the names of declared item types in `ty` with what
+    /// they stand for, so that `ty` can be declared in turn. Record
+    /// fields keep the names, since a record type may contain itself.
+    #[cfg(feature = "xslt")]
+    pub(crate) fn expand_type(&self, ty: &ItemType) -> Result<ItemType> {
+        Ok(match ty {
+            ItemType::Atomic(q) => match self.item_type(q) {
+                Some(ty) => ty.clone(),
+                None => {
+                    // A name keeps its meaning wherever it is used.
+                    let name = self.resolve_element_name(q)?;
+                    let q = name.as_name();
+                    ItemType::Atomic(QNameRef::Braced {
+                        uri: q.uri().into(),
+                        local: q.local_name().into(),
+                    })
+                }
+            },
+            ItemType::Map { key, value } => ItemType::Map {
+                key: Box::new(self.expand_type(key)?),
+                value: Box::new(self.expand_sequence_type(value)?),
+            },
+            ItemType::Array(member) => {
+                ItemType::Array(Box::new(self.expand_sequence_type(member)?))
+            }
+            ItemType::Choice(types) => ItemType::Choice(
+                types
+                    .iter()
+                    .map(|t| self.expand_type(t))
+                    .collect::<Result<_>>()?,
+            ),
+            ItemType::Record { fields, extensible } => ItemType::Record {
+                fields: fields
+                    .iter()
+                    .map(|f| {
+                        let mut f = f.clone();
+                        let mut names = self.clone();
+                        names.item_types = Rc::default();
+                        f.ty = names.expand_sequence_type(&f.ty)?;
+                        Ok(f)
+                    })
+                    .collect::<Result<_>>()?,
+                extensible: *extensible,
+            },
+            ItemType::Function { params, ret } => ItemType::Function {
+                params: params
+                    .iter()
+                    .map(|t| self.expand_sequence_type(t))
+                    .collect::<Result<_>>()?,
+                ret: Box::new(self.expand_sequence_type(ret)?),
+            },
+            other => other.clone(),
+        })
+    }
+
+    #[cfg(feature = "xslt")]
+    fn expand_sequence_type(&self, ty: &SequenceType) -> Result<SequenceType> {
+        Ok(match ty {
+            SequenceType::Items { item, occurrence } => SequenceType::Items {
+                item: self.expand_type(item)?,
+                occurrence: *occurrence,
+            },
+            SequenceType::Empty => SequenceType::Empty,
+        })
+    }
+
+    /// The declared item type called `q`.
+    fn item_type(&self, q: &QNameRef) -> Option<&ItemType> {
+        self.type_named(q).map(|t| &t.ty)
+    }
+
+    fn type_named(&self, q: &QNameRef) -> Option<&NamedType> {
+        if self.item_types.is_empty() {
+            return None;
+        }
+        let name = self.resolve_element_name(q).ok()?;
+        self.item_types.iter().find(|t| t.name.as_name() == name.as_name())
     }
 
     /// Binds a namespace `prefix` to `uri` (replacing any prior
@@ -258,6 +436,29 @@ impl StaticContext {
             Some((_, slot)) => *slot = uri.into(),
             None => list.push((prefix.into(), uri.into())),
         }
+    }
+
+    /// Turns on XPath 1.0 compatibility mode (XPath 4.0 §2.2.1), which
+    /// XSLT uses where the version is 1.0.
+    ///
+    /// ```
+    /// use exege::xpath::StaticContext;
+    /// let mut sc = StaticContext::new();
+    /// sc.set_compat(true);
+    /// assert!(sc.is_compat());
+    /// ```
+    pub fn set_compat(&mut self, on: bool) {
+        self.compat = on;
+    }
+
+    /// True in XPath 1.0 compatibility mode.
+    ///
+    /// ```
+    /// use exege::xpath::StaticContext;
+    /// assert!(!StaticContext::new().is_compat());
+    /// ```
+    pub fn is_compat(&self) -> bool {
+        self.compat
     }
 
     /// Removes the binding of `prefix`.
@@ -584,7 +785,7 @@ pub struct DynamicContext<'d, 'g> {
     context_item: Option<Item>,
     current_item: Option<Item>,
     current_group: Option<Sequence>,
-    current_grouping_key: Option<Atomic>,
+    current_grouping_key: Option<Sequence>,
     position: usize,
     size: usize,
     vars: scope::Vars,
@@ -599,7 +800,7 @@ pub struct DynamicContext<'d, 'g> {
     collections: Rc<Vec<(Option<Box<str>>, Sequence)>>,
     /// The third argument of the last `fn:error` call, which
     /// `catch` binds to `$err:value`.
-    #[cfg(feature = "xquery")]
+    #[cfg(any(feature = "xquery", feature = "xslt"))]
     error_value: Rc<core::cell::RefCell<Sequence>>,
     #[cfg(feature = "xquery")]
     modules: Option<Rc<dyn crate::xquery::ModuleResolver + 'd>>,
@@ -639,7 +840,7 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
             environment: None,
             text: None,
             collections: Rc::default(),
-            #[cfg(feature = "xquery")]
+            #[cfg(any(feature = "xquery", feature = "xslt"))]
             error_value: Rc::default(),
             #[cfg(feature = "xquery")]
             modules: None,
@@ -686,7 +887,7 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
             environment: None,
             text: None,
             collections: Rc::default(),
-            #[cfg(feature = "xquery")]
+            #[cfg(any(feature = "xquery", feature = "xslt"))]
             error_value: Rc::default(),
             #[cfg(feature = "xquery")]
             modules: None,
@@ -711,6 +912,12 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
         self
     }
 
+    /// The typed values of `seq`, one after another.
+    #[cfg(feature = "xslt")]
+    pub(crate) fn atomize(&self, seq: &Sequence) -> Result<Vec<Atomic>> {
+        self.docs.atomize_sequence(seq, self.atomization)
+    }
+
     /// Sets the XSLT `current-group()` and `current-grouping-key()`.
     ///
     /// ```
@@ -718,7 +925,7 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
     /// use exege::xpath::{parse, DynamicContext};
     /// let ctx = DynamicContext::new(DocSet::new()).with_current_group(
     ///     Sequence::from(Atomic::integer(1)),
-    ///     Some(Atomic::string("g")),
+    ///     Some(Sequence::from(Atomic::string("g"))),
     /// );
     /// assert_eq!(
     ///     parse("current-grouping-key()")?.evaluate(&ctx)?.first().unwrap().as_atomic(),
@@ -729,7 +936,7 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
     pub fn with_current_group(
         mut self,
         group: Sequence,
-        key: Option<Atomic>,
+        key: Option<Sequence>,
     ) -> Self {
         self.current_group = Some(group);
         self.current_grouping_key = key;
@@ -754,6 +961,15 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
         self.position = 1;
         self.size = 1;
         self
+    }
+
+    /// The same context with nothing in focus.
+    #[cfg(feature = "xslt")]
+    pub(crate) fn without_context_item(&self) -> Self {
+        let mut ctx = self.clone();
+        ctx.context_item = None;
+        ctx.current_item = None;
+        ctx
     }
 
     /// Sets the [`AtomizationMode`].
@@ -1092,6 +1308,14 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
     }
 
     #[cfg_attr(not(feature = "xslt"), allow(dead_code))]
+    /// Makes the current group absent, as in patterns and functions.
+    #[cfg(feature = "xslt")]
+    pub(crate) fn clear_group(&mut self) {
+        self.current_group = None;
+        self.current_grouping_key = None;
+    }
+
+    #[cfg(any(feature = "xslt", feature = "xquery"))]
     pub(crate) fn clear_vars(&mut self) {
         self.vars.clear();
     }
@@ -1179,7 +1403,7 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
         self
     }
 
-    #[cfg(feature = "xquery")]
+    #[cfg(any(feature = "xquery", feature = "xslt"))]
     pub(crate) fn take_error_value(&self) -> Sequence {
         self.error_value.take()
     }
@@ -1229,25 +1453,6 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
                 Err(Error::new(
                     ErrorCode::Foty0014,
                     "function item has no string value",
-                ))
-            }
-        }
-    }
-
-    #[cfg(feature = "xslt")]
-    pub(crate) fn item_f64(&self, item: &Item) -> Result<f64> {
-        match item {
-            Item::Atomic(a) => a.to_f64(),
-            Item::Node(Node::Dom { doc, id }) => {
-                self.view(*doc)?.fast_f64(*id)
-            }
-            Item::Node(Node::Namespace(ns)) => {
-                Atomic::untyped(ns.uri()).to_f64()
-            }
-            Item::Map(_) | Item::Array(_) | Item::Function(_) => {
-                Err(Error::new(
-                    ErrorCode::Foty0013,
-                    "cannot convert function item to number",
                 ))
             }
         }
@@ -1335,6 +1540,51 @@ pub(crate) fn eval_expr<'g>(
         #[cfg(feature = "xquery")]
         Expr::XQuery(e) => crate::xquery::eval::eval(e, ctx, host),
         Expr::Literal(a) => Ok(Sequence::from(a.clone())),
+        Expr::QName(q) => {
+            let name = ctx.static_ctx.resolve_attr_name(q)?;
+            let prefix = match q {
+                QNameRef::Prefixed { prefix: Some(p), .. } => &**p,
+                _ => "",
+            };
+            Ok(Sequence::from(Atomic::qname(name.with_prefix(prefix))))
+        }
+        Expr::Convert { expr, ty } => {
+            let value = eval_expr(expr, ctx, host)?;
+            function_conversion(&value, Some(ty), ctx)
+        }
+        Expr::ForEach { over, name, value, position, input, body } => {
+            let input = eval_expr(input, ctx, host)?;
+            let steps: Vec<(Sequence, Sequence)> = match over {
+                ForEachKind::Item => input
+                    .into_iter()
+                    .map(|i| (Sequence::one(i), Sequence::empty()))
+                    .collect(),
+                ForEachKind::Member => single_array(&input)?
+                    .members()
+                    .iter()
+                    .map(|m| (m.clone(), Sequence::empty()))
+                    .collect(),
+                ForEachKind::Entry => single_map(&input)?
+                    .entries()
+                    .iter()
+                    .map(|(k, v)| (Sequence::from(k.clone()), v.clone()))
+                    .collect(),
+            };
+            let mut out = Sequence::empty();
+            for (i, (item, entry)) in steps.into_iter().enumerate() {
+                let mut inner = ctx.clone();
+                let at = Sequence::from(Atomic::integer(i as i64 + 1));
+                let bound = [(name, item), (value, entry), (position, at)];
+                for (q, value) in bound {
+                    if let Some(q) = q {
+                        let q = ctx.static_ctx.resolve_var_name(q)?;
+                        inner.bind_var(q, value);
+                    }
+                }
+                out = out.concat(eval_expr(body, &inner, host)?);
+            }
+            Ok(out)
+        }
         Expr::ContextItem => {
             Ok(Sequence::from(ctx.require_context_item()?.clone()))
         }
@@ -1508,7 +1758,7 @@ pub(crate) fn eval_expr<'g>(
             eval_cast_single(&seq, ty, ctx)
         }
         Expr::NamedFunctionRef { name, arity } => {
-            let qn = ctx.static_ctx.resolve_function_name(name)?;
+            let qn = ctx.static_ctx.resolve_call(name, *arity)?;
             let q = qn.as_name();
             if let Some(f) = host.and_then(|h| h.function(&qn, *arity)) {
                 return Ok(Sequence::one(f));
@@ -1775,6 +2025,10 @@ fn eval_cast_single(
     ty: &SingleType,
     ctx: &DynamicContext<'_, '_>,
 ) -> Result<Sequence> {
+    let named = ctx.static_ctx.item_type(&ty.name);
+    if let Some(item) = ty.item.as_deref().or(named) {
+        return cast_item(seq, item, ty.optional, ctx);
+    }
     let qn = ctx.static_ctx.resolve_element_name(&ty.name)?;
     if qn.as_name().uri() != XS_NS
         || !(cast::constructor(qn.as_name().local_name())
@@ -1801,6 +2055,52 @@ fn eval_cast_single(
         ));
     }
     eval_xs_cast(qn.as_name().local_name(), core::slice::from_ref(seq), ctx)
+}
+
+/// Casts to an XPath 4.0 item type: a choice, in the order given, an
+/// enumeration, or a type the coercion rules convert to.
+fn cast_item(
+    seq: &Sequence,
+    item: &ItemType,
+    optional: bool,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Sequence> {
+    if let ItemType::Atomic(name) = item {
+        let ty = SingleType { name: name.clone(), item: None, optional };
+        return eval_cast_single(seq, &ty, ctx);
+    }
+    if optional && seq.is_empty() {
+        return Ok(Sequence::empty());
+    }
+    if let ItemType::Choice(types) = item {
+        if let Some(item @ Item::Atomic(_)) = seq.first() {
+            for t in types {
+                if seq.len() == 1 && matches_item_type(item, t, ctx)? {
+                    return Ok(seq.clone());
+                }
+            }
+        }
+        return types
+            .iter()
+            .find_map(|t| cast_item(seq, t, false, ctx).ok())
+            .ok_or_else(|| {
+                Error::new(ErrorCode::Forg0001, "no choice accepts the value")
+            });
+    }
+    let one = |item: ItemType| SequenceType::Items {
+        item,
+        occurrence: Occurrence::One,
+    };
+    if matches!(item, ItemType::Enum(_)) {
+        let text = Atomic::string(&single_atomic(seq, ctx)?.to_xpath_string());
+        let text = Sequence::from(text);
+        return if matches_sequence_type(&text, &one(item.clone()), ctx)? {
+            Ok(text)
+        } else {
+            Err(Error::new(ErrorCode::Forg0001, "not in the enumeration"))
+        };
+    }
+    function_conversion(seq, Some(&one(item.clone())), ctx)
 }
 
 /// The topmost ancestor of `node`: a document node, or the top of a
@@ -1837,7 +2137,16 @@ pub(crate) fn validate_names(expr: &Expr, ctx: &StaticContext) -> Result<()> {
         // The XQuery parser resolves names itself.
         #[cfg(feature = "xquery")]
         Expr::XQuery(_) => Ok(()),
-        Expr::VarRef(q) | Expr::NamedFunctionRef { name: q, .. } => name(q),
+        Expr::VarRef(q)
+        | Expr::QName(q)
+        | Expr::NamedFunctionRef { name: q, .. } => name(q),
+        Expr::ForEach { input, body, name: n, value, position, .. } => {
+            for q in [n, value, position].into_iter().flatten() {
+                name(q)?;
+            }
+            visit(input)?;
+            visit(body)
+        }
         Expr::FunctionCall { name: q, args }
         | Expr::Arrow { name: q, args, .. } => {
             if let Expr::Arrow { base, .. } = expr {
@@ -1892,12 +2201,17 @@ pub(crate) fn validate_names(expr: &Expr, ctx: &StaticContext) -> Result<()> {
             }
             visit(body)
         }
-        Expr::InstanceOf { expr, ty } | Expr::TreatAs { expr, ty } => {
+        Expr::InstanceOf { expr, ty }
+        | Expr::Convert { expr, ty }
+        | Expr::TreatAs { expr, ty } => {
             validate_type(ty, ctx)?;
             visit(expr)
         }
         Expr::CastableAs { expr, ty } | Expr::CastAs { expr, ty } => {
-            name(&ty.name)?;
+            match &ty.item {
+                Some(item) => validate_item_type(item, ctx)?,
+                None => name(&ty.name)?,
+            }
             visit(expr)
         }
         Expr::InlineFunction { params, ret, body } => {
@@ -1959,6 +2273,9 @@ pub(crate) fn validate_node_test(
         NodeTest::Document(Some(t)) => {
             return validate_node_test(t, ctx);
         }
+        NodeTest::Choice(tests) => {
+            return tests.iter().try_for_each(|t| validate_node_test(t, ctx));
+        }
         _ => return Ok(()),
     };
     match name {
@@ -1976,7 +2293,17 @@ pub(crate) fn validate_node_test(
     Ok(())
 }
 
+/// Whether `local` names a built-in atomic type.
+#[cfg(feature = "xslt")]
+pub(crate) fn atomic_type_named(local: &str) -> bool {
+    cast::constructor(local)
+        || matches!(local, "anyAtomicType" | "NOTATION" | "dateTimeStamp")
+}
+
 fn validate_atomic_type(q: &QNameRef, ctx: &StaticContext) -> Result<()> {
+    if ctx.item_type(q).is_some() {
+        return Ok(());
+    }
     let name = ctx.resolve_element_name(q)?;
     let local = name.as_name().local_name();
     if name.as_name().uri() == XS_NS
@@ -1997,16 +2324,26 @@ pub(crate) fn validate_type(
     ctx: &StaticContext,
 ) -> Result<()> {
     let SequenceType::Items { item, .. } = ty else { return Ok(()) };
+    validate_item_type(item, ctx)
+}
+
+pub(crate) fn validate_item_type(
+    item: &ItemType,
+    ctx: &StaticContext,
+) -> Result<()> {
     match item {
         ItemType::Atomic(q) => validate_atomic_type(q, ctx),
         ItemType::Node(t) => validate_node_test(t, ctx),
         ItemType::Map { key, value } => {
-            validate_atomic_type(key, ctx)?;
+            validate_item_type(key, ctx)?;
             validate_type(value, ctx)
         }
         ItemType::Array(member) => validate_type(member, ctx),
-        ItemType::Record(fields) => {
-            fields.iter().try_for_each(|(_, ty)| validate_type(ty, ctx))
+        ItemType::Record { fields, .. } => {
+            fields.iter().try_for_each(|f| validate_type(&f.ty, ctx))
+        }
+        ItemType::Choice(types) => {
+            types.iter().try_for_each(|t| validate_item_type(t, ctx))
         }
         ItemType::Function { params, ret } => {
             for p in params {
@@ -2016,6 +2353,76 @@ pub(crate) fn validate_type(
         }
         _ => Ok(()),
     }
+}
+
+/// Gives the fields of a declared record type in `item` their initial
+/// values (XSLT 4.0 §5.4.2.1), and puts them in order.
+fn fill_record(
+    item: &Item,
+    named: &NamedType,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Item> {
+    let (Item::Map(map), ItemType::Record { fields, .. }) = (item, &named.ty)
+    else {
+        return Ok(item.clone());
+    };
+    let mut out = XdmMap::new();
+    for field in fields {
+        let key = Atomic::string(&field.name);
+        let init = named.fields.iter().find(|(n, ..)| *n == field.name);
+        match (map.get(&key), init) {
+            (Some(_), Some((.., true))) => {
+                return Err(Error::new(
+                    ErrorCode::Xpty0004,
+                    format!("the field {} is fixed", field.name),
+                ));
+            }
+            (Some(v), _) => {
+                out.insert(key, v.clone());
+            }
+            (None, Some((_, init, _))) => {
+                out.insert(key, init.evaluate(&record_scope(named, ctx))?);
+            }
+            (None, None) => {}
+        }
+    }
+    for (key, v) in map.entries() {
+        if out.get(key).is_none() {
+            out.insert(key.clone(), v.clone());
+        }
+    }
+    Ok(Item::from(out))
+}
+
+/// The context of the expressions in a record type's declaration.
+fn record_scope<'d, 'g>(
+    named: &NamedType,
+    ctx: &DynamicContext<'d, 'g>,
+) -> DynamicContext<'d, 'g> {
+    let mut scope = ctx.without_focus();
+    if let Some(sc) = &named.scope {
+        let mut sc = sc.as_ref().clone();
+        sc.item_types = ctx.static_ctx.item_types.clone();
+        scope = scope.with_static(sc);
+    }
+    scope
+}
+
+fn check_record(
+    item: &Item,
+    named: &NamedType,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<()> {
+    for check in &named.checks {
+        let scope = record_scope(named, ctx).with_focus(item.clone(), 1, 1);
+        if !check.evaluate(&scope)?.effective_boolean_value()? {
+            return Err(Error::new(
+                ErrorCode::Xpdy0157,
+                "the record does not satisfy its type",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn function_conversion(
@@ -2032,6 +2439,31 @@ pub(crate) fn function_conversion(
         } else {
             Err(Error::new(ErrorCode::Xpty0004, "incompatible array type"))
         };
+    }
+    if let SequenceType::Items { item, occurrence } = ty {
+        if let ItemType::Atomic(q) = item {
+            if let Some(named) = ctx.static_ctx.type_named(q) {
+                let ty = SequenceType::Items {
+                    item: named.ty.clone(),
+                    occurrence: *occurrence,
+                };
+                if !matches!(named.ty, ItemType::Record { .. }) {
+                    return function_conversion(value, Some(&ty), ctx);
+                }
+                let filled = value
+                    .iter()
+                    .map(|item| fill_record(item, named, ctx))
+                    .collect::<Result<Sequence>>()?;
+                let out = function_conversion(&filled, Some(&ty), ctx)?;
+                for item in out.iter() {
+                    check_record(item, named, ctx)?;
+                }
+                return Ok(out);
+            }
+        }
+        if let ItemType::Choice(types) = item {
+            return convert_choice(value, types, ty, ctx);
+        }
     }
     let converted = if let SequenceType::Items {
         item: ItemType::Function { params, ret },
@@ -2059,7 +2491,8 @@ pub(crate) fn function_conversion(
         }
         result
     } else if let SequenceType::Items {
-        item: ItemType::Record(fields), ..
+        item: ItemType::Record { fields, extensible },
+        ..
     } = ty
     {
         let mut result = Sequence::empty();
@@ -2072,31 +2505,25 @@ pub(crate) fn function_conversion(
             };
             let mut record = XdmMap::new();
             for (key, v) in map.entries() {
-                let Some((name, t)) = fields
+                let field = fields
                     .iter()
-                    .find(|(n, _)| key.same_key(&Atomic::string(n)))
-                else {
+                    .find(|f| key.same_key(&Atomic::string(&f.name)));
+                if field.is_none() && !extensible {
                     return Err(Error::new(
                         ErrorCode::Xpty0004,
                         "unknown record field",
                     ));
-                };
-                record.insert(
-                    Atomic::string(name),
-                    function_conversion(v, Some(t), ctx)?,
-                );
+                }
+                let ty = field.map(|f| &f.ty);
+                record.insert(key.clone(), function_conversion(v, ty, ctx)?);
             }
-            for (name, ty) in fields {
-                let key = Atomic::string(name);
+            for field in fields.iter().filter(|f| !f.optional) {
+                let key = Atomic::string(&field.name);
                 if record.get(&key).is_none() {
-                    record.insert(
-                        key,
-                        function_conversion(
-                            &Sequence::empty(),
-                            Some(ty),
-                            ctx,
-                        )?,
-                    );
+                    let empty = Sequence::empty();
+                    let value =
+                        function_conversion(&empty, Some(&field.ty), ctx)?;
+                    record.insert(key, value);
                 }
             }
             result.push(Item::from(record));
@@ -2119,6 +2546,23 @@ pub(crate) fn function_conversion(
             result.push(Item::from(XdmArray::from_members(members)));
         }
         result
+    } else if let SequenceType::Items {
+        item: ItemType::AnyMap | ItemType::Map { .. } | ItemType::AnyArray,
+        ..
+    } = ty
+    {
+        value.clone()
+    } else if let SequenceType::Items { item: ItemType::Enum(_), .. } = ty {
+        ctx.docs
+            .atomize_sequence(value, ctx.atomization)?
+            .into_iter()
+            .map(|a| match a {
+                Atomic::UntypedAtomic(s) | Atomic::AnyUri(s) => {
+                    Item::from(Atomic::String(s))
+                }
+                a => Item::from(a),
+            })
+            .collect()
     } else if let SequenceType::Items { item: ItemType::Atomic(q), .. } = ty {
         let local = q.local();
         let mut result = Sequence::empty();
@@ -2177,6 +2621,43 @@ pub(crate) fn function_conversion(
     }
 }
 
+/// Converts to a choice type. An item of one of the types is kept.
+/// Any other is converted to the first type that takes it.
+fn convert_choice(
+    value: &Sequence,
+    types: &[ItemType],
+    ty: &SequenceType,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Sequence> {
+    let mut out = Sequence::empty();
+    for item in value.iter() {
+        let mut kept = false;
+        for t in types {
+            kept = kept || matches_item_type(item, t, ctx)?;
+        }
+        if kept {
+            out.push(item.clone());
+            continue;
+        }
+        let one = Sequence::one(item.clone());
+        let converted = types.iter().find_map(|t| {
+            let ty = SequenceType::Items {
+                item: t.clone(),
+                occurrence: Occurrence::ZeroOrMore,
+            };
+            function_conversion(&one, Some(&ty), ctx).ok()
+        });
+        out = out.concat(converted.ok_or_else(|| {
+            Error::new(ErrorCode::Xpty0004, "no choice accepts the value")
+        })?);
+    }
+    if matches_sequence_type(&out, ty, ctx)? {
+        Ok(out)
+    } else {
+        Err(Error::new(ErrorCode::Xpty0004, "wrong number of items"))
+    }
+}
+
 pub(crate) fn matches_sequence_type(
     seq: &Sequence,
     ty: &SequenceType,
@@ -2205,7 +2686,7 @@ pub(crate) fn matches_sequence_type(
     }
 }
 
-fn matches_item_type(
+pub(crate) fn matches_item_type(
     it: &Item,
     ty: &ItemType,
     ctx: &DynamicContext<'_, '_>,
@@ -2219,7 +2700,23 @@ fn matches_item_type(
             let view = ctx.view(n.doc_id())?;
             Ok(match_node_test(Axis::Child, nt, n, &view, &ctx.static_ctx))
         }
+        ItemType::Choice(types) => {
+            for t in types {
+                if matches_item_type(it, t, ctx)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        ItemType::Enum(values) => Ok(matches!(
+            it,
+            Item::Atomic(a @ (Atomic::String(_) | Atomic::DerivedString(..)))
+                if values.iter().any(|v| **v == *a.to_xpath_string())
+        )),
         ItemType::Atomic(q) => {
+            if let Some(named) = ctx.static_ctx.item_type(q) {
+                return matches_item_type(it, named, ctx);
+            }
             let Item::Atomic(a) = it else {
                 return Ok(false);
             };
@@ -2236,39 +2733,32 @@ fn matches_item_type(
         ItemType::Function { params, ret } => {
             signatures::matches(it, params, ret, ctx)
         }
-        ItemType::Record(fields) => {
+        ItemType::Record { fields, extensible } => {
             let Item::Map(m) = it else {
                 return Ok(false);
             };
-            if m.len() != fields.len()
-                || m.entries().iter().any(|(k, _)| {
-                    !matches!(k, Atomic::String(_) | Atomic::DerivedString(..))
-                })
-            {
-                return Ok(false);
-            }
-            for (name, t) in fields {
-                let Some(v) = m.get(&Atomic::string(name)) else {
-                    return Ok(false);
-                };
-                if !matches_sequence_type(v, t, ctx)? {
-                    return Ok(false);
+            let mut found = 0;
+            for field in fields {
+                match m.get(&Atomic::string(&field.name)) {
+                    Some(v) => {
+                        found += 1;
+                        if !matches_sequence_type(v, &field.ty, ctx)? {
+                            return Ok(false);
+                        }
+                    }
+                    None if field.optional => {}
+                    None => return Ok(false),
                 }
             }
-            Ok(true)
+            Ok(*extensible || found == m.len())
         }
         ItemType::AnyMap => Ok(matches!(it, Item::Map(_))),
         ItemType::Map { key, value } => {
             let Item::Map(m) = it else {
                 return Ok(false);
             };
-            let kqn = ctx.static_ctx.resolve_element_name(key)?;
             for (k, v) in m.entries() {
-                if !matches_atomic_type(
-                    k,
-                    kqn.as_name().uri(),
-                    kqn.as_name().local_name(),
-                ) {
+                if !matches_item_type(&k.clone().into(), key, ctx)? {
                     return Ok(false);
                 }
                 if !matches_sequence_type(v, value, ctx)? {
@@ -2551,6 +3041,8 @@ fn eval_path<'g>(
     let mut values: Vec<Item> = Vec::new();
     let mut saw_nodes = false;
     let mut saw_values = false;
+    let mut sub_ctx = ctx.clone();
+    sub_ctx.size = len;
     for (idx, item) in base_seq.iter().enumerate() {
         if !matches!(item, Item::Node(_)) {
             return Err(Error::new(
@@ -2558,7 +3050,8 @@ fn eval_path<'g>(
                 "path step input contains a non-node item",
             ));
         }
-        let sub_ctx = ctx.with_focus(item.clone(), idx + 1, len);
+        sub_ctx.context_item = Some(item.clone());
+        sub_ctx.position = idx + 1;
         let res = eval_expr(step, &sub_ctx, host)?;
         for r in res.iter() {
             match r {
@@ -2694,9 +3187,12 @@ pub(crate) fn apply_predicates<'g>(
     for pred in predicates {
         let size = seq.len();
         let mut out = Sequence::empty();
+        let mut pctx = ctx.clone();
+        pctx.size = size;
         for (idx, item) in seq.iter().enumerate() {
             let pos = idx + 1;
-            let pctx = ctx.with_focus(item.clone(), pos, size);
+            pctx.context_item = Some(item.clone());
+            pctx.position = pos;
             let res = eval_expr(pred, &pctx, host)?;
             let keep = match res.first() {
                 Some(Item::Atomic(a))
@@ -2716,6 +3212,28 @@ pub(crate) fn apply_predicates<'g>(
 }
 
 fn axis_nodes(axis: Axis, node: &Node, view: &TreeView<'_, '_>) -> Vec<Node> {
+    let or_self = |axis| {
+        let mut out = vec![node.clone()];
+        out.extend(axis_nodes(axis, node, view));
+        out
+    };
+    match axis {
+        Axis::FollowingSiblingOrSelf => {
+            return or_self(Axis::FollowingSibling);
+        }
+        Axis::PrecedingSiblingOrSelf | Axis::PrecedingOrSelf => {
+            let base = if axis == Axis::PrecedingOrSelf {
+                Axis::Preceding
+            } else {
+                Axis::PrecedingSibling
+            };
+            let mut out = axis_nodes(base, node, view);
+            out.push(node.clone());
+            return out;
+        }
+        Axis::FollowingOrSelf => return or_self(Axis::Following),
+        _ => {}
+    }
     let doc_id = view.doc_id();
     let wrap = |ids: Vec<NodeId>| -> Vec<Node> {
         ids.into_iter().map(|id| Node::dom(doc_id, id)).collect()
@@ -2816,6 +3334,9 @@ pub(crate) fn match_node_test(
 ) -> bool {
     match test {
         NodeTest::AnyNode => true,
+        NodeTest::Choice(tests) => {
+            tests.iter().any(|t| match_node_test(axis, t, node, view, sc))
+        }
         NodeTest::SchemaElement(_) | NodeTest::SchemaAttribute(_) => false,
         NodeTest::Text => {
             matches!(node, Node::Dom { id, .. } if view.kind(*id) == Some(XdmNodeKind::Text))
@@ -2999,6 +3520,14 @@ fn eval_binary<'g>(
             }
             let r = eval_expr(right, ctx, host)?.effective_boolean_value()?;
             Ok(Sequence::from(Atomic::boolean(r)))
+        }
+        BinaryOp::Otherwise => {
+            let value = eval_expr(left, ctx, host)?;
+            if value.is_empty() {
+                eval_expr(right, ctx, host)
+            } else {
+                Ok(value)
+            }
         }
         BinaryOp::SimpleMap => {
             let lhs = eval_expr(left, ctx, host)?;
@@ -3223,12 +3752,15 @@ fn compact_range<'g>(
                 && matches!(args.len(), 2 | 3)
                 && ctx
                     .static_ctx
-                    .resolve_function_name(name)?
+                    .resolve_call(name, args.len())?
                     .as_name()
                     .uri()
                     == FN_NS =>
         {
             slice_range(args, ctx, host)
+        }
+        Expr::Sequence(items) if items.len() == 1 => {
+            compact_range(&items[0], ctx, host)
         }
         _ => Ok(None),
     }
@@ -3263,26 +3795,37 @@ fn eval_general_cmp<'g>(
 ) -> Result<Sequence> {
     // An existential comparison against an integer interval needs only
     // its endpoints and, for equality, a membership check.
-    let pair = match (left, right) {
-        (Expr::Literal(Atomic::Integer(n)), r) => Some((n, r, false)),
-        (l, Expr::Literal(Atomic::Integer(n))) => Some((n, l, true)),
-        _ => None,
-    };
-    if let Some((n, expr, reverse)) = pair {
-        if let Some(range) = compact_range(expr, ctx, host)? {
-            let compare = |bound: &i128| {
-                let order = n.cmp_num(&Integer::parse(&bound.to_string())?);
-                Ok::<_, Error>(if reverse { order.reverse() } else { order })
-            };
-            let (a, b) = (compare(range.start())?, compare(range.end())?);
-            let found = !range.is_empty()
-                && if op == BinaryOp::GenEq {
-                    a == Ordering::Equal || b == Ordering::Equal || a != b
-                } else {
-                    matches_cmp(op, a) || matches_cmp(op, b)
-                };
-            return Ok(Sequence::from(Atomic::boolean(found)));
+    for (value, range, reverse) in [(left, right, false), (right, left, true)]
+    {
+        let Some(range) = compact_range(range, ctx, host)? else {
+            continue;
+        };
+        let values = ctx.docs.atomize_sequence(
+            &eval_expr(value, ctx, host)?,
+            ctx.atomization,
+        )?;
+        if !values.iter().all(|v| matches!(v, Atomic::Integer(_))) {
+            break;
         }
+        if range.is_empty() {
+            return Ok(Sequence::from(Atomic::boolean(false)));
+        }
+        let start = Integer::parse(&range.start().to_string())?;
+        let end = Integer::parse(&range.end().to_string())?;
+        let found = values.iter().any(|v| {
+            let Atomic::Integer(n) = v else { return false };
+            let compare = |bound: &Integer| {
+                let order = n.cmp_num(bound);
+                if reverse { order.reverse() } else { order }
+            };
+            let (a, b) = (compare(&start), compare(&end));
+            if op == BinaryOp::GenEq {
+                a == Ordering::Equal || b == Ordering::Equal || a != b
+            } else {
+                matches_cmp(op, a) || matches_cmp(op, b)
+            }
+        });
+        return Ok(Sequence::from(Atomic::boolean(found)));
     }
     let l = ctx
         .docs
@@ -3694,7 +4237,7 @@ fn resolve_call<'g>(
     ctx: &DynamicContext<'_, 'g>,
     host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<OwnedName> {
-    let qn = ctx.static_ctx.resolve_function_name(name)?;
+    let qn = ctx.static_ctx.resolve_call(name, arity)?;
     let q = qn.as_name();
     if host.is_none()
         && matches!(q.uri(), FN_NS | XS_NS | MAP_NS | ARRAY_NS)
@@ -3879,7 +4422,7 @@ fn eval_resolved_call<'g>(
         }
         ("last", []) => Ok(Sequence::from(Atomic::integer(ctx.size as i64))),
         ("error", [] | [_] | [_, _] | [_, _, _]) => {
-            #[cfg(feature = "xquery")]
+            #[cfg(any(feature = "xquery", feature = "xslt"))]
             ctx.error_value.replace(vals.get(2).cloned().unwrap_or_default());
             // F&O 4.0 §3.1.1: an absent code means FOER0000.
             let detail = match vals.get(1) {
@@ -4048,33 +4591,62 @@ fn eval_resolved_call<'g>(
             functions::normalize_unicode(vals, ctx)
         }
         ("collection" | "uri-collection", [] | [_]) => {
-            if let Some(uri) = vals.first().filter(|arg| !arg.is_empty()) {
-                string_arg(uri, ctx)?;
+            let uri = match vals.first().filter(|arg| !arg.is_empty()) {
+                Some(uri) => {
+                    let raw = string_arg(uri, ctx)?;
+                    let base = ctx.static_ctx.base_uri();
+                    Some(uri::resolve_ref(&raw, base).map_err(|_| {
+                        Error::new(
+                            ErrorCode::Fodc0004,
+                            format!("invalid collection URI {raw:?}"),
+                        )
+                    })?)
+                }
+                None => None,
+            };
+            if let Some(res) = host.and_then(|h| h.call(qn, vals, ctx)) {
+                return res;
             }
-            if let Some(found) = host.and_then(|h| h.call(qn, vals, ctx)) {
-                return found;
+            if let Some(items) = ctx.find_collection(uri.as_deref()) {
+                if local == "collection" {
+                    return Ok(items.clone());
+                }
+                let mut out = Sequence::empty();
+                for node in items.iter().filter_map(Item::as_node) {
+                    if let Some(u) = ctx.view(node.doc_id())?.document().url()
+                    {
+                        out.push(Item::from(Atomic::any_uri(u)));
+                    }
+                }
+                return Ok(out);
             }
-            let uri = vals.first().and_then(Sequence::first);
-            let uri = uri.map(|u| ctx.item_string(u)).transpose()?;
-            if let Some(u) = &uri {
-                uri::resolve_ref(u, ctx.static_ctx.base_uri()).map_err(
-                    |_| Error::new(ErrorCode::Fodc0004, "invalid URI"),
-                )?;
-            }
-            let items =
-                ctx.find_collection(uri.as_deref()).ok_or_else(|| {
+            let uris = ctx
+                .text
+                .as_ref()
+                .and_then(|t| t.collection(uri.as_deref()))
+                .ok_or_else(|| {
                     Error::new(ErrorCode::Fodc0002, "collection unavailable")
                 })?;
-            if local == "collection" {
-                return Ok(items.clone());
-            }
-            let mut out = Sequence::empty();
-            for node in items.iter().filter_map(Item::as_node) {
-                if let Some(u) = ctx.view(node.doc_id())?.document().url() {
-                    out.push(Item::from(Atomic::any_uri(u)));
-                }
-            }
-            Ok(out)
+            uris.iter()
+                .map(|uri| {
+                    if local == "uri-collection" {
+                        return Ok(Item::from(Atomic::any_uri(uri)));
+                    }
+                    #[cfg(feature = "xml")]
+                    return uri::doc(uri, ctx).map(Item::Node);
+                    #[cfg(not(feature = "xml"))]
+                    return ctx
+                        .docs
+                        .find_url(uri)
+                        .and_then(|id| {
+                            let root = ctx.docs.get(id)?.document_node();
+                            Some(Item::Node(Node::dom(id, root)))
+                        })
+                        .ok_or_else(|| {
+                            Error::new(ErrorCode::Fodc0002, "no document")
+                        });
+                })
+                .collect()
         }
         ("function-lookup", [name, arity]) => {
             functions::lookup(name, arity, ctx, host)
@@ -4343,15 +4915,44 @@ fn eval_resolved_call<'g>(
             Error::new(ErrorCode::Xtde1061, "no current group")
         }),
         ("current-grouping-key", []) => {
-            ctx.current_grouping_key.clone().map(Sequence::from).ok_or_else(
-                || Error::new(ErrorCode::Xtde1071, "no current grouping key"),
-            )
+            ctx.current_grouping_key.clone().ok_or_else(|| {
+                Error::new(ErrorCode::Xtde1071, "no current grouping key")
+            })
         }
         ("distinct-values", [arg]) => {
             let atoms = ctx.docs.atomize_sequence(arg, ctx.atomization)?;
             let mut out: Vec<Atomic> = Vec::new();
+            // Strings and numbers are found by hash. Other types can be
+            // equal in ways the hash does not cover, such as times in
+            // different zones.
+            let mut seen: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+            let mut rest: Vec<usize> = Vec::new();
             for a in atoms {
-                if !out.iter().any(|existing| equal_values(existing, &a)) {
+                let hashed = matches!(
+                    a,
+                    Atomic::String(_)
+                        | Atomic::DerivedString(..)
+                        | Atomic::UntypedAtomic(_)
+                        | Atomic::AnyUri(_)
+                ) || a.atomic_type().is_numeric();
+                let known = if hashed {
+                    // Equal numbers of any two types round to one
+                    // float.
+                    let hash = if a.atomic_type().is_numeric() {
+                        let n = a.to_f64()? as f32;
+                        u64::from(match n {
+                            n if n.is_nan() => f32::NAN.to_bits(),
+                            n => (n + 0.0).to_bits(),
+                        })
+                    } else {
+                        crate::xdm::item::key_hash(&a)
+                    };
+                    seen.entry(hash).or_default()
+                } else {
+                    &mut rest
+                };
+                if !known.iter().any(|&i| equal_values(&out[i], &a)) {
+                    known.push(out.len());
                     out.push(a);
                 }
             }

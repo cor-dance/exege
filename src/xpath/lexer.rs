@@ -101,6 +101,13 @@ pub enum TokenKind {
     ColonEq,
     Question,
     Hash,
+    /// `~` before an item type in an XSLT 4.0 pattern.
+    Tilde,
+    /// `=!>`, the mapping arrow.
+    MapArrow,
+    /// `` `a{b}` ``: text parts, each before an expression that may be
+    /// empty.
+    Template(Vec<(Box<str>, Box<str>)>),
     /// `;` (XQuery only).
     Semicolon,
     /// `%` before an annotation (XQuery only).
@@ -231,7 +238,10 @@ impl<'a> Lexer<'a> {
                 }
             }
             '=' => {
-                if self.rest().starts_with("=>") {
+                if self.rest().starts_with("=!>") {
+                    self.pos += 3;
+                    TokenKind::MapArrow
+                } else if self.rest().starts_with("=>") {
                     self.pos += 2;
                     TokenKind::Arrow
                 } else {
@@ -356,6 +366,19 @@ impl<'a> Lexer<'a> {
                 self.pos += 1;
                 TokenKind::Hash
             }
+            '~' => {
+                self.pos += 1;
+                TokenKind::Tilde
+            }
+            '\u{d7}' => {
+                self.pos += 2;
+                TokenKind::Star
+            }
+            '\u{f7}' => {
+                self.pos += 2;
+                TokenKind::Name("div".into())
+            }
+            '`' if !self.xquery => self.lex_template()?,
             ';' if self.xquery => {
                 self.pos += 1;
                 TokenKind::Semicolon
@@ -408,6 +431,87 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Reads a string template. Doubled braces and backticks stand
+    /// for themselves.
+    fn lex_template(&mut self) -> Result<TokenKind> {
+        let start = self.pos;
+        let unclosed = || {
+            Error::new(
+                ErrorCode::Xpst0003,
+                format!("unclosed string template at byte {start}"),
+            )
+        };
+        self.bump();
+        let mut parts = Vec::new();
+        let mut text = String::new();
+        loop {
+            let c = self.bump().ok_or_else(unclosed)?;
+            let doubled = self.peek() == Some(c);
+            match c {
+                '`' | '{' | '}' if doubled => {
+                    self.bump();
+                    text.push(c);
+                }
+                '`' => break,
+                '}' => {
+                    return Err(Error::new(
+                        ErrorCode::Xpst0003,
+                        "unescaped '}' in string template",
+                    ));
+                }
+                '{' => {
+                    let from = self.pos;
+                    let mut depth = 0;
+                    loop {
+                        let to = self.pos;
+                        let token = self.next_token()?.ok_or_else(unclosed)?;
+                        match token.kind {
+                            TokenKind::LBrace => depth += 1,
+                            TokenKind::RBrace if depth == 0 => {
+                                let expr = self.src[from..to].into();
+                                let text = core::mem::take(&mut text);
+                                parts.push((text.into(), expr));
+                                break;
+                            }
+                            TokenKind::RBrace => depth -= 1,
+                            _ => {}
+                        }
+                    }
+                }
+                c => text.push(c),
+            }
+        }
+        if !text.is_empty() {
+            parts.push((text.into(), "".into()));
+        }
+        Ok(TokenKind::Template(parts))
+    }
+
+    /// Reads digits of `radix`, which underscores may separate.
+    fn digits(&mut self, radix: u32) -> Result<String> {
+        let mut out = String::new();
+        let mut separated = true;
+        while let Some(c) =
+            self.peek().filter(|c| *c == '_' || c.is_digit(radix))
+        {
+            if c == '_' && out.is_empty() {
+                break;
+            }
+            separated = c == '_';
+            if !separated {
+                out.push(c);
+            }
+            self.bump();
+        }
+        if separated {
+            return Err(Error::new(
+                ErrorCode::Xpst0003,
+                "misplaced '_' in numeric literal",
+            ));
+        }
+        Ok(out)
+    }
+
     /// Reads a predefined entity or character reference (XQuery 3.1
     /// §2.4.1, A.2.1).
     pub(crate) fn reference(&mut self) -> Result<String> {
@@ -453,6 +557,35 @@ impl<'a> Lexer<'a> {
 
     fn lex_number(&mut self) -> Result<TokenKind> {
         let start = self.pos;
+        let prefix = self.rest().get(..2).unwrap_or("");
+        for (mark, radix) in [("0x", 16), ("0b", 2)] {
+            if prefix == mark && !self.xquery {
+                self.pos += 2;
+                let text = self.digits(radix)?;
+                if self.peek().is_some_and(is_ncname_char) {
+                    return Err(Error::new(
+                        ErrorCode::Xpst0003,
+                        "invalid digit in integer literal",
+                    ));
+                }
+                let n = i128::from_str_radix(&text, radix).map_err(|_| {
+                    Error::new(
+                        ErrorCode::Foar0002,
+                        "integer literal out of range",
+                    )
+                })?;
+                return Ok(TokenKind::IntLit(format!("{n}").into()));
+            }
+        }
+        if self.peek() != Some('.') && !self.xquery {
+            let text = self.digits(10)?;
+            if self.pos - start > text.len()
+                && !matches!(self.peek(), Some('.' | 'e' | 'E'))
+            {
+                return Ok(TokenKind::IntLit(text.into()));
+            }
+            self.pos = start;
+        }
         let mut has_dot = false;
         let mut has_exp = false;
         while matches!(self.peek(), Some('0'..='9')) {

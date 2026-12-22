@@ -1535,7 +1535,11 @@ fn transform_from_xpath() {
         'delivery-format':'serialized'
     }})?output"#
     );
-    assert_eq!(eval_str(&expr, &doc), "<named/>");
+    // omit-xml-declaration is "no" unless xsl:output says otherwise.
+    assert_eq!(
+        eval_str(&expr, &doc),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><named/>"
+    );
     assert_eq!(
         evaluate("transform(map{})", &doc).unwrap_err().code().as_str(),
         "FOXT0002"
@@ -1780,4 +1784,29 @@ fn names_are_local_to_each_document_pool() {
     assert!(
         names.iter().all(|i| i.as_atomic() == Some(&Atomic::string("name")))
     );
+}
+
+#[test]
+fn distinct_values_ignores_numeric_types() {
+    let ctx = DynamicContext::new(DocSet::new());
+    for (expr, n) in [
+        ("count(distinct-values((1.2, xs:float('1.2'))))", 1),
+        ("count(distinct-values((1, 1.0, 1e0, 2)))", 2),
+        ("count(distinct-values(('a', xs:token('a'), xs:anyURI('a'))))", 1),
+        ("count(distinct-values((number('NaN'), number('x'), 0, -0e0)))", 2),
+    ] {
+        let out = parse(expr).unwrap().evaluate(&ctx).unwrap();
+        assert_eq!(
+            out.first().unwrap().as_atomic(),
+            Some(&Atomic::integer(n)),
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn casts_need_an_atomic_type() {
+    for expr in ["1 castable as node()", "'a' cast as item()"] {
+        assert_eq!(parse(expr).unwrap_err().code(), ErrorCode::Xpst0003);
+    }
 }

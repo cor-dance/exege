@@ -205,6 +205,24 @@ pub enum ErrorCode {
     Xtse0010,
     /// `err:XTSE0020`: invalid attribute value on an XSLT element.
     Xtse0020,
+    /// [`Xtde0565`](https://www.w3.org/TR/xslt-40/#err-XTDE0565).
+    Xtde0565,
+    /// [`Xtse4055`](https://www.w3.org/TR/xslt-40/#err-XTSE4055).
+    Xtse4055,
+    /// [`Xtse4050`](https://www.w3.org/TR/xslt-40/#err-XTSE4050).
+    Xtse4050,
+    /// [`Xpdy0157`](https://www.w3.org/TR/xslt-40/#err-XPDY0157).
+    Xpdy0157,
+    /// [`Xtse3075`](https://www.w3.org/TR/xslt-40/#err-XTSE3075).
+    Xtse3075,
+    /// [`Xtse3012`](https://www.w3.org/TR/xslt-40/#err-XTSE3012).
+    Xtse3012,
+    /// [`Xtse3005`](https://www.w3.org/TR/xslt-40/#err-XTSE3005).
+    Xtse3005,
+    /// [`Xtse3003`](https://www.w3.org/TR/xslt-40/#err-XTSE3003).
+    Xtse3003,
+    /// [`Xtse3002`](https://www.w3.org/TR/xslt-40/#err-XTSE3002).
+    Xtse3002,
     /// `err:XTSE0090`: attribute not allowed on an XSLT element.
     Xtse0090,
     /// `err:XTSE1300`: two decimal-format properties share a character.
@@ -282,6 +300,349 @@ pub enum ErrorCode {
     Xtte0790,
     /// `err:XTTE3375`: wrong type for map constructor content.
     Xtte3375,
+    /// `err:XTSE3430`: a construct declared streamable is not
+    /// streamable.
+    Xtse3430,
+    /// `err:XTTE1510`: strict validation of a constructed element
+    /// failed.
+    Xtte1510,
+    /// `err:XTTE1540`: a constructed node is invalid against its type.
+    Xtte1540,
+    /// `err:XTDE3052`: a call to an abstract component.
+    Xtde3052,
+    /// `err:XTTE1512`: no declaration for strict validation.
+    Xtte1512,
+    /// `err:XTDE1350`: unsupported date picture component.
+    Xtde1350,
+    /// `err:XTSE3050`: two used components with one name.
+    Xtse3050,
+    /// `err:XTRE0540`: two template rules match with the same priority.
+    Xtre0540,
+    /// `err:XTDE0041`: the initial template is not public.
+    Xtde0041,
+    /// `err:XTDE0045`: the initial mode is not public or does not
+    /// exist.
+    Xtde0045,
+    /// `err:XTDE1310`: invalid picture string.
+    Xtde1310,
+    /// `err:XTSE3010`: incompatible visibility in xsl:expose.
+    Xtse3010,
+    /// `err:XTDE3160`: the xsl:evaluate expression has a static error.
+    Xtde3160,
+    /// `err:XTTE1555`: a document does not have one element child for
+    /// validation.
+    Xtte1555,
+    /// `err:XTSE3070`: an overriding component has another signature.
+    Xtse3070,
+    /// `err:XTTE1550`: a document is invalid.
+    Xtte1550,
+    /// `err:XTSE3020`: xsl:expose names an unknown component.
+    Xtse3020,
+    /// `err:XTDE3362`: a streamable accumulator is unavailable.
+    Xtde3362,
+    /// `err:XTSE3025`: xsl:expose makes a component abstract.
+    Xtse3025,
+    /// `err:XTDE0044`: an initial mode without an initial match
+    /// selection.
+    Xtde0044,
+    /// `err:XTSE0220`: a declaration of a type that is defined twice.
+    Xtse0220,
+    /// `err:XTSE3060`: xsl:override changes a component that is not
+    /// public or abstract.
+    Xtse3060,
+    /// `err:XTSE3080`: the top-level package has an abstract component.
+    Xtse3080,
+    /// `err:XTSE0710`: unknown attribute set.
+    Xtse0710,
+    /// `err:XTTE1545`: lax validation against an unknown type.
+    Xtte1545,
+    /// `err:XTRE1495`: a result document and an input share a URI.
+    Xtre1495,
+    /// `err:XTDE1460`: unknown output definition.
+    Xtde1460,
+    /// `err:XTTE0520`: xsl:apply-templates selects an item that is not
+    /// a node.
+    Xtte0520,
+    /// `err:XTSE0630`: two global variables with one name and
+    /// precedence.
+    Xtse0630,
+    /// `err:XTSE0720`: an attribute set uses itself.
+    Xtse0720,
+    /// `err:XTTE0945`: copying an element with namespace-sensitive
+    /// content.
+    Xtte0945,
+    /// `err:XTDE1450`: unknown extension instruction without
+    /// xsl:fallback.
+    Xtde1450,
+    /// `err:XTSE1520`: unknown type.
+    Xtse1520,
+    /// `err:XTTE2230`: merge input is sorted on incomparable keys.
+    Xtte2230,
+    /// `err:XTSE3058`: xsl:override names an unknown component.
+    Xtse3058,
+    /// `err:XTSE3185`: xsl:sequence has both select and content.
+    Xtse3185,
+    /// `err:XTSE3440`: a template rule in xsl:override has a wrong
+    /// mode.
+    Xtse3440,
+    /// `err:XTSE3450`: a static variable differs between modules.
+    Xtse3450,
+    /// `err:XTMM9001`: xsl:assert failed.
+    Xtmm9001,
+    /// `err:XTDE0060`: the initial template has a required parameter.
+    Xtde0060,
+    /// `err:XTSE0650`: a call names an unknown template.
+    Xtse0650,
+    /// `err:XTSE0680`: a call supplies an undeclared parameter.
+    Xtse0680,
+    /// `err:XTDE1360`: the current item is absent.
+    Xtde1360,
+    /// `err:XTTE3100`: the xsl:apply-templates result has the wrong
+    /// type.
+    Xtte3100,
+    /// `err:XTDE3400`: an accumulator depends on itself.
+    Xtde3400,
+    /// `err:XTSE3008`: a use-package chain contains itself.
+    Xtse3008,
+    /// `err:XTSE1220`: xsl:key has both use and content or neither.
+    Xtse1220,
+    /// `err:XTSE0120`: text at the top level of a stylesheet.
+    Xtse0120,
+    /// `err:XTSE0170`: xsl:include is not at the top level.
+    Xtse0170,
+    /// `err:XTSE0190`: xsl:import is not at the top level.
+    Xtse0190,
+    /// `err:XTSE0110`: invalid version number.
+    Xtse0110,
+    /// `err:XTDE0160`: backwards compatible behavior is unavailable.
+    Xtde0160,
+    /// `err:XTSE0215`: an imported schema has both a location and
+    /// content.
+    Xtse0215,
+    /// `err:XTSE0270`: conflicting whitespace declarations.
+    Xtse0270,
+    /// `err:XTSE0350`: an unterminated value template.
+    Xtse0350,
+    /// `err:XTSE0690`: a call lacks a required parameter.
+    Xtse0690,
+    /// `err:XTTE0950`: copying a namespace-sensitive attribute alone.
+    Xtte0950,
+    /// `err:XTDE1030`: sort keys cannot be compared.
+    Xtde1030,
+    /// `err:XTTE1100`: composite grouping has no single grouping key.
+    Xtte1100,
+    /// `err:XTDE1150`: invalid regular expression in xsl:analyze-
+    /// string.
+    Xtde1150,
+    /// `err:XTSE1210`: unknown collation in xsl:key.
+    Xtse1210,
+    /// `err:XTSE1222`: keys with one name differ in collation or
+    /// composite.
+    Xtse1222,
+    /// `err:XTDE1280`: unknown decimal format name.
+    Xtde1280,
+    /// `err:XTSE1290`: conflicting decimal format values.
+    Xtse1290,
+    /// `err:XTSE1295`: a zero digit that is not a digit.
+    Xtse1295,
+    /// `err:XTSE1505`: both validation and type.
+    Xtse1505,
+    /// `err:XTTE1535`: a type annotation refers to a complex type.
+    Xtte1535,
+    /// `err:XTRE1620`: unsupported disabling of output escaping.
+    Xtre1620,
+    /// `err:XTSE3040`: an xsl:accept visibility is incompatible.
+    Xtse3040,
+    /// `err:XTSE3051`: xsl:accept names an overridden component.
+    Xtse3051,
+    /// `err:XTTE3090`: a required context item is absent.
+    Xtte3090,
+    /// `err:XTTE3180`: xsl:copy selects more than one item.
+    Xtte3180,
+    /// `err:XTSE3500`: invalid xsl:merge-source grouping.
+    Xtse3500,
+    /// `err:XTDE1340`: invalid date picture.
+    Xtde1340,
+    /// `err:XTSE3087`: two xsl:global-context-item declarations differ.
+    Xtse3087,
+    /// `err:XTSE4010`: invalid field names in xsl:record.
+    Xtse4010,
+    /// `err:XTSE4025`: an array or map member is misplaced.
+    Xtse4025,
+    /// `err:XTSE0130`: a top-level element without a namespace.
+    Xtse0130,
+    /// `err:XTSE0265`: conflicting input type annotations.
+    Xtse0265,
+    /// `err:XTDE0290`: a constructed QName has an unbound prefix.
+    Xtde0290,
+    /// `err:XTDE0610`: a required template parameter is missing.
+    Xtde0610,
+    /// `err:XTDE3175`: dynamic evaluation is disabled.
+    Xtde3175,
+    /// `err:XTSE0810`: two namespace aliases for one prefix.
+    Xtse0810,
+    /// `err:XTSE1017`: a sort key has stable after the first.
+    Xtse1017,
+    /// `err:XTDE1035`: unknown collation in a sort key.
+    Xtde1035,
+    /// `err:XTSE1060`: current-group used in a pattern.
+    Xtse1060,
+    /// `err:XTSE1070`: current-grouping-key used in a pattern.
+    Xtse1070,
+    /// `err:XTSE1090`: a collation without group-by or group-adjacent.
+    Xtse1090,
+    /// `err:XTTE1120`: a group-starting-with item is not a node.
+    Xtte1120,
+    /// `err:XTSE1130`: xsl:analyze-string has no matching children.
+    Xtse1130,
+    /// `err:XTDE1140`: invalid regular expression.
+    Xtde1140,
+    /// `err:XTDE1145`: invalid regular expression flags.
+    Xtde1145,
+    /// `err:XTDE1162`: no base URI for document().
+    Xtde1162,
+    /// `err:XTDE1370`: unparsed-entity-uri without a document.
+    Xtde1370,
+    /// `err:XTDE1380`: unparsed-entity-public-id without a document.
+    Xtde1380,
+    /// `err:XTDE1420`: an extension function's arguments cannot be
+    /// converted.
+    Xtde1420,
+    /// `err:XTDE1425`: an extension function is unavailable.
+    Xtde1425,
+    /// `err:XTTE1515`: lax validation failed.
+    Xtte1515,
+    /// `err:XTSE1560`: conflicting output parameter values.
+    Xtse1560,
+    /// `err:XTSE3000`: no package matches the name and version.
+    Xtse3000,
+    /// `err:XTSE3030`: two xsl:accept tokens conflict.
+    Xtse3030,
+    /// `err:XTSE3105`: a streaming mode with a typed pattern conflict.
+    Xtse3105,
+    /// `err:XTTE3110`: document validation in a typed mode failed.
+    Xtte3110,
+    /// `err:XTSE3130`: xsl:break is misplaced.
+    Xtse3130,
+    /// `err:XTSE3155`: xsl:function with a streamable type and no
+    /// parameters.
+    Xtse3155,
+    /// `err:XTTE3210`: a merge input item is unordered or ungrouped.
+    Xtte3210,
+    /// `err:XTSE3280`: a map entry is misplaced.
+    Xtse3280,
+    /// `err:XTSE3470`: current-merge-group used in a pattern.
+    Xtse3470,
+    /// `err:XTSE3520`: xsl:iterate parameter without a default.
+    Xtse3520,
+    /// `err:XTDE3530`: unknown array member.
+    Xtde3530,
+    /// `err:XTSE3088`: `xsl:context-item` has `use="absent"` and an
+    /// `as` attribute.
+    Xtse3088,
+    /// `err:XTSE4015`: a record field is declared twice.
+    Xtse4015,
+    /// `err:XTDE0047`: invalid initial mode parameters.
+    Xtde0047,
+    /// `err:XTSE0125`: invalid default collation.
+    Xtse0125,
+    /// `err:XTSE0370`: an unmatched brace in a value template.
+    Xtse0370,
+    /// `err:XTSE0730`: a streamable attribute set uses another that is
+    /// not.
+    Xtse0730,
+    /// `err:XTSE1015`: a sort key has both select and content.
+    Xtse1015,
+    /// `err:XTDE1110`: unknown collation in xsl:for-each-group.
+    Xtde1110,
+    /// `err:XTRE1160`: a URI fragment identifier cannot be used.
+    Xtre1160,
+    /// `err:XTDE1160`: invalid URI fragment identifier.
+    Xtde1160,
+    /// `err:XTDE1428`: unknown type name.
+    Xtde1428,
+    /// `err:XTSE1430`: unbound extension namespace prefix.
+    Xtse1430,
+    /// `err:XTDE1495`: a result document URI was already read.
+    Xtde1495,
+    /// `err:XTDE1500`: a document was written before it was read.
+    Xtde1500,
+    /// `err:XTSE1530`: an attribute has a complex type.
+    Xtse1530,
+    /// `err:XTSE1570`: unknown output method.
+    Xtse1570,
+    /// `err:XTRE1630`: output escaping cannot be disabled here.
+    Xtre1630,
+    /// `err:XTDE1665`: a node has an unsupported type annotation.
+    Xtde1665,
+    /// `err:XTSE3055`: an overridden component is declared twice.
+    Xtse3055,
+    /// `err:XTSE3140`: xsl:try has both select and content.
+    Xtse3140,
+    /// `err:XTSE3150`: xsl:catch has both select and content.
+    Xtse3150,
+    /// `err:XTTE3170`: the namespace context of xsl:evaluate is not one
+    /// node.
+    Xtte3170,
+    /// `err:XTSE3460`: xsl:apply-imports inside xsl:override.
+    Xtse3460,
+    /// `err:XTSE0085`: reserved namespace for an extension.
+    Xtse0085,
+    /// `err:XQST0052`: unknown simple type.
+    Xqst0052,
+    /// `err:XTSE4030`: a type alias is declared twice.
+    Xtse4030,
+    /// `err:XTDE4060`: no template rule accepts a mode's result.
+    Xtde4060,
+    /// `err:XTTE4060`: a mode's result has the wrong type.
+    Xtte4060,
+    /// `err:XTTE3165`: the xsl:evaluate context item is not one item.
+    Xtte3165,
+    /// `err:XTSE4040`: a type alias refers to itself.
+    Xtse4040,
+    /// `err:XTSE3355`: `capture="yes"` on an accumulator rule whose
+    /// phase is not `end`.
+    Xtse3355,
+    /// `err:XTSE0800`: a reserved namespace used as an extension.
+    Xtse0800,
+    /// `err:XTDE3245`: xsl:next-iteration names an unknown parameter.
+    Xtde3245,
+    /// `err:XQST0059`: a schema or module cannot be found.
+    Xqst0059,
+    /// `err:XTRE0270`: conflicting whitespace declarations.
+    Xtre0270,
+    /// `err:XTDE3350`: an accumulator is applied to an attribute.
+    Xtde3350,
+    /// `err:XTSE3089`: the global context item has a wrong use.
+    Xtse3089,
+    /// `err:XTDE3086`: the global context item is absent.
+    Xtde3086,
+    /// `err:XTSE3022`: xsl:expose matches a component more than once.
+    Xtse3022,
+    /// `err:XTSE4005`: an `xsl:mode` with template rules has no name.
+    Xtse4005,
+    /// `err:XTSE4020`: a record constructor has an unknown field.
+    Xtse4020,
+    /// `err:XTSE4045`: an item type is undefined.
+    Xtse4045,
+    /// `err:XTSE0813`: conflicting alias namespace.
+    Xtse0813,
+    /// `err:XTSE3032`: xsl:accept hides a needed component.
+    Xtse3032,
+    /// `err:XTSE3004`: a package is declared twice.
+    Xtse3004,
+    /// `err:FOQM0006`: no suitable XQuery processor.
+    Foqm0006,
+    /// `err:FODC0007`: invalid base URI for parsing.
+    Fodc0007,
+    /// `err:FODC0016`: invalid document option.
+    Fodc0016,
+    /// `err:FODC0013`: a DTD is required.
+    Fodc0013,
+    /// `err:XTSE3300`: accumulator rules conflict.
+    Xtse3300,
+    /// `err:FODC0004`: invalid collection URI.
+    Fodc0004,
     /// `err:XTSE1580`: duplicate character map.
     Xtse1580,
     /// `err:XTSE1590`: unknown character map.
@@ -455,8 +816,6 @@ pub enum ErrorCode {
     Xqst0048,
     /// `err:XQST0049`: two variables have one name.
     Xqst0049,
-    /// `err:XQST0052`: a cast target that is no simple type.
-    Xqst0052,
     /// `err:XQST0054`: a variable depends on itself (static).
     Xqst0054,
     /// `err:XQST0055`: more than one copy-namespaces declaration.
@@ -465,8 +824,6 @@ pub enum ErrorCode {
     Xqst0057,
     /// `err:XQST0058`: two schema imports have one target namespace.
     Xqst0058,
-    /// `err:XQST0059`: a module or schema that cannot be found.
-    Xqst0059,
     /// `err:XQST0060`: a function declared in no namespace.
     Xqst0060,
     /// `err:XQST0065`: more than one ordering mode declaration.
@@ -575,8 +932,6 @@ pub enum ErrorCode {
     Xqty0105,
     /// `err:XPDY0130`: an implementation limit was reached.
     Xpdy0130,
-    /// `err:FODC0004`: an invalid collection URI.
-    Fodc0004,
     /// `err:FOQM0001`: `fn:load-xquery-module` got an empty module URI.
     Foqm0001,
     /// `err:FOQM0002`: `fn:load-xquery-module` found no module.
@@ -585,8 +940,6 @@ pub enum ErrorCode {
     Foqm0003,
     /// `err:FOQM0005`: a value of the wrong type for a loaded module.
     Foqm0005,
-    /// `err:FOQM0006`: no XQuery processor for the requested version.
-    Foqm0006,
     /// Runtime recursion, sequence length, or output node limit hit.
     LimitExceeded,
     /// An error returned by [`exi`].
@@ -769,6 +1122,15 @@ impl ErrorCode {
             "XPDY0050" => ErrorCode::Xpdy0050,
             "XTSE0010" => ErrorCode::Xtse0010,
             "XTSE0020" => ErrorCode::Xtse0020,
+            "XTDE0565" => ErrorCode::Xtde0565,
+            "XTSE4055" => ErrorCode::Xtse4055,
+            "XTSE4050" => ErrorCode::Xtse4050,
+            "XPDY0157" => ErrorCode::Xpdy0157,
+            "XTSE3075" => ErrorCode::Xtse3075,
+            "XTSE3012" => ErrorCode::Xtse3012,
+            "XTSE3005" => ErrorCode::Xtse3005,
+            "XTSE3003" => ErrorCode::Xtse3003,
+            "XTSE3002" => ErrorCode::Xtse3002,
             "XTSE0090" => ErrorCode::Xtse0090,
             "XTSE1300" => ErrorCode::Xtse1300,
             "XTSE1040" => ErrorCode::Xtse1040,
@@ -805,6 +1167,163 @@ impl ErrorCode {
             "XTTE0780" => ErrorCode::Xtte0780,
             "XTTE0790" => ErrorCode::Xtte0790,
             "XTTE3375" => ErrorCode::Xtte3375,
+            "XTSE3430" => ErrorCode::Xtse3430,
+            "XTTE1510" => ErrorCode::Xtte1510,
+            "XTTE1540" => ErrorCode::Xtte1540,
+            "XTDE3052" => ErrorCode::Xtde3052,
+            "XTTE1512" => ErrorCode::Xtte1512,
+            "XTDE1350" => ErrorCode::Xtde1350,
+            "XTSE3050" => ErrorCode::Xtse3050,
+            "XTRE0540" => ErrorCode::Xtre0540,
+            "XTDE0041" => ErrorCode::Xtde0041,
+            "XTDE0045" => ErrorCode::Xtde0045,
+            "XTDE1310" => ErrorCode::Xtde1310,
+            "XTSE3010" => ErrorCode::Xtse3010,
+            "XTDE3160" => ErrorCode::Xtde3160,
+            "XTTE1555" => ErrorCode::Xtte1555,
+            "XTSE3070" => ErrorCode::Xtse3070,
+            "XTTE1550" => ErrorCode::Xtte1550,
+            "XTSE3020" => ErrorCode::Xtse3020,
+            "XTDE3362" => ErrorCode::Xtde3362,
+            "XTSE3025" => ErrorCode::Xtse3025,
+            "XTDE0044" => ErrorCode::Xtde0044,
+            "XTSE0220" => ErrorCode::Xtse0220,
+            "XTSE3060" => ErrorCode::Xtse3060,
+            "XTSE3080" => ErrorCode::Xtse3080,
+            "XTSE0710" => ErrorCode::Xtse0710,
+            "XTTE1545" => ErrorCode::Xtte1545,
+            "XTRE1495" => ErrorCode::Xtre1495,
+            "XTDE1460" => ErrorCode::Xtde1460,
+            "XTTE0520" => ErrorCode::Xtte0520,
+            "XTSE0630" => ErrorCode::Xtse0630,
+            "XTSE0720" => ErrorCode::Xtse0720,
+            "XTTE0945" => ErrorCode::Xtte0945,
+            "XTDE1450" => ErrorCode::Xtde1450,
+            "XTSE1520" => ErrorCode::Xtse1520,
+            "XTTE2230" => ErrorCode::Xtte2230,
+            "XTSE3058" => ErrorCode::Xtse3058,
+            "XTSE3185" => ErrorCode::Xtse3185,
+            "XTSE3440" => ErrorCode::Xtse3440,
+            "XTSE3450" => ErrorCode::Xtse3450,
+            "XTMM9001" => ErrorCode::Xtmm9001,
+            "XTDE0060" => ErrorCode::Xtde0060,
+            "XTSE0650" => ErrorCode::Xtse0650,
+            "XTSE0680" => ErrorCode::Xtse0680,
+            "XTDE1360" => ErrorCode::Xtde1360,
+            "XTTE3100" => ErrorCode::Xtte3100,
+            "XTDE3400" => ErrorCode::Xtde3400,
+            "XTSE3008" => ErrorCode::Xtse3008,
+            "XTSE1220" => ErrorCode::Xtse1220,
+            "XTSE0120" => ErrorCode::Xtse0120,
+            "XTSE0170" => ErrorCode::Xtse0170,
+            "XTSE0190" => ErrorCode::Xtse0190,
+            "XTSE0110" => ErrorCode::Xtse0110,
+            "XTDE0160" => ErrorCode::Xtde0160,
+            "XTSE0215" => ErrorCode::Xtse0215,
+            "XTSE0270" => ErrorCode::Xtse0270,
+            "XTSE0350" => ErrorCode::Xtse0350,
+            "XTSE0690" => ErrorCode::Xtse0690,
+            "XTTE0950" => ErrorCode::Xtte0950,
+            "XTDE1030" => ErrorCode::Xtde1030,
+            "XTTE1100" => ErrorCode::Xtte1100,
+            "XTDE1150" => ErrorCode::Xtde1150,
+            "XTSE1210" => ErrorCode::Xtse1210,
+            "XTSE1222" => ErrorCode::Xtse1222,
+            "XTDE1280" => ErrorCode::Xtde1280,
+            "XTSE1290" => ErrorCode::Xtse1290,
+            "XTSE1295" => ErrorCode::Xtse1295,
+            "XTSE1505" => ErrorCode::Xtse1505,
+            "XTTE1535" => ErrorCode::Xtte1535,
+            "XTRE1620" => ErrorCode::Xtre1620,
+            "XTSE3040" => ErrorCode::Xtse3040,
+            "XTSE3051" => ErrorCode::Xtse3051,
+            "XTTE3090" => ErrorCode::Xtte3090,
+            "XTTE3180" => ErrorCode::Xtte3180,
+            "XTSE3500" => ErrorCode::Xtse3500,
+            "XTDE1340" => ErrorCode::Xtde1340,
+            "XTSE3087" => ErrorCode::Xtse3087,
+            "XTSE4010" => ErrorCode::Xtse4010,
+            "XTSE4025" => ErrorCode::Xtse4025,
+            "XTSE0130" => ErrorCode::Xtse0130,
+            "XTSE0265" => ErrorCode::Xtse0265,
+            "XTDE0290" => ErrorCode::Xtde0290,
+            "XTDE0610" => ErrorCode::Xtde0610,
+            "XTDE3175" => ErrorCode::Xtde3175,
+            "XTSE0810" => ErrorCode::Xtse0810,
+            "XTSE1017" => ErrorCode::Xtse1017,
+            "XTDE1035" => ErrorCode::Xtde1035,
+            "XTSE1060" => ErrorCode::Xtse1060,
+            "XTSE1070" => ErrorCode::Xtse1070,
+            "XTSE1090" => ErrorCode::Xtse1090,
+            "XTTE1120" => ErrorCode::Xtte1120,
+            "XTSE1130" => ErrorCode::Xtse1130,
+            "XTDE1140" => ErrorCode::Xtde1140,
+            "XTDE1145" => ErrorCode::Xtde1145,
+            "XTDE1162" => ErrorCode::Xtde1162,
+            "XTDE1370" => ErrorCode::Xtde1370,
+            "XTDE1380" => ErrorCode::Xtde1380,
+            "XTDE1420" => ErrorCode::Xtde1420,
+            "XTDE1425" => ErrorCode::Xtde1425,
+            "XTTE1515" => ErrorCode::Xtte1515,
+            "XTSE1560" => ErrorCode::Xtse1560,
+            "XTSE3000" => ErrorCode::Xtse3000,
+            "XTSE3030" => ErrorCode::Xtse3030,
+            "XTSE3105" => ErrorCode::Xtse3105,
+            "XTTE3110" => ErrorCode::Xtte3110,
+            "XTSE3130" => ErrorCode::Xtse3130,
+            "XTSE3155" => ErrorCode::Xtse3155,
+            "XTTE3210" => ErrorCode::Xtte3210,
+            "XTSE3280" => ErrorCode::Xtse3280,
+            "XTSE3470" => ErrorCode::Xtse3470,
+            "XTSE3520" => ErrorCode::Xtse3520,
+            "XTDE3530" => ErrorCode::Xtde3530,
+            "XTSE3088" => ErrorCode::Xtse3088,
+            "XTSE4015" => ErrorCode::Xtse4015,
+            "XTDE0047" => ErrorCode::Xtde0047,
+            "XTSE0125" => ErrorCode::Xtse0125,
+            "XTSE0370" => ErrorCode::Xtse0370,
+            "XTSE0730" => ErrorCode::Xtse0730,
+            "XTSE1015" => ErrorCode::Xtse1015,
+            "XTDE1110" => ErrorCode::Xtde1110,
+            "XTRE1160" => ErrorCode::Xtre1160,
+            "XTDE1160" => ErrorCode::Xtde1160,
+            "XTDE1428" => ErrorCode::Xtde1428,
+            "XTSE1430" => ErrorCode::Xtse1430,
+            "XTDE1495" => ErrorCode::Xtde1495,
+            "XTDE1500" => ErrorCode::Xtde1500,
+            "XTSE1530" => ErrorCode::Xtse1530,
+            "XTSE1570" => ErrorCode::Xtse1570,
+            "XTRE1630" => ErrorCode::Xtre1630,
+            "XTDE1665" => ErrorCode::Xtde1665,
+            "XTSE3055" => ErrorCode::Xtse3055,
+            "XTSE3140" => ErrorCode::Xtse3140,
+            "XTSE3150" => ErrorCode::Xtse3150,
+            "XTTE3170" => ErrorCode::Xtte3170,
+            "XTSE3460" => ErrorCode::Xtse3460,
+            "XTSE0085" => ErrorCode::Xtse0085,
+            "XTSE4030" => ErrorCode::Xtse4030,
+            "XTDE4060" => ErrorCode::Xtde4060,
+            "XTTE4060" => ErrorCode::Xtte4060,
+            "XTTE3165" => ErrorCode::Xtte3165,
+            "XTSE4040" => ErrorCode::Xtse4040,
+            "XTSE3355" => ErrorCode::Xtse3355,
+            "XTSE0800" => ErrorCode::Xtse0800,
+            "XTDE3245" => ErrorCode::Xtde3245,
+            "XTRE0270" => ErrorCode::Xtre0270,
+            "XTDE3350" => ErrorCode::Xtde3350,
+            "XTSE3089" => ErrorCode::Xtse3089,
+            "XTDE3086" => ErrorCode::Xtde3086,
+            "XTSE3022" => ErrorCode::Xtse3022,
+            "XTSE4005" => ErrorCode::Xtse4005,
+            "XTSE4020" => ErrorCode::Xtse4020,
+            "XTSE4045" => ErrorCode::Xtse4045,
+            "XTSE0813" => ErrorCode::Xtse0813,
+            "XTSE3032" => ErrorCode::Xtse3032,
+            "XTSE3004" => ErrorCode::Xtse3004,
+            "FODC0007" => ErrorCode::Fodc0007,
+            "FODC0016" => ErrorCode::Fodc0016,
+            "FODC0013" => ErrorCode::Fodc0013,
+            "XTSE3300" => ErrorCode::Xtse3300,
             "XTSE1580" => ErrorCode::Xtse1580,
             "XTSE1590" => ErrorCode::Xtse1590,
             "XTSE1600" => ErrorCode::Xtse1600,
@@ -1048,6 +1567,15 @@ impl ErrorCode {
             ErrorCode::Xpdy0050 => "XPDY0050",
             ErrorCode::Xtse0010 => "XTSE0010",
             ErrorCode::Xtse0020 => "XTSE0020",
+            ErrorCode::Xtde0565 => "XTDE0565",
+            ErrorCode::Xtse4055 => "XTSE4055",
+            ErrorCode::Xtse4050 => "XTSE4050",
+            ErrorCode::Xpdy0157 => "XPDY0157",
+            ErrorCode::Xtse3075 => "XTSE3075",
+            ErrorCode::Xtse3012 => "XTSE3012",
+            ErrorCode::Xtse3005 => "XTSE3005",
+            ErrorCode::Xtse3003 => "XTSE3003",
+            ErrorCode::Xtse3002 => "XTSE3002",
             ErrorCode::Xtse0090 => "XTSE0090",
             ErrorCode::Xtse1300 => "XTSE1300",
             ErrorCode::Xtse1040 => "XTSE1040",
@@ -1084,6 +1612,163 @@ impl ErrorCode {
             ErrorCode::Xtte0780 => "XTTE0780",
             ErrorCode::Xtte0790 => "XTTE0790",
             ErrorCode::Xtte3375 => "XTTE3375",
+            ErrorCode::Xtse3430 => "XTSE3430",
+            ErrorCode::Xtte1510 => "XTTE1510",
+            ErrorCode::Xtte1540 => "XTTE1540",
+            ErrorCode::Xtde3052 => "XTDE3052",
+            ErrorCode::Xtte1512 => "XTTE1512",
+            ErrorCode::Xtde1350 => "XTDE1350",
+            ErrorCode::Xtse3050 => "XTSE3050",
+            ErrorCode::Xtre0540 => "XTRE0540",
+            ErrorCode::Xtde0041 => "XTDE0041",
+            ErrorCode::Xtde0045 => "XTDE0045",
+            ErrorCode::Xtde1310 => "XTDE1310",
+            ErrorCode::Xtse3010 => "XTSE3010",
+            ErrorCode::Xtde3160 => "XTDE3160",
+            ErrorCode::Xtte1555 => "XTTE1555",
+            ErrorCode::Xtse3070 => "XTSE3070",
+            ErrorCode::Xtte1550 => "XTTE1550",
+            ErrorCode::Xtse3020 => "XTSE3020",
+            ErrorCode::Xtde3362 => "XTDE3362",
+            ErrorCode::Xtse3025 => "XTSE3025",
+            ErrorCode::Xtde0044 => "XTDE0044",
+            ErrorCode::Xtse0220 => "XTSE0220",
+            ErrorCode::Xtse3060 => "XTSE3060",
+            ErrorCode::Xtse3080 => "XTSE3080",
+            ErrorCode::Xtse0710 => "XTSE0710",
+            ErrorCode::Xtte1545 => "XTTE1545",
+            ErrorCode::Xtre1495 => "XTRE1495",
+            ErrorCode::Xtde1460 => "XTDE1460",
+            ErrorCode::Xtte0520 => "XTTE0520",
+            ErrorCode::Xtse0630 => "XTSE0630",
+            ErrorCode::Xtse0720 => "XTSE0720",
+            ErrorCode::Xtte0945 => "XTTE0945",
+            ErrorCode::Xtde1450 => "XTDE1450",
+            ErrorCode::Xtse1520 => "XTSE1520",
+            ErrorCode::Xtte2230 => "XTTE2230",
+            ErrorCode::Xtse3058 => "XTSE3058",
+            ErrorCode::Xtse3185 => "XTSE3185",
+            ErrorCode::Xtse3440 => "XTSE3440",
+            ErrorCode::Xtse3450 => "XTSE3450",
+            ErrorCode::Xtmm9001 => "XTMM9001",
+            ErrorCode::Xtde0060 => "XTDE0060",
+            ErrorCode::Xtse0650 => "XTSE0650",
+            ErrorCode::Xtse0680 => "XTSE0680",
+            ErrorCode::Xtde1360 => "XTDE1360",
+            ErrorCode::Xtte3100 => "XTTE3100",
+            ErrorCode::Xtde3400 => "XTDE3400",
+            ErrorCode::Xtse3008 => "XTSE3008",
+            ErrorCode::Xtse1220 => "XTSE1220",
+            ErrorCode::Xtse0120 => "XTSE0120",
+            ErrorCode::Xtse0170 => "XTSE0170",
+            ErrorCode::Xtse0190 => "XTSE0190",
+            ErrorCode::Xtse0110 => "XTSE0110",
+            ErrorCode::Xtde0160 => "XTDE0160",
+            ErrorCode::Xtse0215 => "XTSE0215",
+            ErrorCode::Xtse0270 => "XTSE0270",
+            ErrorCode::Xtse0350 => "XTSE0350",
+            ErrorCode::Xtse0690 => "XTSE0690",
+            ErrorCode::Xtte0950 => "XTTE0950",
+            ErrorCode::Xtde1030 => "XTDE1030",
+            ErrorCode::Xtte1100 => "XTTE1100",
+            ErrorCode::Xtde1150 => "XTDE1150",
+            ErrorCode::Xtse1210 => "XTSE1210",
+            ErrorCode::Xtse1222 => "XTSE1222",
+            ErrorCode::Xtde1280 => "XTDE1280",
+            ErrorCode::Xtse1290 => "XTSE1290",
+            ErrorCode::Xtse1295 => "XTSE1295",
+            ErrorCode::Xtse1505 => "XTSE1505",
+            ErrorCode::Xtte1535 => "XTTE1535",
+            ErrorCode::Xtre1620 => "XTRE1620",
+            ErrorCode::Xtse3040 => "XTSE3040",
+            ErrorCode::Xtse3051 => "XTSE3051",
+            ErrorCode::Xtte3090 => "XTTE3090",
+            ErrorCode::Xtte3180 => "XTTE3180",
+            ErrorCode::Xtse3500 => "XTSE3500",
+            ErrorCode::Xtde1340 => "XTDE1340",
+            ErrorCode::Xtse3087 => "XTSE3087",
+            ErrorCode::Xtse4010 => "XTSE4010",
+            ErrorCode::Xtse4025 => "XTSE4025",
+            ErrorCode::Xtse0130 => "XTSE0130",
+            ErrorCode::Xtse0265 => "XTSE0265",
+            ErrorCode::Xtde0290 => "XTDE0290",
+            ErrorCode::Xtde0610 => "XTDE0610",
+            ErrorCode::Xtde3175 => "XTDE3175",
+            ErrorCode::Xtse0810 => "XTSE0810",
+            ErrorCode::Xtse1017 => "XTSE1017",
+            ErrorCode::Xtde1035 => "XTDE1035",
+            ErrorCode::Xtse1060 => "XTSE1060",
+            ErrorCode::Xtse1070 => "XTSE1070",
+            ErrorCode::Xtse1090 => "XTSE1090",
+            ErrorCode::Xtte1120 => "XTTE1120",
+            ErrorCode::Xtse1130 => "XTSE1130",
+            ErrorCode::Xtde1140 => "XTDE1140",
+            ErrorCode::Xtde1145 => "XTDE1145",
+            ErrorCode::Xtde1162 => "XTDE1162",
+            ErrorCode::Xtde1370 => "XTDE1370",
+            ErrorCode::Xtde1380 => "XTDE1380",
+            ErrorCode::Xtde1420 => "XTDE1420",
+            ErrorCode::Xtde1425 => "XTDE1425",
+            ErrorCode::Xtte1515 => "XTTE1515",
+            ErrorCode::Xtse1560 => "XTSE1560",
+            ErrorCode::Xtse3000 => "XTSE3000",
+            ErrorCode::Xtse3030 => "XTSE3030",
+            ErrorCode::Xtse3105 => "XTSE3105",
+            ErrorCode::Xtte3110 => "XTTE3110",
+            ErrorCode::Xtse3130 => "XTSE3130",
+            ErrorCode::Xtse3155 => "XTSE3155",
+            ErrorCode::Xtte3210 => "XTTE3210",
+            ErrorCode::Xtse3280 => "XTSE3280",
+            ErrorCode::Xtse3470 => "XTSE3470",
+            ErrorCode::Xtse3520 => "XTSE3520",
+            ErrorCode::Xtde3530 => "XTDE3530",
+            ErrorCode::Xtse3088 => "XTSE3088",
+            ErrorCode::Xtse4015 => "XTSE4015",
+            ErrorCode::Xtde0047 => "XTDE0047",
+            ErrorCode::Xtse0125 => "XTSE0125",
+            ErrorCode::Xtse0370 => "XTSE0370",
+            ErrorCode::Xtse0730 => "XTSE0730",
+            ErrorCode::Xtse1015 => "XTSE1015",
+            ErrorCode::Xtde1110 => "XTDE1110",
+            ErrorCode::Xtre1160 => "XTRE1160",
+            ErrorCode::Xtde1160 => "XTDE1160",
+            ErrorCode::Xtde1428 => "XTDE1428",
+            ErrorCode::Xtse1430 => "XTSE1430",
+            ErrorCode::Xtde1495 => "XTDE1495",
+            ErrorCode::Xtde1500 => "XTDE1500",
+            ErrorCode::Xtse1530 => "XTSE1530",
+            ErrorCode::Xtse1570 => "XTSE1570",
+            ErrorCode::Xtre1630 => "XTRE1630",
+            ErrorCode::Xtde1665 => "XTDE1665",
+            ErrorCode::Xtse3055 => "XTSE3055",
+            ErrorCode::Xtse3140 => "XTSE3140",
+            ErrorCode::Xtse3150 => "XTSE3150",
+            ErrorCode::Xtte3170 => "XTTE3170",
+            ErrorCode::Xtse3460 => "XTSE3460",
+            ErrorCode::Xtse0085 => "XTSE0085",
+            ErrorCode::Xtse4030 => "XTSE4030",
+            ErrorCode::Xtde4060 => "XTDE4060",
+            ErrorCode::Xtte4060 => "XTTE4060",
+            ErrorCode::Xtte3165 => "XTTE3165",
+            ErrorCode::Xtse4040 => "XTSE4040",
+            ErrorCode::Xtse3355 => "XTSE3355",
+            ErrorCode::Xtse0800 => "XTSE0800",
+            ErrorCode::Xtde3245 => "XTDE3245",
+            ErrorCode::Xtre0270 => "XTRE0270",
+            ErrorCode::Xtde3350 => "XTDE3350",
+            ErrorCode::Xtse3089 => "XTSE3089",
+            ErrorCode::Xtde3086 => "XTDE3086",
+            ErrorCode::Xtse3022 => "XTSE3022",
+            ErrorCode::Xtse4005 => "XTSE4005",
+            ErrorCode::Xtse4020 => "XTSE4020",
+            ErrorCode::Xtse4045 => "XTSE4045",
+            ErrorCode::Xtse0813 => "XTSE0813",
+            ErrorCode::Xtse3032 => "XTSE3032",
+            ErrorCode::Xtse3004 => "XTSE3004",
+            ErrorCode::Fodc0007 => "FODC0007",
+            ErrorCode::Fodc0016 => "FODC0016",
+            ErrorCode::Fodc0013 => "FODC0013",
+            ErrorCode::Xtse3300 => "XTSE3300",
             ErrorCode::Xtse1580 => "XTSE1580",
             ErrorCode::Xtse1590 => "XTSE1590",
             ErrorCode::Xtse1600 => "XTSE1600",
@@ -1191,6 +1876,19 @@ impl Error {
     /// ```
     pub fn new(code: ErrorCode, detail: impl Into<Cow<'static, str>>) -> Self {
         Error { code, detail: detail.into(), name: None }
+    }
+
+    /// The error's code as a QName, for `err:code`.
+    #[cfg(any(feature = "xquery", feature = "xslt"))]
+    pub(crate) fn qname(&self) -> exi::OwnedName {
+        const ERR_NS: &str = "http://www.w3.org/2005/xqt-errors";
+        let name = self
+            .name
+            .as_deref()
+            .and_then(|n| n.strip_prefix("Q{")?.split_once('}'));
+        let (uri, local) = name.unwrap_or((ERR_NS, self.code.as_str()));
+        let name = exi::OwnedName::new(uri, local);
+        if uri == ERR_NS { name.with_prefix("err") } else { name }
     }
 
     /// Creates an error for the code `{uri}local`, as `fn:error` does.

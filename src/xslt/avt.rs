@@ -50,15 +50,15 @@ pub struct ValueTemplate {
 impl ValueTemplate {
     /// Parses an attribute or text value template string.
     ///
-    /// Returns [`ErrorCode::Xtse0340`] on an unclosed `{` or an
-    /// unescaped `}`.
+    /// An unclosed `{` is XTSE0350 and an unescaped `}` is XTSE0370.
+    /// Braces around nothing, or only a comment, give nothing.
     ///
     /// ```
     /// use exege::ErrorCode;
     /// use exege::xslt::ValueTemplate;
     /// assert!(ValueTemplate::parse("plain")?.is_literal());
-    /// assert_eq!(ValueTemplate::parse("{1 + 2").unwrap_err().code(), ErrorCode::Xtse0340);
-    /// assert_eq!(ValueTemplate::parse("}").unwrap_err().code(), ErrorCode::Xtse0340);
+    /// assert_eq!(ValueTemplate::parse("{1 + 2").unwrap_err().code(), ErrorCode::Xtse0350);
+    /// assert_eq!(ValueTemplate::parse("}").unwrap_err().code(), ErrorCode::Xtse0370);
     /// # Ok::<(), exege::Error>(())
     /// ```
     pub fn parse(input: &str) -> Result<Self> {
@@ -83,7 +83,11 @@ impl ValueTemplate {
                     let expr_start = i + 1;
                     let expr_end = find_expr_end(input, expr_start)?;
                     let expr_src = &input[expr_start..expr_end];
-                    parts.push(TemplatePart::Expr(parse(expr_src)?));
+                    if !crate::xslt::pattern::skip_comments(expr_src)
+                        .is_empty()
+                    {
+                        parts.push(TemplatePart::Expr(parse(expr_src)?));
+                    }
                     i = expr_end + 1;
                 }
                 b'}' => {
@@ -92,7 +96,7 @@ impl ValueTemplate {
                         i += 2;
                     } else {
                         return Err(Error::new(
-                            ErrorCode::Xtse0340,
+                            ErrorCode::Xtse0370,
                             format!("unmatched '}}' at byte {i}"),
                         ));
                     }
@@ -108,6 +112,14 @@ impl ValueTemplate {
             parts.push(TemplatePart::Literal(lit.into_boxed_str()));
         }
         Ok(ValueTemplate { parts })
+    }
+
+    /// The expressions of the template.
+    pub(crate) fn exprs(&self) -> impl Iterator<Item = &Expr> {
+        self.parts.iter().filter_map(|p| match p {
+            TemplatePart::Expr(e) => Some(e),
+            TemplatePart::Literal(_) => None,
+        })
     }
 
     /// Tests whether this template has no interpolated expressions.
@@ -160,11 +172,16 @@ impl ValueTemplate {
                         Some(h) => expr.evaluate_with_host(ctx, h)?,
                         None => expr.evaluate(ctx)?,
                     };
-                    for (idx, item) in seq.iter().enumerate() {
+                    let atoms = ctx
+                        .docs()
+                        .atomize_sequence(&seq, ctx.atomization())?;
+                    let compat = ctx.static_context().is_compat();
+                    let count = if compat { 1 } else { atoms.len() };
+                    for (idx, atom) in atoms.iter().take(count).enumerate() {
                         if idx > 0 {
                             out.push(' ');
                         }
-                        out.push_str(&ctx.item_string(item)?);
+                        out.push_str(&atom.to_xpath_string());
                     }
                 }
             }
@@ -233,7 +250,7 @@ fn find_expr_end(input: &str, start: usize) -> Result<usize> {
         }
     }
     Err(Error::new(
-        ErrorCode::Xtse0340,
+        ErrorCode::Xtse0350,
         format!("unclosed '{{' at byte {}", start.saturating_sub(1)),
     ))
 }
