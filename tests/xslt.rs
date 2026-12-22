@@ -1547,3 +1547,26 @@ fn declared_sequence_types() {
         );
     }
 }
+
+#[test]
+fn key_lookups_merge_typed_and_repeated_values() {
+    let strings = pool();
+    let src = Document::parse_xml(
+        &strings,
+        b"<r><x id='b'>B</x><x id='a'>A</x><x id='b'>C</x><n>N</n></r>",
+    )
+    .unwrap();
+    let style = Document::parse_xml(&strings, br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns:xs="http://www.w3.org/2001/XMLSchema" exclude-result-prefixes="xs">
+      <xsl:key name="k" match="x" use="@id"/>
+      <xsl:key name="k" match="n" use="2"/>
+      <xsl:template match="/">
+        <out>
+          <xsl:value-of select="key('k', ('a', xs:anyURI('b'), 'a', 2.0))" separator=""/>
+          <xsl:text>|</xsl:text>
+          <xsl:value-of select="key('k', ('missing', 'b', 'b', '2'))" separator=""/>
+        </out>
+      </xsl:template>
+    </xsl:stylesheet>"#).unwrap();
+    let out = Stylesheet::compile(&style).unwrap().transform(&src).unwrap();
+    assert_eq!(out.to_xml().unwrap(), "<out>BACN|BC</out>");
+}

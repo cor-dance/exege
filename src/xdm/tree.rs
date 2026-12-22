@@ -437,39 +437,63 @@ impl<'d, 'g> TreeView<'d, 'g> {
     /// # Ok::<(), exi::Error>(())
     /// ```
     pub fn children(&self, id: NodeId) -> Vec<NodeId> {
-        if !matches!(self.doc.kind(id), NodeKind::Document | NodeKind::Element)
-        {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        let mut in_text_run = false;
-        let mut run_canon: Option<NodeId> = None;
-        for child in self.doc.children(self.child_container(id)) {
-            match self.doc.kind(child) {
-                NodeKind::Text => {
-                    if !in_text_run {
-                        in_text_run = true;
-                        run_canon = None;
+        self.walk(id, false).collect()
+    }
+
+    // Walk the DOM links without a stack. A fragment's hidden
+    // container is the physical boundary of the walk.
+    pub(crate) fn walk(
+        &self,
+        id: NodeId,
+        deep: bool,
+    ) -> impl Iterator<Item = NodeId> + '_ {
+        let doc = self.doc;
+        let root = self.child_container(id);
+        let mut next = match doc.kind(root) {
+            NodeKind::Document | NodeKind::Element => doc.first_child(root),
+            _ => None,
+        };
+        let mut emitted_text = false;
+        core::iter::from_fn(move || {
+            loop {
+                let node = next?;
+                let kind = doc.kind(node);
+                next = if deep && kind == NodeKind::Element {
+                    doc.first_child(node)
+                } else {
+                    None
+                };
+                let mut cursor = node;
+                while next.is_none() {
+                    next = doc.next_sibling(cursor);
+                    if next.is_some() || !deep {
+                        break;
                     }
-                    if run_canon.is_none() && !self.node_is_empty_text(child) {
-                        run_canon = Some(child);
-                        out.push(child);
+                    let Some(parent) = doc.parent(cursor) else { break };
+                    if parent == root {
+                        break;
                     }
+                    cursor = parent;
                 }
-                NodeKind::Element
-                | NodeKind::Comment
-                | NodeKind::ProcessingInstruction => {
-                    in_text_run = false;
-                    run_canon = None;
-                    out.push(child);
-                }
-                _ => {
-                    in_text_run = false;
-                    run_canon = None;
+                let visible = match kind {
+                    NodeKind::Text => {
+                        !emitted_text && !self.node_is_empty_text(node)
+                    }
+                    NodeKind::Element
+                    | NodeKind::Comment
+                    | NodeKind::ProcessingInstruction => true,
+                    _ => false,
+                };
+                // Ascending crosses an element boundary, ending a text
+                // run.
+                emitted_text = cursor == node
+                    && kind == NodeKind::Text
+                    && (visible || emitted_text);
+                if visible {
+                    return Some(node);
                 }
             }
-        }
-        out
+        })
     }
 
     /// Returns the attribute nodes of an element node.
@@ -850,25 +874,29 @@ impl<'d, 'g> TreeView<'d, 'g> {
                 return self.sibling_order(parent, a, b);
             }
         }
-        let mut path_a = self.ancestor_chain(a);
-        let mut path_b = self.ancestor_chain(b);
-        path_a.reverse();
-        path_b.reverse();
-        let common = path_a
-            .iter()
-            .zip(path_b.iter())
-            .take_while(|(x, y)| x == y)
-            .count();
-        if common == 0 {
-            return path_a[0].cmp(&path_b[0]);
+        // Align the two depths and climb to the branches below
+        // their common ancestor. Detached roots retain NodeId order.
+        let depth_a = self.ancestor_iter(a).count();
+        let depth_b = self.ancestor_iter(b).count();
+        let (mut left, mut right) = (a, b);
+        for _ in depth_b..depth_a {
+            left = self.parent(left).unwrap();
         }
-        if common == path_a.len() {
-            return Ordering::Less;
+        for _ in depth_a..depth_b {
+            right = self.parent(right).unwrap();
         }
-        if common == path_b.len() {
-            return Ordering::Greater;
+        if left == right {
+            return depth_a.cmp(&depth_b);
         }
-        self.sibling_order(path_a[common - 1], path_a[common], path_b[common])
+        while let (Some(pa), Some(pb)) =
+            (self.parent(left), self.parent(right))
+        {
+            if pa == pb {
+                return self.sibling_order(pa, left, right);
+            }
+            (left, right) = (pa, pb);
+        }
+        left.cmp(&right)
     }
 
     fn sibling_order(
@@ -969,14 +997,11 @@ impl<'d, 'g> TreeView<'d, 'g> {
         }
     }
 
-    fn ancestor_chain(&self, id: NodeId) -> Vec<NodeId> {
-        let mut chain = Vec::new();
-        let mut cur = Some(id);
-        while let Some(n) = cur {
-            chain.push(n);
-            cur = self.parent(n);
-        }
-        chain
+    pub(crate) fn ancestor_iter(
+        &self,
+        id: NodeId,
+    ) -> impl Iterator<Item = NodeId> + '_ {
+        core::iter::successors(self.parent(id), |&n| self.parent(n))
     }
 
     /// Returns the ancestors of `id`, nearest first.
@@ -995,13 +1020,7 @@ impl<'d, 'g> TreeView<'d, 'g> {
     /// # Ok::<(), exi::Error>(())
     /// ```
     pub fn ancestors(&self, id: NodeId) -> Vec<NodeId> {
-        let mut out = Vec::new();
-        let mut cur = self.parent(id);
-        while let Some(p) = cur {
-            out.push(p);
-            cur = self.parent(p);
-        }
-        out
+        self.ancestor_iter(id).collect()
     }
 
     /// Returns the descendants of `id` in document order.
@@ -1022,18 +1041,7 @@ impl<'d, 'g> TreeView<'d, 'g> {
     /// # Ok::<(), exi::Error>(())
     /// ```
     pub fn descendants(&self, id: NodeId) -> Vec<NodeId> {
-        let mut out = Vec::new();
-        self.collect_descendants(id, &mut out);
-        out
-    }
-
-    fn collect_descendants(&self, id: NodeId, out: &mut Vec<NodeId>) {
-        for child in self.children(id) {
-            out.push(child);
-            if self.doc.kind(child) == NodeKind::Element {
-                self.collect_descendants(child, out);
-            }
-        }
+        self.walk(id, true).collect()
     }
 
     /// Returns the following siblings of `id` in document order.
@@ -1058,18 +1066,90 @@ impl<'d, 'g> TreeView<'d, 'g> {
     /// # Ok::<(), exi::Error>(())
     /// ```
     pub fn following_siblings(&self, id: NodeId) -> Vec<NodeId> {
-        if self.doc.kind(id) == NodeKind::Attribute {
-            return Vec::new();
+        self.siblings(id, false).collect()
+    }
+
+    fn visible_from(
+        &self,
+        mut cursor: Option<NodeId>,
+        reverse: bool,
+    ) -> Option<NodeId> {
+        while let Some(id) = cursor {
+            let mut edge = id;
+            match self.doc.kind(id) {
+                NodeKind::Text => {
+                    if let Some(canon) = self.canonical_text(id) {
+                        return Some(canon);
+                    }
+                    let (first, last) = self.text_run_bounds(id);
+                    edge = if reverse { first } else { last };
+                }
+                NodeKind::Element
+                | NodeKind::ProcessingInstruction
+                | NodeKind::Comment => return Some(id),
+                _ => {}
+            }
+            cursor = if reverse {
+                self.doc.prev_sibling(edge)
+            } else {
+                self.doc.next_sibling(edge)
+            };
         }
-        let Some(parent) = self.parent(id) else {
-            return Vec::new();
+        None
+    }
+
+    fn adjacent(&self, id: NodeId, reverse: bool) -> Option<NodeId> {
+        let (first, last) = if self.doc.kind(id) == NodeKind::Text {
+            self.text_run_bounds(id)
+        } else {
+            (id, id)
         };
-        let target = self.canonical_text(id).unwrap_or(id);
-        let sibs = self.children(parent);
-        match sibs.iter().position(|&n| n == target) {
-            Some(pos) => sibs[pos + 1..].to_vec(),
-            None => Vec::new(),
+        if reverse {
+            self.visible_from(self.doc.prev_sibling(first), true)
+        } else {
+            self.visible_from(self.doc.next_sibling(last), false)
         }
+    }
+
+    pub(crate) fn siblings(
+        &self,
+        id: NodeId,
+        reverse: bool,
+    ) -> impl Iterator<Item = NodeId> + '_ {
+        let mut current = match self.doc.kind(id) {
+            NodeKind::Attribute
+            | NodeKind::Document
+            | NodeKind::Doctype
+            | NodeKind::EntityReference => None,
+            NodeKind::Text => self.canonical_text(id),
+            _ => Some(id),
+        }
+        .filter(|_| self.parent(id).is_some());
+        core::iter::from_fn(move || {
+            current = self.adjacent(current?, reverse);
+            current
+        })
+    }
+
+    // Preceding-axis proximity order starts at the deepest last child.
+    pub(crate) fn reverse_subtree(
+        &self,
+        root: NodeId,
+    ) -> impl Iterator<Item = NodeId> + '_ {
+        let last = move |mut n| {
+            while let Some(child) =
+                self.visible_from(self.doc.last_child(n), true)
+            {
+                n = child;
+            }
+            n
+        };
+        core::iter::successors(Some(last(root)), move |&id| {
+            if id == root {
+                return None;
+            }
+            self.adjacent(id, true).map(last).or_else(|| self.parent(id))
+        })
     }
 
     /// Returns the preceding siblings of `id` in document order.
@@ -1092,18 +1172,9 @@ impl<'d, 'g> TreeView<'d, 'g> {
     /// # Ok::<(), exi::Error>(())
     /// ```
     pub fn preceding_siblings(&self, id: NodeId) -> Vec<NodeId> {
-        if self.doc.kind(id) == NodeKind::Attribute {
-            return Vec::new();
-        }
-        let Some(parent) = self.parent(id) else {
-            return Vec::new();
-        };
-        let target = self.canonical_text(id).unwrap_or(id);
-        let sibs = self.children(parent);
-        match sibs.iter().position(|&n| n == target) {
-            Some(pos) => sibs[..pos].to_vec(),
-            None => Vec::new(),
-        }
+        let mut nodes: Vec<_> = self.siblings(id, true).collect();
+        nodes.reverse();
+        nodes
     }
 }
 

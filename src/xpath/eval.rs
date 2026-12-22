@@ -2624,57 +2624,38 @@ fn eval_step<'g>(
         }
         match_node_test(step.axis, &step.test, n, &view, sc)
     };
-    let candidates = match (step.axis, node, &step.test) {
-        (
-            axis @ (Axis::FollowingSibling | Axis::PrecedingSibling),
-            Node::Dom { id, .. },
-            NodeTest::Name(_),
-        ) => {
-            if view.parent(*id).is_none()
-                || view.kind(*id) == Some(XdmNodeKind::Attribute)
-            {
+    // Only a leading integer predicate selects a position before
+    // any other predicate can change the focus.
+    let (mut position, predicates) = match step.predicates.split_first() {
+        Some((Expr::Literal(Atomic::Integer(n)), tail)) => {
+            let Some(pos) = n.as_i64().and_then(|n| usize::try_from(n).ok())
+            else {
+                return Ok(Sequence::empty());
+            };
+            if pos == 0 {
                 return Ok(Sequence::empty());
             }
-            let doc = view.document();
-            let next = |&id: &NodeId| {
-                if axis == Axis::FollowingSibling {
-                    doc.next_element_sibling(id)
-                } else {
-                    doc.prev_element_sibling(id)
-                }
-            };
-            let limit = match step.predicates.first() {
-                Some(Expr::Literal(Atomic::Integer(n)))
-                    if n.as_i64() == Some(1) =>
-                {
-                    1
-                }
-                _ => usize::MAX,
-            };
-            core::iter::successors(next(id), next)
-                .map(|id| Node::dom(view.doc_id(), id))
-                .filter(matches)
-                .take(limit)
-                .collect()
+            (Some(pos), tail)
         }
-        _ => {
-            let mut candidates = axis_nodes(step.axis, node, &view);
-            candidates.retain(matches);
-            if step.axis.is_reverse() {
-                candidates.reverse();
-            }
-            candidates
-        }
+        _ => (None, step.predicates.as_slice()),
     };
-    let seq: Sequence = candidates.into_iter().map(Item::Node).collect();
-    let filtered = apply_predicates(
-        seq,
-        &step.predicates,
-        step.axis.is_reverse(),
-        ctx,
-        host,
-    )?;
-    if step.axis.is_reverse() {
+    let mut seq = Sequence::empty();
+    visit_axis(step.axis, node, &view, |candidate| {
+        if !matches(&candidate) {
+            return true;
+        }
+        if let Some(remaining) = &mut position {
+            *remaining -= 1;
+            if *remaining > 0 {
+                return true;
+            }
+        }
+        seq.push(Item::Node(candidate));
+        position.is_none()
+    });
+    let filtered =
+        apply_predicates(seq, predicates, step.axis.is_reverse(), ctx, host)?;
+    if step.axis.is_reverse() && filtered.len() > 1 {
         // Predicates preserve proximity order.
         let mut items: Vec<_> = filtered.into_iter().collect();
         items.reverse();
@@ -2715,95 +2696,72 @@ pub(crate) fn apply_predicates<'g>(
     Ok(seq)
 }
 
-fn axis_nodes(axis: Axis, node: &Node, view: &TreeView<'_, '_>) -> Vec<Node> {
-    let doc_id = view.doc_id();
-    let wrap = |ids: Vec<NodeId>| -> Vec<Node> {
-        ids.into_iter().map(|id| Node::dom(doc_id, id)).collect()
-    };
-    match (axis, node) {
-        (Axis::SelfAxis, n) => vec![n.clone()],
-        (Axis::Parent, Node::Dom { id, .. }) => view
-            .parent(*id)
-            .map(|p| vec![Node::dom(doc_id, p)])
-            .unwrap_or_default(),
-        // The holder of a constructed namespace node is not its parent.
-        (Axis::Parent | Axis::Ancestor, Node::Namespace(_))
-            if view.is_holder() =>
-        {
-            Vec::new()
+// Visit in proximity order. A false return stops the walk.
+fn visit_axis(
+    axis: Axis,
+    node: &Node,
+    view: &TreeView<'_, '_>,
+    mut visit: impl FnMut(Node) -> bool,
+) {
+    let doc = view.doc_id();
+    if matches!(
+        axis,
+        Axis::SelfAxis | Axis::AncestorOrSelf | Axis::DescendantOrSelf
+    ) && !visit(node.clone())
+    {
+        return;
+    }
+    let mut emit = |id| visit(Node::dom(doc, id));
+    if matches!(axis, Axis::Parent | Axis::Ancestor | Axis::AncestorOrSelf) {
+        let mut parent = match node {
+            Node::Dom { id, .. } => view.parent(*id),
+            Node::Namespace(ns) => (!view.is_holder()).then(|| ns.parent()),
+        };
+        while let Some(id) = parent {
+            if !emit(id) || axis == Axis::Parent {
+                break;
+            }
+            parent = view.parent(id);
         }
-        (Axis::Parent, Node::Namespace(ns)) => {
-            vec![Node::dom(doc_id, ns.parent())]
+        return;
+    }
+    let Node::Dom { id, .. } = *node else { return };
+    match axis {
+        Axis::Child | Axis::Descendant | Axis::DescendantOrSelf => {
+            view.walk(id, axis != Axis::Child).all(emit);
         }
-        (Axis::Ancestor, Node::Dom { id, .. }) => {
-            let mut ids = view.ancestors(*id);
-            ids.reverse();
-            wrap(ids)
+        Axis::Attribute => {
+            view.document().attributes(id).all(emit);
         }
-        (Axis::Ancestor, Node::Namespace(ns)) => {
-            let mut ids = view.ancestors(ns.parent());
-            ids.reverse();
-            ids.push(ns.parent());
-            wrap(ids)
-        }
-        (Axis::AncestorOrSelf, n) => {
-            let mut out = axis_nodes(Axis::Ancestor, n, view);
-            out.push(n.clone());
-            out
-        }
-        (Axis::Child, Node::Dom { id, .. }) => wrap(view.children(*id)),
-        (Axis::Descendant, Node::Dom { id, .. }) => {
-            wrap(view.descendants(*id))
-        }
-        (Axis::DescendantOrSelf, n) => {
-            let mut out = vec![n.clone()];
-            out.extend(axis_nodes(Axis::Descendant, n, view));
-            out
-        }
-        (Axis::Attribute, Node::Dom { id, .. }) => wrap(view.attributes(*id)),
-        (Axis::Namespace, Node::Dom { id, .. }) => view
-            .namespace_nodes(*id)
-            .into_iter()
-            .map(|ns| Node::Namespace(Box::new(ns)))
-            .collect(),
-        (Axis::FollowingSibling, Node::Dom { id, .. }) => {
-            wrap(view.following_siblings(*id))
-        }
-        (Axis::PrecedingSibling, Node::Dom { id, .. }) => {
-            wrap(view.preceding_siblings(*id))
-        }
-        (Axis::Following, Node::Dom { id, .. }) => {
-            let mut out = Vec::new();
-            let mut cur = Some(*id);
-            while let Some(n) = cur {
-                if view.kind(n) == Some(XdmNodeKind::Attribute) {
+        Axis::Namespace => {
+            for ns in view.namespace_nodes(id) {
+                if !visit(Node::Namespace(Box::new(ns))) {
                     break;
                 }
-                for sib in view.following_siblings(n) {
-                    out.push(sib);
-                    out.extend(view.descendants(sib));
-                }
-                cur = view.parent(n);
             }
-            wrap(out)
         }
-        (Axis::Preceding, Node::Dom { id, .. }) => {
-            let mut out = Vec::new();
-            let mut cur = Some(*id);
-            while let Some(n) = cur {
-                if view.kind(n) == Some(XdmNodeKind::Attribute) {
-                    break;
-                }
-                for sib in view.preceding_siblings(n) {
-                    out.push(sib);
-                    out.extend(view.descendants(sib));
-                }
-                cur = view.parent(n);
+        Axis::FollowingSibling | Axis::PrecedingSibling => {
+            view.siblings(id, axis.is_reverse()).all(emit);
+        }
+        Axis::Following | Axis::Preceding => {
+            if view.kind(id) == Some(XdmNodeKind::Attribute) {
+                return;
             }
-            out.sort_by(|a, b| view.compare_order(*a, *b));
-            wrap(out)
+            for ancestor in core::iter::once(id).chain(view.ancestor_iter(id))
+            {
+                for sib in view.siblings(ancestor, axis.is_reverse()) {
+                    let more = if axis == Axis::Preceding {
+                        view.reverse_subtree(sib).all(&mut emit)
+                    } else {
+                        emit(sib) && view.walk(sib, true).all(&mut emit)
+                    };
+                    if !more {
+                        return;
+                    }
+                }
+            }
         }
-        _ => Vec::new(),
+        _ => {}
     }
 }
 
