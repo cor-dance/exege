@@ -31,6 +31,7 @@
 //! is unescaped, even if the input escaped it, so equal strings
 //! compare equal when checking for duplicate keys.
 
+use crate::xdm::lexical::{is_ws, is_xml_char};
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
@@ -343,18 +344,6 @@ fn element(
         doc.append_child(el, t)?;
     }
     Ok(el)
-}
-
-/// True for characters an XML 1.0 document can hold.
-fn is_xml_char(c: u32) -> bool {
-    matches!(
-        c,
-        0x9 | 0xA
-            | 0xD
-            | 0x20..=0xD7FF
-            | 0xE000..=0xFFFD
-            | 0x10000..=0x10FFFF
-    )
 }
 
 /// True for the characters `escape` writes as escapes.
@@ -726,10 +715,6 @@ struct JsonWriter<'v, 'd, 'g> {
     out: String,
     indent: bool,
     depth: usize,
-}
-
-fn is_ws(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\n' | '\r')
 }
 
 impl JsonWriter<'_, '_, '_> {

@@ -192,25 +192,15 @@ fn qname<'g>(
         }
     };
     let bad = || error(ErrorCode::Xqdy0074, "invalid node name");
-    let text = text.trim_matches([' ', '\t', '\r', '\n']);
-    if let Some((uri, local)) =
-        text.strip_prefix("Q{").and_then(|t| t.split_once('}'))
+    let text = crate::xdm::lexical::trim_xml_ws(&text);
+    let resolved = n.scope.statics.eqname(text, default_ns).ok_or_else(bad)?;
+    if text.starts_with("Q{")
+        && resolved.uri().bytes().any(|b| b.is_ascii_whitespace())
     {
-        return if ncname(local) && !uri.contains('{') {
-            let uri: Vec<_> = uri.split_ascii_whitespace().collect();
-            Ok(OwnedName::new(&uri.join(" "), local))
-        } else {
-            Err(bad())
-        };
+        let uri = crate::xdm::lexical::normalize_space(resolved.uri());
+        return Ok(OwnedName::new(&uri, resolved.local_name()));
     }
-    match text.split_once(':') {
-        Some((p, local)) if ncname(p) && ncname(local) => {
-            let uri = n.scope.statics.namespace_uri(p).ok_or_else(bad)?;
-            Ok(OwnedName::new(uri, local).with_prefix(p))
-        }
-        None if ncname(text) => Ok(OwnedName::new(default_ns, text)),
-        _ => Err(bad()),
-    }
+    Ok(resolved.to_owned())
 }
 
 fn element_name<'g>(
@@ -262,7 +252,7 @@ fn attribute_value(name: &OwnedName, value: String) -> String {
     if !name.as_name().is(XML_NS, "id") {
         return value;
     }
-    value.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+    crate::xdm::lexical::normalize_space(&value)
 }
 
 /// The prefix and URI of a namespace constructor.

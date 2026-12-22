@@ -472,3 +472,23 @@ fn sequence_clones_share_until_written() {
     assert!(original.clone().into_iter().eq([item(1), item(2)]));
     assert!(original.into_iter().eq([item(1), item(2)]));
 }
+
+#[test]
+fn lexical_buffers_cover_binary_boundaries_and_unicode_names() {
+    for len in [0, 1, 2, 3, 31, 32, 33, 47, 48, 49, 4097] {
+        let bytes = vec![0xab; len];
+        for (kind, atom) in [
+            (BinaryKind::Hex, Atomic::HexBinary(bytes.clone().into())),
+            (BinaryKind::Base64, Atomic::Base64Binary(bytes.clone().into())),
+        ] {
+            let mut buf = vec![0; len * 2 + 4];
+            assert_eq!(
+                atom.to_xpath_string(),
+                Value::Binary(&bytes, kind).write_lexical(&mut buf).unwrap()
+            );
+        }
+    }
+    let local = "名".repeat(80);
+    let name = OwnedName::new("urn:test", &local).with_prefix("π");
+    assert_eq!(Atomic::qname(name).to_xpath_string(), format!("π:{local}"));
+}

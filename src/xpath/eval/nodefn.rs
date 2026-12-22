@@ -509,19 +509,23 @@ fn resolve_qname(
         return Ok(Sequence::empty());
     }
     let raw = string_arg(name, ctx)?;
-    let name = raw.trim_matches([' ', '\t', '\r', '\n']);
-    let prefix = name.split_once(':').map(|(p, _)| p);
+    let name = crate::xdm::lexical::trim_xml_ws(&raw);
+    let (prefix, local) = split_qname(name)
+        .ok_or_else(|| Error::new(ErrorCode::Foca0002, "invalid QName"))?;
     let view = ctx.view(doc)?;
     let namespaces = view.namespace_nodes(id);
     let uri =
         namespaces.iter().find(|ns| ns.prefix() == prefix).map(|ns| ns.uri());
-    if let (Some(prefix), None) = (prefix, uri) {
-        if !cast::ncname(prefix) || !cast::ncname(&name[prefix.len() + 1..]) {
-            return Err(Error::new(ErrorCode::Foca0002, "invalid QName"));
+    let resolved = match prefix {
+        Some(p) => {
+            let uri = uri.ok_or_else(|| {
+                Error::new(ErrorCode::Fons0004, "unbound prefix")
+            })?;
+            exi::Name::new(uri, local).with_prefix(p)
         }
-        return Err(Error::new(ErrorCode::Fons0004, "unbound prefix"));
-    }
-    cast::qname(name, Some(uri.unwrap_or("")), ctx).map(Sequence::from)
+        None => exi::Name::new(uri.unwrap_or(""), local),
+    };
+    Ok(Sequence::from(Atomic::QName(resolved.to_owned())))
 }
 
 fn ids(
@@ -557,7 +561,7 @@ fn ids(
                 ));
             }
         };
-        for key in raw.split_ascii_whitespace().filter(|s| cast::ncname(s)) {
+        for key in raw.split_ascii_whitespace().filter(|s| ncname(s)) {
             wanted.insert(key.to_string());
         }
     }

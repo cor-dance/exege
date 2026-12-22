@@ -901,23 +901,8 @@ fn system_property(
         None => return Err(bad()),
     };
     let raw = raw.trim();
-    let (uri, local) = if let Some(rest) = raw.strip_prefix("Q{") {
-        rest.split_once('}').ok_or_else(bad)?
-    } else if let Some((prefix, local)) = raw.split_once(':') {
-        let uri =
-            ctx.static_context().namespace_uri(prefix).ok_or_else(bad)?;
-        (uri, local)
-    } else {
-        ("", raw)
-    };
-    let name_char =
-        |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
-    if local.is_empty()
-        || local.starts_with(|c: char| c.is_ascii_digit() || c == '-')
-        || !local.chars().all(name_char)
-    {
-        return Err(bad());
-    }
+    let name = ctx.static_context().eqname(raw, "").ok_or_else(bad)?;
+    let (uri, local) = (name.uri(), name.local_name());
     let value = SYSTEM_PROPERTIES
         .iter()
         .find(|(l, _)| uri == XSL_NS && *l == local)
@@ -1205,10 +1190,13 @@ impl<'s, 'd, 'g> XsltHost<'s, 'd, 'g> {
                 || Error::new(ErrorCode::Xpty0004, "expected key name"),
             )?,
         )?;
-        let qn =
-            parse_qname_in_sc(&raw, ctx.static_context()).map_err(|_| {
+        let qn = ctx
+            .static_context()
+            .eqname(raw.trim(), "")
+            .ok_or_else(|| {
                 Error::new(ErrorCode::Xtde1260, "invalid key name")
-            })?;
+            })?
+            .to_owned();
         if !self.sheet.keys.iter().any(|k| k.name.as_name() == qn.as_name()) {
             return Err(Error::new(
                 ErrorCode::Xtde1260,
@@ -1523,16 +1511,11 @@ fn element_available(
         None => return Err(bad()),
     };
     let raw = raw.trim();
-    let (uri, local) = if let Some(rest) = raw.strip_prefix("Q{") {
-        rest.split_once('}').ok_or_else(bad)?
-    } else if let Some((prefix, local)) = raw.split_once(':') {
-        (ctx.static_context().namespace_uri(prefix).ok_or_else(bad)?, local)
-    } else {
-        (ctx.static_context().default_element_namespace(), raw)
-    };
-    if local.is_empty() || local.contains([':', ' ']) {
-        return Err(bad());
-    }
+    let name = ctx
+        .static_context()
+        .eqname(raw, ctx.static_context().default_element_namespace())
+        .ok_or_else(bad)?;
+    let (uri, local) = (name.uri(), name.local_name());
     let ok = uri == XSL_NS
         && crate::xslt::compile::XSLT_INSTRUCTIONS.contains(&local);
     Ok(Sequence::from(Atomic::boolean(ok)))
@@ -1552,23 +1535,8 @@ fn function_available(
         None => return Err(bad()),
     };
     let raw = raw.trim();
-    let (uri, local) = if let Some(rest) = raw.strip_prefix("Q{") {
-        rest.split_once('}').ok_or_else(bad)?
-    } else if let Some((prefix, local)) = raw.split_once(':') {
-        let uri =
-            ctx.static_context().namespace_uri(prefix).ok_or_else(bad)?;
-        (uri, local)
-    } else {
-        (FN_NS, raw)
-    };
-    let name_char =
-        |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
-    if local.is_empty()
-        || local.starts_with(|c: char| c.is_ascii_digit() || c == '-')
-        || !local.chars().all(name_char)
-    {
-        return Err(bad());
-    }
+    let name = ctx.static_context().eqname(raw, FN_NS).ok_or_else(bad)?;
+    let (uri, local) = (name.uri(), name.local_name());
     let arity = match args.get(1).and_then(|a| a.first()) {
         Some(Item::Atomic(a)) => Some(a.to_f64()? as usize),
         _ => None,
@@ -1587,18 +1555,6 @@ fn function_available(
             .any(|n| crate::xpath::eval::function_available(uri, local, n)),
     };
     Ok(Sequence::from(Atomic::boolean(user || xslt || builtin)))
-}
-
-fn parse_qname_in_sc(raw: &str, sc: &StaticContext) -> Result<OwnedName> {
-    let raw = raw.trim();
-    if let Some((p, local)) = raw.split_once(':') {
-        let uri = sc.namespace_uri(p).ok_or_else(|| {
-            Error::new(ErrorCode::Xpst0081, format!("unbound prefix '{p}'"))
-        })?;
-        Ok(OwnedName::new(uri, local).with_prefix(p))
-    } else {
-        Ok(OwnedName::new("", raw))
-    }
 }
 
 fn node_base(
@@ -4477,15 +4433,8 @@ fn accumulator_value<'g>(
     let raw = raw.trim();
     let unknown =
         || Error::new(ErrorCode::Xtde3340, format!("no accumulator {raw:?}"));
-    let (uri, local) = if let Some(rest) = raw.strip_prefix("Q{") {
-        rest.split_once('}').ok_or_else(unknown)?
-    } else if let Some((prefix, local)) = raw.split_once(':') {
-        let uri =
-            ctx.static_context().namespace_uri(prefix).ok_or_else(unknown)?;
-        (uri, local)
-    } else {
-        ("", raw)
-    };
+    let name = ctx.static_context().eqname(raw, "").ok_or_else(unknown)?;
+    let (uri, local) = (name.uri(), name.local_name());
     let acc = host
         .sheet
         .accumulators
@@ -5600,18 +5549,17 @@ fn build_dynamic_qname(
     sc: &StaticContext,
 ) -> Result<OwnedName> {
     let raw = raw.trim();
-    let (prefix, local) = match raw.split_once(':') {
-        Some((p, l)) => (Some(p), l),
-        None => (None, raw),
-    };
-    if !crate::xpath::eval::ncname(local)
-        || prefix.is_some_and(|p| !crate::xpath::eval::ncname(p))
-    {
-        return Err(Error::new(
-            if attribute { ErrorCode::Xtde0850 } else { ErrorCode::Xtde0820 },
-            format!("invalid computed QName {raw:?}"),
-        ));
-    }
+    let (prefix, local) =
+        crate::xpath::eval::split_qname(raw).ok_or_else(|| {
+            Error::new(
+                if attribute {
+                    ErrorCode::Xtde0850
+                } else {
+                    ErrorCode::Xtde0820
+                },
+                format!("invalid computed QName {raw:?}"),
+            )
+        })?;
     if attribute && raw == "xmlns" && ns_override.is_none() {
         return Err(Error::new(
             ErrorCode::Xtde0855,

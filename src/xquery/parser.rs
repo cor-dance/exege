@@ -599,13 +599,13 @@ impl Parser<'_> {
         };
         let braced = name.len() != body.trim_start().len();
         let name = name.split([' ', '\t', '\r', '\n']).next().unwrap_or("");
-        let valid = |s: &str| crate::xpath::eval::ncname(s);
-        match name.split_once(':') {
-            Some((p, l)) if valid(p) && valid(l) && !braced => {
-                self.state().uri(p)?;
+        let (prefix, _) =
+            crate::xdm::lexical::split_qname(name).ok_or_else(bad)?;
+        if let Some(p) = prefix {
+            if braced {
+                return Err(bad());
             }
-            None if valid(name) => {}
-            _ => return Err(bad()),
+            self.state().uri(p)?;
         }
         self.seek(start + len + 2);
         self.fill();

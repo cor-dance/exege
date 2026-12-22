@@ -627,10 +627,7 @@ impl<'d, 'g> TreeView<'d, 'g> {
             if self.doc.kind(id) == NodeKind::Attribute
                 && self.doc.name(id).is_some_and(|q| q.is(XML_NS, "id"))
             {
-                return value
-                    .split_ascii_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                return super::lexical::normalize_space(&value);
             }
             return value;
         }

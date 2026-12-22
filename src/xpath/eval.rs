@@ -28,7 +28,8 @@
 
 mod analyze;
 mod cast;
-pub(crate) use cast::ncname;
+use crate::xdm::lexical::{is_xml_char, normalize_space};
+pub(crate) use crate::xdm::lexical::{ncname, split_qname};
 mod collation;
 mod collections;
 mod functions;
@@ -459,16 +460,38 @@ impl StaticContext {
         &self,
         name: Option<&OwnedName>,
     ) -> Option<&DecimalFormat> {
+        self.find_decimal_format(name.map(OwnedName::as_name))
+    }
+
+    fn find_decimal_format(
+        &self,
+        name: Option<exi::Name<'_>>,
+    ) -> Option<&DecimalFormat> {
         self.decimal_formats
             .iter()
-            .find(|(n, _)| match (n, name) {
-                (None, None) => true,
-                (Some(a), Some(b)) => {
-                    a.as_name().is(b.as_name().uri(), b.as_name().local_name())
-                }
-                _ => false,
-            })
+            .find(|(n, _)| n.as_ref().map(OwnedName::as_name) == name)
             .map(|(_, df)| df)
+    }
+
+    // Resolve a lexical EQName without allocating. Each caller supplies
+    // the namespace for unprefixed names and its own error code.
+    pub(crate) fn eqname<'a>(
+        &'a self,
+        raw: &'a str,
+        default: &'a str,
+    ) -> Option<exi::Name<'a>> {
+        if let Some(rest) = raw.strip_prefix("Q{") {
+            let (uri, local) = rest.split_once('}')?;
+            return (!uri.contains('{') && ncname(local))
+                .then(|| exi::Name::new(uri, local));
+        }
+        let (prefix, local) = split_qname(raw)?;
+        Some(match prefix {
+            Some(p) => {
+                exi::Name::new(self.namespace_uri(p)?, local).with_prefix(p)
+            }
+            None => exi::Name::new(default, local),
+        })
     }
 
     /// Resolves an element QName using the default element namespace.
@@ -3977,11 +4000,11 @@ fn eval_resolved_call<'g>(
         }
         ("normalize-space", []) => {
             let s = ctx.item_string(ctx.require_context_item()?)?;
-            Ok(Sequence::from(Atomic::string(&normalize_space(&s))))
+            Ok(Sequence::from(Atomic::String(normalize_space(&s).into())))
         }
         ("normalize-space", [arg]) => {
             let s = opt_string(arg, ctx)?;
-            Ok(Sequence::from(Atomic::string(&normalize_space(&s))))
+            Ok(Sequence::from(Atomic::String(normalize_space(&s).into())))
         }
         ("default-language", []) => Ok(Sequence::from(Atomic::DerivedString(
             "en".into(),
@@ -5685,7 +5708,7 @@ fn xml_codepoint(n: i128) -> Result<char> {
     u32::try_from(n)
         .ok()
         .and_then(char::from_u32)
-        .filter(|&ch| jsonfn::is_xml_char(ch))
+        .filter(|&ch| is_xml_char(ch as u32))
         .ok_or_else(|| {
             Error::new(
                 ErrorCode::Foch0001,
@@ -5736,13 +5759,6 @@ fn opt_string(seq: &Sequence, ctx: &DynamicContext<'_, '_>) -> Result<String> {
             Err(Error::new(ErrorCode::Xpty0004, "expected an optional string"))
         }
     }
-}
-
-fn normalize_space(s: &str) -> String {
-    s.split([' ', '\t', '\r', '\n'])
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn xpath_substring(s: &str, start: f64, len: Option<f64>) -> String {

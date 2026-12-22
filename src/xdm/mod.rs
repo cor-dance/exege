@@ -47,6 +47,7 @@
 
 pub mod atomic;
 pub mod item;
+pub(crate) mod lexical;
 pub mod tree;
 
 pub use atomic::{

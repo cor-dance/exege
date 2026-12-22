@@ -324,16 +324,10 @@ fn named<'c>(
     ctx: &'c DynamicContext<'_, '_>,
 ) -> Result<&'c DecimalFormat> {
     let name = name.trim();
-    let (uri, local) = if let Some(rest) = name.strip_prefix("Q{") {
-        rest.split_once('}').ok_or_else(|| unknown(name))?
-    } else if let Some((prefix, local)) = name.split_once(':') {
-        let uri = ctx.static_ctx.namespace_uri(prefix);
-        (uri.ok_or_else(|| unknown(name))?, local)
-    } else {
-        ("", name)
-    };
+    let qname =
+        ctx.static_ctx.eqname(name, "").ok_or_else(|| unknown(name))?;
     ctx.static_ctx
-        .decimal_format(Some(&OwnedName::new(uri, local)))
+        .find_decimal_format(Some(qname))
         .ok_or_else(|| unknown(name))
 }
 
