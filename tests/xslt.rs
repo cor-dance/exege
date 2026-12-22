@@ -1711,3 +1711,34 @@ fn key_lookups_merge_typed_and_repeated_values() {
     let out = Stylesheet::compile(&style).unwrap().transform(&src).unwrap();
     assert_eq!(out.to_xml().unwrap(), "<out>BACN|BC</out>");
 }
+
+#[test]
+fn shared_eqname_resolution_preserves_default_namespaces_and_errors() {
+    let strings = pool();
+    let src =
+        Document::parse_xml(&strings, b"<r><x id='v'>ok</x></r>").unwrap();
+    let run = |expr: &str| {
+        let xml = format!(
+            r#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns:p="urn:test" exclude-result-prefixes="p">
+        <xsl:key name="p:k" match="x" use="@id"/>
+        <xsl:template match="/"><out><xsl:value-of select="{expr}"/></out></xsl:template>
+        </xsl:stylesheet>"#
+        );
+        let doc = Document::parse_xml(&strings, xml.as_bytes()).unwrap();
+        let result = Stylesheet::compile(&doc).unwrap().transform(&src)?;
+        Ok::<_, exege::Error>(result.content(result.root().unwrap()))
+    };
+    let names = "function-available('string'), \
+                 element-available('xsl:value-of'), \
+                 function-available('a·b')";
+    assert_eq!(run(names).unwrap(), "true true false");
+    assert_eq!(run("key('Q{urn:test}k','v')").unwrap(), "ok");
+    for (expr, code) in [
+        ("function-available('.bad')", ErrorCode::Xtde1400),
+        ("element-available('xsl:1bad')", ErrorCode::Xtde1440),
+        ("system-property('Q{bad{uri}name')", ErrorCode::Xtde1390),
+        ("key('no:k','v')", ErrorCode::Xtde1260),
+    ] {
+        assert_eq!(run(expr).unwrap_err().code(), code, "{expr}");
+    }
+}

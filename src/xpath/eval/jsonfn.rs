@@ -112,7 +112,7 @@ fn text_arg(
 ) -> Result<Option<String>> {
     let text = raw_text(href, encoding, ctx)?;
     if let Some(c) =
-        text.as_ref().and_then(|t| t.chars().find(|&c| !is_xml_char(c)))
+        text.as_ref().and_then(|t| t.chars().find(|&c| !is_xml_char(c as u32)))
     {
         return Err(Error::new(
             ErrorCode::Fout1190,
@@ -154,10 +154,6 @@ fn raw_text(
     let text = resolver.text(&uri, encoding.as_deref())?;
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
     Ok(Some(text.into()))
-}
-
-pub(super) fn is_xml_char(c: char) -> bool {
-    matches!(c as u32, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..)
 }
 
 /// The options map, or `None` when absent or empty.

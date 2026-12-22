@@ -53,6 +53,7 @@ use exi::{
     Value,
 };
 
+use super::lexical::trim_xml_ws;
 use crate::{Error, ErrorCode, Result};
 
 const POW10_U64: [u64; 20] = [
@@ -83,30 +84,37 @@ const POW10_F64: [f64; 20] = [
     1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
 ];
 
-fn trim_xml_ws(s: &str) -> &str {
-    s.trim_matches([' ', '\t', '\r', '\n'])
-}
-
 fn abs_f64(x: f64) -> f64 {
     if x < 0.0 { -x } else { x }
 }
 
-fn write_value_lexical(value: &Value<'_>) -> String {
-    let mut stack = [0u8; 64];
-    if let Ok(s) = value.write_lexical(&mut stack) {
-        return s.to_string();
-    }
-    let mut size = 128usize;
-    loop {
-        let mut buf = vec![0u8; size];
-        match value.write_lexical(&mut buf) {
-            Ok(s) => return s.to_string(),
-            Err(e) if e.kind() == exi::ErrorKind::BufferFull => {
-                size *= 2;
-            }
-            Err(_) => return String::new(),
+// Reserve the encoded size once. Repeatedly retrying write_lexical
+// re-encodes the entire prefix on every buffer growth.
+fn write_value_lexical(value: Value<'_>) -> String {
+    let size = match value {
+        Value::Binary(bytes, BinaryKind::Hex) => bytes.len() * 2,
+        Value::Binary(bytes, BinaryKind::Base64) => {
+            bytes.len().div_ceil(3) * 4
         }
+        Value::QName(n) => {
+            n.local_name().len()
+                + n.prefix()
+                    .filter(|p| !p.is_empty())
+                    .map_or(0, |p| p.len() + 1)
+        }
+        // A signed i64 year, full time, 19 fractional digits and
+        // offset.
+        Value::DateTime(_) => 64,
+        _ => unreachable!(),
+    };
+    if size <= 64 {
+        return value.write_lexical(&mut [0; 64]).unwrap_or_default().into();
     }
+    let mut buf = vec![0; size];
+    let Ok(text) = value.write_lexical(&mut buf) else { return String::new() };
+    let len = text.len();
+    buf.truncate(len);
+    String::from_utf8(buf).expect("EXI lexical UTF-8")
 }
 
 /// The built-in XSD types derived from `xs:integer`.
@@ -1334,16 +1342,14 @@ impl Atomic {
             Atomic::Float(f) => format_xpath_float(*f),
             Atomic::Double(d) => format_xpath_float(*d),
             Atomic::Duration(d) => d.to_xpath_string(),
-            Atomic::DateTime(dt) => write_value_lexical(&Value::DateTime(*dt)),
+            Atomic::DateTime(dt) => write_value_lexical(Value::DateTime(*dt)),
             Atomic::Base64Binary(b) => {
-                write_value_lexical(&Value::Binary(b, BinaryKind::Base64))
+                write_value_lexical(Value::Binary(b, BinaryKind::Base64))
             }
             Atomic::HexBinary(b) => {
-                write_value_lexical(&Value::Binary(b, BinaryKind::Hex))
+                write_value_lexical(Value::Binary(b, BinaryKind::Hex))
             }
-            Atomic::QName(q) => {
-                write_value_lexical(&Value::QName(q.as_name()))
-            }
+            Atomic::QName(q) => write_value_lexical(Value::QName(q.as_name())),
         }
     }
 

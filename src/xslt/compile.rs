@@ -5026,10 +5026,9 @@ pub(super) fn resolve_attr_qname(
         }
         return Ok(OwnedName::new(uri, local));
     }
-    if let Some((prefix, local)) = raw.split_once(':') {
-        if !ncname(prefix) || !ncname(local) {
-            return Err(invalid());
-        }
+    let (prefix, local) =
+        crate::xpath::eval::split_qname(raw).ok_or_else(invalid)?;
+    if let Some(prefix) = prefix {
         let uri =
             view.document().search_ns(el, Some(prefix)).ok_or_else(|| {
                 Error::new(
@@ -5039,10 +5038,7 @@ pub(super) fn resolve_attr_qname(
             })?;
         Ok(OwnedName::new(uri, local).with_prefix(prefix))
     } else {
-        if !ncname(raw) {
-            return Err(invalid());
-        }
-        Ok(OwnedName::new("", raw))
+        Ok(OwnedName::new("", local))
     }
 }
 

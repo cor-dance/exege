@@ -666,17 +666,10 @@ pub(super) fn date(
                 out.push_str("[Calendar: AD]")
             }
             _ => {
-                if let Some((uri, local)) =
-                    name.strip_prefix("Q{").and_then(|s| s.split_once('}'))
-                {
-                    if uri.is_empty() || !cast::ncname(local) {
-                        return Err(date_error());
-                    }
-                } else {
-                    cast::qname(name, None, ctx).map_err(|_| date_error())?;
-                    if !name.contains(':') {
-                        return Err(date_error());
-                    }
+                let calendar =
+                    ctx.static_ctx.eqname(name, "").ok_or_else(date_error)?;
+                if calendar.uri().is_empty() {
+                    return Err(date_error());
                 }
                 out.push_str("[Calendar: AD]");
             }

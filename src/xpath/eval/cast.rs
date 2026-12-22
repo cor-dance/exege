@@ -1,5 +1,6 @@
 // XPath 4.0 and F&O §19, casting to primitive and derived types.
 use super::*;
+use crate::xdm::lexical::trim_xml_ws;
 
 fn invalid() -> Error {
     Error::new(ErrorCode::Forg0001, "invalid lexical value")
@@ -13,9 +14,7 @@ fn lexical(atom: &Atomic) -> Result<&str> {
     match atom {
         Atomic::String(s)
         | Atomic::DerivedString(s, _)
-        | Atomic::UntypedAtomic(s) => {
-            Ok(s.trim_matches([' ', '\t', '\r', '\n']))
-        }
+        | Atomic::UntypedAtomic(s) => Ok(trim_xml_ws(s)),
         _ => Err(incompatible()),
     }
 }
@@ -189,29 +188,21 @@ fn duration(atom: &Atomic, kind: DurationKind) -> Result<Atomic> {
     Duration::new(kind, d.negative, months, secs, frac).map(Atomic::Duration)
 }
 
-pub(crate) fn ncname(s: &str) -> bool {
-    let mut chars = s.chars();
-    chars.next().is_some_and(crate::xpath::lexer::is_ncname_start)
-        && chars.all(crate::xpath::lexer::is_ncname_char)
-}
-
 pub(super) fn qname(
     s: &str,
     uri: Option<&str>,
     ctx: &DynamicContext<'_, '_>,
 ) -> Result<Atomic> {
-    let (prefix, local) =
-        s.split_once(':').map_or((None, s), |(p, l)| (Some(p), l));
-    if !ncname(local) || prefix.is_some_and(|p| !ncname(p)) {
-        return Err(Error::new(
+    let (prefix, local) = split_qname(s).ok_or_else(|| {
+        Error::new(
             if uri.is_some() {
                 ErrorCode::Foca0002
             } else {
                 ErrorCode::Forg0001
             },
             "invalid QName",
-        ));
-    }
+        )
+    })?;
     let ns = match (uri, prefix) {
         (Some(""), Some(_)) => {
             return Err(Error::new(
@@ -288,7 +279,7 @@ pub(super) fn convert(
                 Atomic::float(f as f32)
             }
         }
-        "anyURI" => Atomic::any_uri(&normalize_space(lexical(&atom)?)),
+        "anyURI" => Atomic::AnyUri(normalize_space(lexical(&atom)?).into()),
         "QName" => return qname(lexical(&atom)?, None, ctx),
         "hexBinary" | "base64Binary" => {
             return binary(&atom, local == "hexBinary");

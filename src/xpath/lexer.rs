@@ -25,6 +25,7 @@
 //!   [`TokenKind::BracedName`]; `Q{uri}*` produces `BracedName` with an
 //!   empty `local` followed by [`TokenKind::Star`].
 
+pub(crate) use crate::xdm::lexical::{is_ncname_char, is_ncname_start};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
@@ -726,19 +727,4 @@ impl<'a> Lexer<'a> {
         }
         Ok(TokenKind::Name(first.into()))
     }
-}
-
-pub(crate) fn is_ncname_start(c: char) -> bool {
-    // XML 1.0 NameStartChar, excluding the QName separator.
-    matches!(c, 'A'..='Z' | '_' | 'a'..='z' | '\u{c0}'..='\u{d6}'
-        | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{2ff}' | '\u{370}'..='\u{37d}'
-        | '\u{37f}'..='\u{1fff}' | '\u{200c}'..='\u{200d}' | '\u{2070}'..='\u{218f}'
-        | '\u{2c00}'..='\u{2fef}' | '\u{3001}'..='\u{d7ff}' | '\u{f900}'..='\u{fdcf}'
-        | '\u{fdf0}'..='\u{fffd}' | '\u{10000}'..='\u{effff}')
-}
-
-pub(crate) fn is_ncname_char(c: char) -> bool {
-    is_ncname_start(c)
-        || c.is_ascii_digit()
-        || matches!(c,'-'|'.'|'\u{B7}'|'\u{0300}'..='\u{036F}'|'\u{203F}'..='\u{2040}')
 }
