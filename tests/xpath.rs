@@ -1781,3 +1781,53 @@ fn names_are_local_to_each_document_pool() {
         names.iter().all(|i| i.as_atomic() == Some(&Atomic::string("name")))
     );
 }
+
+#[test]
+fn axis_positions_apply_in_proximity_order() {
+    let strings = pool();
+    let doc = Document::parse_xml(
+        &strings,
+        br#"<r><a><v>1</v><v>2</v></a><a><v>3</v></a><b>4</b></r>"#,
+    )
+    .unwrap();
+    for (expr, want) in [
+        ("descendant::v[2]", "2"),
+        ("//v[1]", "1,3"),
+        ("descendant::v[2][last() = 1]", "2"),
+        ("descendant::v[. != 1][2]", "3"),
+        ("descendant::v[0]", ""),
+        ("descendant::v[99]", ""),
+        ("/r/b/preceding::v[2]", "2"),
+        ("/r/b/preceding::v", "1,2,3"),
+        ("/r/a[1]/following::*[2]", "3"),
+        ("/r/a[2]/descendant-or-self::*[1]/name()", "a"),
+        ("/r/a/v/ancestor::*[2]/name()", "r"),
+        ("/r/a[1]/descendant::text()", "1,2"),
+        ("(/r/b, /r/a[2]/v, /r/a[1]/v[1], /r/a[1]/v[2])/self::*", "1,2,3,4"),
+    ] {
+        assert_eq!(eval_str(expr, &doc), want, "{expr}");
+    }
+}
+
+#[test]
+fn axis_text_runs_keep_the_first_nonempty_node() {
+    let strings = pool();
+    let mut doc = Document::new(&strings);
+    let root = doc.new_element("r").unwrap();
+    doc.set_root(root).unwrap();
+    for text in ["", "one", "two", ""] {
+        let t = doc.new_text(text);
+        doc.append_child(root, t).unwrap();
+    }
+    let end = doc.new_element("end").unwrap();
+    doc.append_child(root, end).unwrap();
+    assert_eq!(eval_str("descendant::text()", &doc), "onetwo");
+    assert_eq!(
+        eval_str("/r/end/preceding-sibling::node()[1]", &doc),
+        "onetwo"
+    );
+    assert_eq!(
+        eval_str("/r/text()/following-sibling::node()[1]/name()", &doc),
+        "end"
+    );
+}
