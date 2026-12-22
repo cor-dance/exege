@@ -126,6 +126,9 @@ fn load(
         .ok_or_else(|| unread("no string pool for new documents".into()))?;
     let mut doc = exi::dom::Document::parse_xml(strings, text.as_bytes())
         .map_err(|e| unread(format!("{uri}: {e}")))?;
+    if let Some(name) = nodefn::undeclared_entity(&doc) {
+        return Err(unread(format!("{uri}: undeclared entity &{name};")));
+    }
     doc.set_url(uri);
     Ok(ctx.docs.add_created(doc))
 }

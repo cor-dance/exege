@@ -41,10 +41,33 @@ use crate::xslt::sort::OrderSpec;
 use crate::{Error, ErrorCode, Result};
 
 /// The XSLT namespace URI.
+///
+/// ```
+/// # use exi::dom::Document;
+/// # use exi::strings::{GlobalConfig, GlobalStrings};
+/// use exege::xslt::{Stylesheet, XSL_NS};
+/// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+/// let xml = format!(
+///     r#"<t:transform version="4.0" xmlns:t="{XSL_NS}">
+///          <t:template match="/"><ok/></t:template>
+///        </t:transform>"#
+/// );
+/// let doc = Document::parse_xml(&strings, xml.as_bytes())?;
+/// assert_eq!(Stylesheet::compile(&doc)?.template_count(), 1);
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
 pub const XSL_NS: &str = "http://www.w3.org/1999/XSL/Transform";
 
 /// A template mode selector (`#default`, named QName, `#all`, or
 /// `#current`).
+///
+/// ```
+/// use exege::xslt::{ModeName, TransformOptions};
+/// use exi::OwnedName;
+/// assert_eq!(ModeName::default(), ModeName::Default);
+/// let toc = ModeName::Named(OwnedName::new("", "toc"));
+/// assert_ne!(toc, ModeName::Default);
+/// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ModeName {
     #[default]
@@ -90,6 +113,23 @@ impl ModeName {
 }
 
 /// A compiled `<xsl:sort>` key.
+///
+/// ```
+/// # use exi::dom::Document;
+/// # use exi::strings::{GlobalConfig, GlobalStrings};
+/// use exege::xslt::Stylesheet;
+/// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+/// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+///   <xsl:template match="/r"><o><xsl:for-each select="n">
+///     <xsl:sort select="." data-type="number" order="descending"/>
+///     <xsl:value-of select="." separator=""/><xsl:text>;</xsl:text>
+///   </xsl:for-each></o></xsl:template>
+/// </xsl:stylesheet>"#;
+/// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+/// let src = Document::parse_xml(&strings, b"<r><n>9</n><n>10</n><n>1</n></r>")?;
+/// assert_eq!(sheet.transform(&src)?.to_xml()?, "<o>10;9;1;</o>");
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
 #[derive(Clone, Debug)]
 pub struct SortKey {
     pub value: Vec<Instruction>,
@@ -98,6 +138,26 @@ pub struct SortKey {
 }
 
 /// A compiled `<xsl:accumulator>`.
+///
+/// ```
+/// # use exi::dom::Document;
+/// # use exi::strings::{GlobalConfig, GlobalStrings};
+/// use exege::xslt::Stylesheet;
+/// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+/// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+///   <xsl:mode use-accumulators="depth"/>
+///   <xsl:accumulator name="depth" initial-value="0">
+///     <xsl:accumulator-rule match="s" select="$value + 1"/>
+///     <xsl:accumulator-rule match="s" phase="end" select="$value - 1"/>
+///   </xsl:accumulator>
+///   <xsl:template match="/"><o><xsl:value-of
+///     select="//s ! accumulator-before('depth')"/></o></xsl:template>
+/// </xsl:stylesheet>"#;
+/// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+/// let src = Document::parse_xml(&strings, b"<s><s/><s><s/></s></s>")?;
+/// assert_eq!(sheet.transform(&src)?.to_xml()?, "<o>1 2 2 3</o>");
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
 #[derive(Clone, Debug)]
 pub struct Accumulator {
     pub name: OwnedName,
@@ -110,6 +170,26 @@ pub struct Accumulator {
 }
 
 /// A compiled `<xsl:accumulator-rule>`.
+///
+/// ```
+/// # use exi::dom::Document;
+/// # use exi::strings::{GlobalConfig, GlobalStrings};
+/// use exege::xslt::Stylesheet;
+/// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+/// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+///   <xsl:mode use-accumulators="words"/>
+///   <xsl:accumulator name="words" initial-value="0">
+///     <xsl:accumulator-rule match="w" phase="end" select="$value + 1"/>
+///   </xsl:accumulator>
+///   <xsl:template match="/"><o><xsl:value-of select="
+///     (//w)[1] ! (accumulator-before('words'), accumulator-after('words'))"
+///     /></o></xsl:template>
+/// </xsl:stylesheet>"#;
+/// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+/// let src = Document::parse_xml(&strings, b"<r><w/><w/></r>")?;
+/// assert_eq!(sheet.transform(&src)?.to_xml()?, "<o>0 1</o>");
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
 #[derive(Clone, Debug)]
 pub struct AccumulatorRule {
     pub pattern: Pattern,
@@ -120,6 +200,28 @@ pub struct AccumulatorRule {
 }
 
 /// A compiled `<xsl:merge-source>`.
+///
+/// ```
+/// # use exi::dom::Document;
+/// # use exi::strings::{GlobalConfig, GlobalStrings};
+/// use exege::xslt::Stylesheet;
+/// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+/// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns:xs="http://www.w3.org/2001/XMLSchema" exclude-result-prefixes="xs">
+///   <xsl:template match="/r"><o><xsl:merge>
+///     <xsl:merge-source name="a" select="a/n">
+///       <xsl:merge-key select="xs:integer(.)"/>
+///     </xsl:merge-source>
+///     <xsl:merge-source name="b" select="b/n" sort-before-merge="yes">
+///       <xsl:merge-key select="xs:integer(.)"/>
+///     </xsl:merge-source>
+///     <xsl:merge-action><k n="{count(current-merge-group('b'))}"/></xsl:merge-action>
+///   </xsl:merge></o></xsl:template>
+/// </xsl:stylesheet>"#;
+/// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+/// let src = Document::parse_xml(&strings, b"<r><a><n>1</n><n>2</n></a><b><n>3</n><n>2</n></b></r>")?;
+/// assert_eq!(sheet.transform(&src)?.to_xml()?, "<o><k n=\"0\"/><k n=\"1\"/><k n=\"1\"/></o>");
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
 #[derive(Clone, Debug)]
 pub struct MergeSource {
     pub name: Option<Box<str>>,
@@ -133,13 +235,54 @@ pub struct MergeSource {
 }
 
 /// A compiled `<xsl:merge-key>`.
+///
+/// ```
+/// # use exi::dom::Document;
+/// # use exi::strings::{GlobalConfig, GlobalStrings};
+/// use exege::xslt::Stylesheet;
+/// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+/// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns:xs="http://www.w3.org/2001/XMLSchema" exclude-result-prefixes="xs">
+///   <xsl:template match="/r"><o><xsl:merge>
+///     <xsl:merge-source name="a" select="a/n">
+///       <xsl:merge-key select="xs:integer(.)" order="descending"/>
+///     </xsl:merge-source>
+///     <xsl:merge-source name="b" select="b/n">
+///       <xsl:merge-key select="xs:integer(.)" order="descending"/>
+///     </xsl:merge-source>
+///     <xsl:merge-action><k n="{current-merge-key()}"/></xsl:merge-action>
+///   </xsl:merge></o></xsl:template>
+/// </xsl:stylesheet>"#;
+/// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+/// let src = Document::parse_xml(&strings, b"<r><a><n>10</n><n>2</n></a><b><n>9</n></b></r>")?;
+/// assert_eq!(sheet.transform(&src)?.to_xml()?, "<o><k n=\"10\"/><k n=\"9\"/><k n=\"2\"/></o>");
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
 #[derive(Clone, Debug)]
 pub struct MergeKey {
     pub value: Vec<Instruction>,
     pub(crate) order: OrderSpec,
 }
 
-/// A variable or parameter initializer.
+/// A variable or parameter initializer. Without `as`, content makes one
+/// document node; with it, a sequence.
+///
+/// ```
+/// # use exi::dom::Document;
+/// # use exi::strings::{GlobalConfig, GlobalStrings};
+/// use exege::xslt::Stylesheet;
+/// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+/// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+///   <xsl:template match="/">
+///     <xsl:variable name="tree"><n>1</n><n>2</n></xsl:variable>
+///     <xsl:variable name="items" as="element()*"><n>1</n><n>2</n></xsl:variable>
+///     <o><xsl:value-of select="count($tree), count($items)"/></o>
+///   </xsl:template>
+/// </xsl:stylesheet>"#;
+/// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+/// let src = Document::parse_xml(&strings, b"<r/>")?;
+/// assert_eq!(sheet.transform(&src)?.to_xml()?, "<o>1 2</o>");
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
 #[derive(Clone, Debug)]
 pub enum VarValue {
     Typed(Box<VarValue>, Box<SequenceType>),
@@ -151,6 +294,28 @@ pub enum VarValue {
 }
 
 /// A compiled `<xsl:param>` or `<xsl:with-param>`.
+///
+/// ```
+/// # use exi::dom::Document;
+/// # use exi::strings::{GlobalConfig, GlobalStrings};
+/// use exege::xslt::Stylesheet;
+/// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+/// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+///   <xsl:template match="/r"><o><xsl:apply-templates>
+///     <xsl:with-param name="t" select="'seen'" tunnel="yes"/>
+///   </xsl:apply-templates></o></xsl:template>
+///   <xsl:template match="a"><xsl:apply-templates/></xsl:template>
+///   <xsl:template match="b">
+///     <xsl:param name="t" tunnel="yes"/>
+///     <xsl:param name="n" select="1"/>
+///     <xsl:value-of select="$t, $n"/>
+///   </xsl:template>
+/// </xsl:stylesheet>"#;
+/// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+/// let src = Document::parse_xml(&strings, b"<r><a><b/></a></r>")?;
+/// assert_eq!(sheet.transform(&src)?.to_xml()?, "<o>seen 1</o>");
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
 #[derive(Clone, Debug)]
 pub struct ParamDecl {
     pub declared_type: Option<SequenceType>,
@@ -163,6 +328,24 @@ pub struct ParamDecl {
 }
 
 /// A compiled `<xsl:catch>` clause inside `<xsl:try>`.
+///
+/// ```
+/// # use exi::dom::Document;
+/// # use exi::strings::{GlobalConfig, GlobalStrings};
+/// use exege::xslt::Stylesheet;
+/// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+/// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns:err="http://www.w3.org/2005/xqt-errors" exclude-result-prefixes="err">
+///   <xsl:template match="/"><o><xsl:try select="1 div 0">
+///     <xsl:catch errors="err:XPTY0004">type</xsl:catch>
+///     <xsl:catch errors="*"><xsl:value-of
+///       select="local-name-from-QName($err:code)"/></xsl:catch>
+///   </xsl:try></o></xsl:template>
+/// </xsl:stylesheet>"#;
+/// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+/// let src = Document::parse_xml(&strings, b"<r/>")?;
+/// assert_eq!(sheet.transform(&src)?.to_xml()?, "<o>FOAR0001</o>");
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
 #[derive(Clone, Debug)]
 pub struct CatchClause {
     pub(crate) errors: Vec<NameToken>,
@@ -181,6 +364,22 @@ pub(crate) struct SpaceRule {
 }
 
 /// A compiled `<xsl:key>` declaration.
+///
+/// ```
+/// # use exi::dom::Document;
+/// # use exi::strings::{GlobalConfig, GlobalStrings};
+/// use exege::xslt::Stylesheet;
+/// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+/// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+///   <xsl:key name="by-id" match="p" use="@id"/>
+///   <xsl:template match="/"><o><xsl:value-of
+///     select="key('by-id', 'b')"/></o></xsl:template>
+/// </xsl:stylesheet>"#;
+/// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+/// let src = Document::parse_xml(&strings, b"<r><p id='a'>A</p><p id='b'>B</p></r>")?;
+/// assert_eq!(sheet.transform(&src)?.to_xml()?, "<o>B</o>");
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
 #[derive(Clone, Debug)]
 pub struct KeyDecl {
     pub name: OwnedName,
@@ -192,6 +391,26 @@ pub struct KeyDecl {
 }
 
 /// A compiled `<xsl:function>` declaration.
+///
+/// ```
+/// # use exi::dom::Document;
+/// # use exi::strings::{GlobalConfig, GlobalStrings};
+/// use exege::xslt::Stylesheet;
+/// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+/// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns:xs="http://www.w3.org/2001/XMLSchema" exclude-result-prefixes="xs f" xmlns:f="urn:f">
+///   <xsl:function name="f:add" as="xs:integer">
+///     <xsl:param name="a" as="xs:integer"/>
+///     <xsl:param name="b" as="xs:integer" required="no" select="1"/>
+///     <xsl:sequence select="$a + $b"/>
+///   </xsl:function>
+///   <xsl:template match="/"><o><xsl:value-of
+///     select="f:add(1), f:add(1, 5)"/></o></xsl:template>
+/// </xsl:stylesheet>"#;
+/// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+/// let src = Document::parse_xml(&strings, b"<r/>")?;
+/// assert_eq!(sheet.transform(&src)?.to_xml()?, "<o>2 6</o>");
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
 #[derive(Clone, Debug)]
 pub struct FunctionDecl {
     pub(crate) cache: bool,
@@ -214,6 +433,27 @@ impl FunctionDecl {
 }
 
 /// Grouping criteria for `<xsl:for-each-group>`.
+///
+/// ```
+/// # use exi::dom::Document;
+/// # use exi::strings::{GlobalConfig, GlobalStrings};
+/// use exege::xslt::Stylesheet;
+/// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+/// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+///   <xsl:template match="/r"><o>
+///     <xsl:for-each-group select="n" group-by=". mod 2">
+///       <by><xsl:value-of select="current-group()"/></by>
+///     </xsl:for-each-group>
+///     <xsl:for-each-group select="n" split-when="$next != $group[last()] + 1">
+///       <run><xsl:value-of select="current-group()"/></run>
+///     </xsl:for-each-group>
+///   </o></xsl:template>
+/// </xsl:stylesheet>"#;
+/// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+/// let src = Document::parse_xml(&strings, b"<r><n>1</n><n>2</n><n>5</n></r>")?;
+/// assert_eq!(sheet.transform(&src)?.to_xml()?, "<o><by>1 5</by><by>2</by><run>1 2</run><run>5</run></o>");
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
 #[derive(Clone, Debug)]
 pub enum GroupSpec {
     GroupBy(Expr),
@@ -225,6 +465,24 @@ pub enum GroupSpec {
 }
 
 /// Counting level for `<xsl:number>`.
+///
+/// ```
+/// # use exi::dom::Document;
+/// # use exi::strings::{GlobalConfig, GlobalStrings};
+/// use exege::xslt::Stylesheet;
+/// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+/// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+///   <xsl:template match="/"><o><xsl:apply-templates select="//p"/></o></xsl:template>
+///   <xsl:template match="p">
+///     <p><xsl:number/>, <xsl:number level="any"/>, <xsl:number
+///       level="multiple" count="s|p" format="1.1"/></p>
+///   </xsl:template>
+/// </xsl:stylesheet>"#;
+/// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+/// let src = Document::parse_xml(&strings, b"<r><s><p/></s><s><p/><p/></s></r>")?;
+/// assert_eq!(sheet.transform(&src)?.to_xml()?, "<o><p>1, 1, 1.1</p><p>1, 2, 2.1</p><p>2, 3, 2.2</p></o>");
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum NumberLevel {
     Single,
@@ -233,6 +491,22 @@ pub enum NumberLevel {
 }
 
 /// A compiled `<xsl:template>`.
+///
+/// ```
+/// # use exi::dom::Document;
+/// # use exi::strings::{GlobalConfig, GlobalStrings};
+/// use exege::xslt::Stylesheet;
+/// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+/// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+///   <xsl:template match="*"><any/></xsl:template>
+///   <xsl:template match="b" priority="2"><b><xsl:next-match/></b></xsl:template>
+///   <xsl:template match="/r" priority="1"><o><xsl:apply-templates/></o></xsl:template>
+/// </xsl:stylesheet>"#;
+/// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+/// let src = Document::parse_xml(&strings, b"<r><a/><b/></r>")?;
+/// assert_eq!(sheet.transform(&src)?.to_xml()?, "<o><any/><b><any/></b></o>");
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
 #[derive(Clone, Debug)]
 pub struct Template {
     pub(crate) visibility: Option<Visibility>,
@@ -322,8 +596,17 @@ impl OutputProperties {
     /// Returns the output method (default `"xml"`).
     ///
     /// ```
-    /// use exege::xslt::OutputProperties;
-    /// assert_eq!(OutputProperties::default().method(), "xml");
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xslt::Stylesheet;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    ///   <xsl:output method="json"/>
+    /// </xsl:stylesheet>"#;
+    /// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+    /// let out = sheet.output_properties();
+    /// assert_eq!(out.method(), "json");
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
     /// ```
     pub fn method(&self) -> &str {
         self.get("method").unwrap_or("xml")
@@ -332,8 +615,17 @@ impl OutputProperties {
     /// Returns whether indentation was requested (`indent="yes"`).
     ///
     /// ```
-    /// use exege::xslt::OutputProperties;
-    /// assert!(!OutputProperties::default().indent());
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xslt::Stylesheet;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    ///   <xsl:output indent="yes"/>
+    /// </xsl:stylesheet>"#;
+    /// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+    /// let out = sheet.output_properties();
+    /// assert!(out.indent());
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
     /// ```
     pub fn indent(&self) -> bool {
         self.flag("indent").unwrap_or(false)
@@ -342,8 +634,17 @@ impl OutputProperties {
     /// Returns whether `omit-xml-declaration="yes"` was requested.
     ///
     /// ```
-    /// use exege::xslt::OutputProperties;
-    /// assert!(!OutputProperties::default().omit_xml_declaration());
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xslt::Stylesheet;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    ///   <xsl:output omit-xml-declaration="yes"/>
+    /// </xsl:stylesheet>"#;
+    /// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+    /// let out = sheet.output_properties();
+    /// assert!(out.omit_xml_declaration());
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
     /// ```
     pub fn omit_xml_declaration(&self) -> bool {
         self.flag("omit-xml-declaration").unwrap_or(false)
@@ -352,8 +653,18 @@ impl OutputProperties {
     /// Returns the declared value of a serialization parameter.
     ///
     /// ```
-    /// use exege::xslt::OutputProperties;
-    /// assert_eq!(OutputProperties::default().get("encoding"), None);
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xslt::Stylesheet;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    ///   <xsl:output encoding="UTF-8"/>
+    /// </xsl:stylesheet>"#;
+    /// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+    /// let out = sheet.output_properties();
+    /// assert_eq!(out.get("encoding"), Some("UTF-8"));
+    /// assert_eq!(out.get("media-type"), None);
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
     /// ```
     pub fn get(&self, name: &str) -> Option<&str> {
         self.values.get(name).map(|v| v.as_ref())
@@ -646,6 +957,22 @@ pub(crate) struct AttributeSetDecl {
 }
 
 /// The attributes and parameters of `xsl:evaluate` (XSLT 4.0 §10.5).
+///
+/// ```
+/// # use exi::dom::Document;
+/// # use exi::strings::{GlobalConfig, GlobalStrings};
+/// use exege::xslt::Stylesheet;
+/// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+/// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+///   <xsl:template match="/r"><o><xsl:evaluate xpath="@test" context-item=".">
+///     <xsl:with-param name="max" select="3"/>
+///   </xsl:evaluate></o></xsl:template>
+/// </xsl:stylesheet>"#;
+/// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+/// let src = Document::parse_xml(&strings, b"<r test='count(n) le $max'><n/><n/></r>")?;
+/// assert_eq!(sheet.transform(&src)?.to_xml()?, "<o>true</o>");
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
 #[derive(Clone, Debug)]
 pub struct EvaluateSpec {
     pub target: Expr,
@@ -661,6 +988,29 @@ pub struct EvaluateSpec {
 }
 
 /// A single compiled XSLT instruction.
+///
+/// ```
+/// # use exi::dom::Document;
+/// # use exi::strings::{GlobalConfig, GlobalStrings};
+/// use exege::xslt::Stylesheet;
+/// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+/// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+///   <xsl:template match="/r"><o>
+///     <xsl:choose>
+///       <xsl:when test="n > 5"><big/></xsl:when>
+///       <xsl:otherwise><small/></xsl:otherwise>
+///     </xsl:choose>
+///     <xsl:iterate select="1 to 9">
+///       <i><xsl:value-of select="."/></i>
+///       <xsl:if test=". eq 3"><xsl:break/></xsl:if>
+///     </xsl:iterate>
+///   </o></xsl:template>
+/// </xsl:stylesheet>"#;
+/// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+/// let src = Document::parse_xml(&strings, b"<r><n>2</n></r>")?;
+/// assert_eq!(sheet.transform(&src)?.to_xml()?, "<o><small/><i>1</i><i>2</i><i>3</i></o>");
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
 #[derive(Clone, Debug)]
 pub enum Instruction {
     LiteralElement {
@@ -910,6 +1260,22 @@ pub enum Instruction {
 /// `uri` must be a canonical identifier for the module so circular
 /// includes/imports and diamond imports are detected accurately even
 /// when referenced through different relative `href` spellings.
+///
+/// ```
+/// # use exi::dom::Document;
+/// # use exi::strings::{GlobalConfig, GlobalStrings};
+/// use exege::xslt::{MemoryResolver, ModuleResolver};
+/// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+/// let lib = Document::parse_xml(&strings, b"<lib/>")?;
+/// let mut modules = MemoryResolver::new();
+/// modules.add("lib.xsl", &lib);
+/// // Both spellings name one module.
+/// let a = modules.resolve("lib.xsl", Some("main.xsl"))?;
+/// let b = modules.resolve("./lib.xsl", Some("main.xsl"))?;
+/// assert_eq!(a.uri, b.uri);
+/// assert!(core::ptr::eq(a.document, b.document));
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
 #[derive(Copy, Clone)]
 pub struct ResolvedModule<'a, 'g> {
     pub uri: &'a str,
@@ -951,6 +1317,46 @@ pub struct ResolvedModule<'a, 'g> {
 pub trait ModuleResolver<'g> {
     /// Resolves `href` relative to `base_uri` and returns the module
     /// document and its canonical URI.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xslt::{CompileOptions, ModuleResolver, ResolvedModule, Stylesheet};
+    /// use exege::{Error, ErrorCode, Result};
+    ///
+    /// struct One<'g>(Document<'g>);
+    /// impl<'g> ModuleResolver<'g> for One<'g> {
+    ///     fn resolve<'a>(
+    ///         &'a self,
+    ///         href: &str,
+    ///         _base_uri: Option<&str>,
+    ///     ) -> Result<ResolvedModule<'a, 'g>> {
+    ///         match href {
+    ///             "lib.xsl" => Ok(ResolvedModule { uri: "urn:lib", document: &self.0 }),
+    ///             _ => Err(Error::new(ErrorCode::Xtse0165, "not found")),
+    ///         }
+    ///     }
+    /// }
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let lib = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    ///   <xsl:template match="b"/>
+    /// </xsl:stylesheet>"#;
+    /// let modules = One(Document::parse_xml(&strings, lib)?);
+    /// let opts = CompileOptions::new().with_resolver(&modules);
+    /// let compile = |href: &str| {
+    ///     let xsl = format!(
+    ///         r#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    ///              <xsl:import href="{href}"/>
+    ///            </xsl:stylesheet>"#
+    ///     );
+    ///     let doc = Document::parse_xml(&strings, xsl.as_bytes()).unwrap();
+    ///     Stylesheet::compile_with(&doc, &opts)
+    /// };
+    /// assert_eq!(compile("lib.xsl")?.template_count(), 1);
+    /// let e = compile("x.xsl").unwrap_err();
+    /// assert_eq!(e.code(), ErrorCode::Xtse0165);
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
     fn resolve<'a>(
         &'a self,
         href: &str,
@@ -959,6 +1365,45 @@ pub trait ModuleResolver<'g> {
 
     /// The packages called `name`, in any version, for
     /// `xsl:use-package`. By default there are none.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xslt::{CompileOptions, ModuleResolver, ResolvedModule, Stylesheet};
+    /// use exege::{Error, ErrorCode, Result};
+    ///
+    /// struct One<'g>(Document<'g>);
+    /// impl<'g> ModuleResolver<'g> for One<'g> {
+    ///     fn resolve<'a>(
+    ///         &'a self,
+    ///         _href: &str,
+    ///         _base_uri: Option<&str>,
+    ///     ) -> Result<ResolvedModule<'a, 'g>> {
+    ///         Err(Error::new(ErrorCode::Xtse0165, "not found"))
+    ///     }
+    ///     fn packages<'a>(&'a self, name: &str) -> Vec<ResolvedModule<'a, 'g>> {
+    ///         let found = (name == "urn:lib")
+    ///             .then_some(ResolvedModule { uri: "urn:lib", document: &self.0 });
+    ///         found.into_iter().collect()
+    ///     }
+    /// }
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let lib = br#"<xsl:package name="urn:lib" package-version="1.0" version="4.0"
+    ///     xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    ///   <xsl:template name="hi" visibility="public"><hi/></xsl:template>
+    /// </xsl:package>"#;
+    /// let modules = One(Document::parse_xml(&strings, lib)?);
+    /// let opts = CompileOptions::new().with_resolver(&modules);
+    /// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    ///   <xsl:use-package name="urn:lib"/>
+    ///   <xsl:template match="/"><xsl:call-template name="hi"/></xsl:template>
+    /// </xsl:stylesheet>"#;
+    /// let xsl = Document::parse_xml(&strings, xsl)?;
+    /// let sheet = Stylesheet::compile_with(&xsl, &opts)?;
+    /// let src = Document::parse_xml(&strings, b"<r/>")?;
+    /// assert_eq!(sheet.transform(&src)?.to_xml()?, "<hi/>");
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
     fn packages<'a>(&'a self, _name: &str) -> Vec<ResolvedModule<'a, 'g>> {
         Vec::new()
     }
@@ -1085,11 +1530,39 @@ impl<'g> ModuleResolver<'g> for MemoryResolver<'_, 'g> {
 pub trait DocumentResolver<'g> {
     /// Resolves `uri` to a borrowed [`Document`], or returns
     /// [`ErrorCode::Fodc0002`].
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::ErrorCode;
+    /// use exege::xslt::{DocumentResolver, MemoryDocResolver};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let doc = Document::parse_xml(&strings, b"<data/>")?;
+    /// let mut docs = MemoryDocResolver::new();
+    /// docs.add("data.xml", &doc);
+    /// assert_eq!(docs.resolve("data.xml")?.to_xml()?, "<data/>");
+    /// let e = docs.resolve("other.xml").err().unwrap();
+    /// assert_eq!(e.code(), ErrorCode::Fodc0002);
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
     fn resolve<'a>(&'a self, uri: &str) -> Result<&'a Document<'g>>;
 
     /// Returns any preloaded `(uri, doc)` pairs so `fn:doc()` can
     /// register them into the XPath [`DocSet`](crate::xdm::DocSet) up
     /// front for path navigation.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xslt::{DocumentResolver, MemoryDocResolver};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let doc = Document::parse_xml(&strings, b"<data/>")?;
+    /// let mut docs = MemoryDocResolver::new();
+    /// docs.add("data.xml", &doc);
+    /// let uris: Vec<_> = docs.preloaded().into_iter().map(|(u, _)| u).collect();
+    /// assert_eq!(uris, ["data.xml"]);
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
     fn preloaded(&self) -> Vec<(&str, &Document<'g>)> {
         Vec::new()
     }
@@ -1508,13 +1981,26 @@ impl<'r, 'g> CompileOptions<'r, 'g> {
     /// Supplies the value of a static `xsl:param` (XSLT 4.0 §9.7).
     ///
     /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
     /// use exege::xdm::{Atomic, Sequence};
-    /// use exege::xslt::CompileOptions;
+    /// use exege::xslt::{CompileOptions, Stylesheet};
     /// use exi::OwnedName;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    ///   <xsl:param name="debug" static="yes" select="false()"/>
+    ///   <xsl:template match="/"><o><debug xsl:use-when="$debug"/></o></xsl:template>
+    /// </xsl:stylesheet>"#;
+    /// let xsl = Document::parse_xml(&strings, xsl)?;
     /// let debug = Sequence::from(Atomic::boolean(true));
-    /// let opts: CompileOptions<'_, '_> =
-    ///     CompileOptions::new().with_static_param(OwnedName::new("", "debug"), debug);
-    /// # let _ = opts;
+    /// let opts = CompileOptions::new()
+    ///     .with_static_param(OwnedName::new("", "debug"), debug);
+    /// let src = Document::parse_xml(&strings, b"<r/>")?;
+    /// let out = Stylesheet::compile_with(&xsl, &opts)?.transform(&src)?;
+    /// assert_eq!(out.to_xml()?, "<o><debug/></o>");
+    /// let out = Stylesheet::compile(&xsl)?.transform(&src)?;
+    /// assert_eq!(out.to_xml()?, "<o/>");
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
     /// ```
     pub fn with_static_param(
         mut self,
@@ -4547,6 +5033,26 @@ impl CompileState {
     }
 }
 
+/// Adds the text and the place of an expression to an error in it.
+fn located(
+    e: Error,
+    raw: &str,
+    el: NodeId,
+    view: &TreeView<'_, '_>,
+    state: &CompileState,
+) -> Error {
+    let raw = raw.trim();
+    let end = raw.char_indices().nth(80).map_or(raw.len(), |(i, _)| i);
+    let more = if end < raw.len() { "..." } else { "" };
+    let name = view.node_name(el).map_or_else(String::new, |n| {
+        let xsl = if n.uri() == XSL_NS { "xsl:" } else { "" };
+        format!(", {xsl}{}", n.local_name())
+    });
+    let base = state.base_uri.as_deref();
+    let base = base.map_or_else(String::new, |b| format!(" in {b}"));
+    e.with_context(&format!("`{}{more}`{name}{base}", &raw[..end]))
+}
+
 /// Parses an expression on `el` and records what it refers to.
 fn xpath(
     raw: &str,
@@ -4554,7 +5060,7 @@ fn xpath(
     view: &TreeView<'_, '_>,
     state: &CompileState,
 ) -> Result<Expr> {
-    let expr = parse(raw)?;
+    let expr = parse(raw).map_err(|e| located(e, raw, el, view, state))?;
     state.check([&expr], el, view)?;
     Ok(expr)
 }
@@ -4566,7 +5072,8 @@ fn avt(
     view: &TreeView<'_, '_>,
     state: &CompileState,
 ) -> Result<ValueTemplate> {
-    let template = ValueTemplate::parse(raw)?;
+    let template = ValueTemplate::parse(raw)
+        .map_err(|e| located(e, raw, el, view, state))?;
     state.check(template.exprs(), el, view)?;
     Ok(template)
 }
@@ -4579,7 +5086,8 @@ fn pattern(
     state: &CompileState,
 ) -> Result<Pattern> {
     check_group_pattern(raw)?;
-    let pattern = Pattern::parse(raw)?;
+    let pattern =
+        Pattern::parse(raw).map_err(|e| located(e, raw, el, view, state))?;
     state.check(pattern.exprs(), el, view)?;
     Ok(pattern)
 }
@@ -4991,6 +5499,7 @@ fn build_static_context(
     }
     sc.set_default_element_namespace(&state.default_xpath_ns);
     sc.set_base_uri(static_base_uri(el, view, state).as_deref());
+    sc.set_compat(effective_version(el, view).is_some_and(|v| v < 2.0));
     if let Some(uri) = &state.collation {
         // Known, since update_state looked it up.
         let _ = sc.set_default_collation(uri);
@@ -5724,17 +6233,19 @@ fn compile_literal_element(
             if q.uri() == XSL_NS {
                 continue;
             }
+            // Another processor's extension may give its attributes
+            // any syntax, so an error waits until the element runs.
+            let value = xpath(&doc.content(attr), el, view, &state)
+                .map_or_else(
+                    |e| VarValue::Required(e.code()),
+                    VarValue::Select,
+                );
             with_params.push(ParamDecl {
                 explicit: false,
                 declared_type: None,
                 name: q.to_owned(),
                 tunnel: false,
-                default: Some(VarValue::Select(xpath(
-                    &doc.content(attr),
-                    el,
-                    view,
-                    &state,
-                )?)),
+                default: Some(value),
                 static_ctx: sc.clone(),
             });
         }
@@ -7471,7 +7982,7 @@ fn compile_sorts_and_params(
         }
         let cst = update_state(child, view, state, true)?;
         let csc = build_static_context(child, view, &cst);
-        if apply && is_xsl_element(child, view, "sort") && params.is_empty() {
+        if apply && is_xsl_element(child, view, "sort") {
             sorts.push(compile_sort(child, view, &cst, sorts.is_empty())?);
         } else if is_xsl_element(child, view, "with-param") {
             params.push(compile_param(child, view, &cst, &csc)?);

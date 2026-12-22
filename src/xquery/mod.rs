@@ -72,6 +72,17 @@ use crate::xpath::{DynamicContext, StaticContext};
 pub use options::QueryOptions;
 
 /// Default namespace URI for `local:` functions in XQuery.
+///
+/// ```
+/// use exege::xquery::{LOCAL_NS, Query};
+/// let q = Query::compile(&format!(
+///     "declare function local:f() {{ 7 }}; Q{{{LOCAL_NS}}}f()"
+/// ))?;
+/// # let strings = exi::strings::GlobalStrings::new(Default::default())?;
+/// let v = q.evaluate(&exi::dom::Document::new(&strings))?;
+/// assert_eq!(v.first().unwrap().as_atomic().unwrap().to_f64()?, 7.0);
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
 pub const LOCAL_NS: &str = "http://www.w3.org/2005/xquery-local-functions";
 
 /// The text of a library module.
@@ -120,6 +131,40 @@ pub trait ModuleResolver {
     /// Returns the modules whose target namespace is `uri`, or none
     /// if it knows of none. `hints` are the `at` locations, resolved
     /// against the importing module's base URI.
+    ///
+    /// ```
+    /// use exege::xpath::StaticContext;
+    /// use exege::xquery::{ModuleResolver, ModuleSource, Query};
+    ///
+    /// struct ByHint;
+    /// impl ModuleResolver for ByHint {
+    ///     fn modules(
+    ///         &self,
+    ///         uri: &str,
+    ///         hints: &[String],
+    ///     ) -> exege::Result<Vec<ModuleSource>> {
+    ///         assert_eq!(uri, "urn:m");
+    ///         Ok(hints
+    ///             .iter()
+    ///             .map(|at| ModuleSource {
+    ///                 location: Some(at.as_str().into()),
+    ///                 text: "module namespace m = 'urn:m';
+    ///                        declare variable $m:v := 1;".into(),
+    ///             })
+    ///             .collect())
+    ///     }
+    /// }
+    /// let compile = |at: &str| {
+    ///     Query::compile_with(
+    ///         &format!("import module namespace m = 'urn:m' {at}; $m:v"),
+    ///         &StaticContext::new(),
+    ///         Some(&ByHint),
+    ///     )
+    /// };
+    /// assert!(compile("at 'http://example.com/m.xqm'").is_ok());
+    /// // Without a hint this resolver finds nothing.
+    /// assert!(compile("").is_err());
+    /// ```
     fn modules(
         &self,
         uri: &str,

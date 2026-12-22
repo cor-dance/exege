@@ -677,6 +677,15 @@ impl fmt::Display for DecimalValue {
 }
 
 /// Which XML Schema duration type a [`Duration`] represents.
+///
+/// ```
+/// use exege::xdm::{Duration, DurationKind};
+/// // The kind decides how zero is written.
+/// let zero = |kind| Duration::new(kind, false, 0, 0, None);
+/// assert_eq!(zero(DurationKind::YearMonth)?.to_xpath_string(), "P0M");
+/// assert_eq!(zero(DurationKind::DayTime)?.to_xpath_string(), "PT0S");
+/// # Ok::<(), exege::Error>(())
+/// ```
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DurationKind {
     Duration,

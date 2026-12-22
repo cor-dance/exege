@@ -6,6 +6,11 @@ All notable changes to `exege` are documented in this file.
 
 ### Added
 
+- **The `exege` command (`cli` feature)**: `exege xpath`, `exege xslt`
+  and `exege xquery` for XML and EXI files.
+- XPath 1.0 compatibility mode, for stylesheets and elements with
+  `version="1.0"`, and `exsl:node-set`.
+- XSLT compile errors name the expression, the element and the module.
 - **XQuery 3.1 (`xquery`)**: library modules and `ModuleResolver`,
   `fn:load-xquery-module`, windows, `group by`, `switch`, `typeswitch`,
   `try`/`catch`, string constructors, annotations, all computed
@@ -27,6 +32,12 @@ All notable changes to `exege` are documented in this file.
 
 ### Fixed
 
+- `xsl:sort` was refused after `xsl:with-param` in
+  `xsl:apply-templates`.
+- Attributes of extension elements that are not XPath were compile
+  errors. They are errors only if the element runs.
+- `fn:doc` and `fn:parse-xml` dropped references to entities that only
+  an external DTD declares. They are errors now.
 - `fn:sort` and `array:sort` ignored their collation.
 - `fn:min` and `fn:max` accepted durations of different types.
 - `fn:id`, `fn:document-uri` and others kept no focus when used as

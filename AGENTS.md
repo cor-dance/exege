@@ -78,6 +78,7 @@ relationship to `exi`, and what is still open.
 | `src/xpath/` | XPath 4.0 lexer, AST, parser, and evaluator |
 | `src/xslt/` | XSLT 4.0 AVTs, patterns, compiler, and engine (feature `xslt`) |
 | `src/xquery/` | XQuery (feature `xquery`). `parser.rs` expressions, `construct.rs` direct constructors, `prolog.rs` prologs and modules, `check.rs` static checks, `program.rs` linked modules and calls, `eval.rs`, `flwor.rs`, `build.rs` node construction |
+| `src/cli/` | The `exege` command (feature `cli`). `main.rs` usage, dispatch and what the commands share, `args.rs` arguments, `files.rs` local files in and out, `entities.rs` entity files of a DOCTYPE, and one file per command |
 | `tests/` | Integration tests for `xdm`, `xpath`, `xslt`, and `xquery`. `tests/w3c_*.rs` run the W3C catalogs; `tests/fots/` is what the XPath and XQuery runners share |
 | `README.md` | Project overview, build commands, and status |
 | `AGENTS.md` | Conventions, `exi` boundary, and open design questions |
@@ -93,6 +94,7 @@ Default: `std`, `xml`, `xslt`.
 | `xml` | Enables `exi/xml` for `fn:parse-xml` |
 | `xslt` | Enables the XSLT 4.0 compiler and transformer (`src/xslt/`) |
 | `xquery` | Enables XQuery 3.1 with XPath 4.0 expressions (`src/xquery/`) |
+| `cli` | The `exege` command (`src/cli/`), with every feature above |
 
 XQuery layers onto XPath. The XPath parser calls the XQuery parser
 where the grammars differ, and `Expr::XQuery` holds what only XQuery
@@ -137,5 +139,5 @@ These choices can be revisited as code and tests teach us more:
 ## Future / Out of scope for now
 
 - Streaming or event-based evaluation on `exi` Layer 1.
-- C ABI, Python bindings, or a CLI binary.
+- C ABI or Python bindings.
 - Full XSD validation beyond EXI typed values.

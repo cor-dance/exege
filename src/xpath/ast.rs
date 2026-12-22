@@ -141,6 +141,27 @@ impl Axis {
 }
 
 /// An XPath name test (`foo`, `p:foo`, `*`, `p:*`, `*:foo`, `Q{u}*`).
+///
+/// ```
+/// use exege::xpath::{Expr, NameTest, NodeTest, parse};
+/// let test = |xpath| match parse(xpath) {
+///     Ok(Expr::Step(step)) => step.test,
+///     other => panic!("not a step: {other:?}"),
+/// };
+/// assert_eq!(test("*"), NodeTest::Name(NameTest::Wildcard));
+/// assert_eq!(
+///     test("p:*"),
+///     NodeTest::Name(NameTest::PrefixWildcard("p".into()))
+/// );
+/// assert_eq!(
+///     test("*:b"),
+///     NodeTest::Name(NameTest::LocalWildcard("b".into()))
+/// );
+/// assert_eq!(
+///     test("Q{urn:x}*"),
+///     NodeTest::Name(NameTest::UriWildcard("urn:x".into()))
+/// );
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NameTest {
     Name(QNameRef),
@@ -151,6 +172,18 @@ pub enum NameTest {
 }
 
 /// An XPath node test (name test or kind test).
+///
+/// ```
+/// use exege::xpath::{Expr, NameTest, NodeTest, QNameRef, parse};
+/// let test = |xpath| match parse(xpath) {
+///     Ok(Expr::Step(step)) => step.test,
+///     other => panic!("not a step: {other:?}"),
+/// };
+/// assert_eq!(test("node()"), NodeTest::AnyNode);
+/// let b = NameTest::Name(QNameRef::unprefixed("b"));
+/// assert_eq!(test("element(b)"), NodeTest::Element(Some(b)));
+/// assert!(matches!(test("child::(a|b)"), NodeTest::Choice(t) if t.len() == 2));
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NodeTest {
     Name(NameTest),
@@ -179,6 +212,15 @@ pub enum NodeTest {
 }
 
 /// A single axis step with zero or more predicates.
+///
+/// ```
+/// use exege::xpath::{Axis, Expr, NodeTest, parse};
+/// let Expr::Step(step) = parse("ancestor::node()[2]")? else { panic!() };
+/// assert_eq!(step.axis, Axis::Ancestor);
+/// assert_eq!(step.test, NodeTest::AnyNode);
+/// assert_eq!(step.predicates, [parse("2")?]);
+/// # Ok::<(), exege::Error>(())
+/// ```
 #[derive(Clone, Debug, PartialEq)]
 pub struct Step {
     pub axis: Axis,
@@ -187,6 +229,13 @@ pub struct Step {
 }
 
 /// Unary arithmetic operators.
+///
+/// ```
+/// use exege::xpath::{Expr, UnaryOp, parse};
+/// let e = parse("-a")?;
+/// assert!(matches!(e, Expr::Unary { op: UnaryOp::Minus, .. }));
+/// # Ok::<(), exege::Error>(())
+/// ```
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum UnaryOp {
     Plus,
@@ -194,6 +243,20 @@ pub enum UnaryOp {
 }
 
 /// Binary operators in XPath 4.0.
+///
+/// ```
+/// use exege::xpath::{BinaryOp, Expr, parse};
+/// let op = |xpath| match parse(xpath) {
+///     Ok(Expr::Binary { op, .. }) => op,
+///     other => panic!("not binary: {other:?}"),
+/// };
+/// // General and value comparisons are different operators.
+/// assert_eq!(op("a = b"), BinaryOp::GenEq);
+/// assert_eq!(op("a eq b"), BinaryOp::ValEq);
+/// // `*` binds more tightly than `+`, which is the outer operator.
+/// assert_eq!(op("1 + 2 * 3"), BinaryOp::Add);
+/// assert_eq!(op("a otherwise b"), BinaryOp::Otherwise);
+/// ```
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BinaryOp {
     Or,
@@ -232,8 +295,15 @@ pub enum BinaryOp {
 /// A key specifier for postfix or unary `?` lookup (XPath 4.0 §3.11.3).
 ///
 /// ```
-/// use exege::xpath::LookupKey;
-/// assert_eq!(LookupKey::Name("id".into()), LookupKey::Name("id".into()));
+/// use exege::xpath::{Expr, LookupKey, parse};
+/// let key = |xpath| match parse(xpath) {
+///     Ok(Expr::Lookup { key, .. }) => key,
+///     other => panic!("not a lookup: {other:?}"),
+/// };
+/// assert_eq!(key("$m?id"), LookupKey::Name("id".into()));
+/// assert_eq!(key("$m?2"), LookupKey::Integer(2));
+/// assert_eq!(key("$m?*"), LookupKey::Wildcard);
+/// assert!(matches!(key("$m?(1 + 1)"), LookupKey::Expr(_)));
 /// ```
 #[derive(Clone, Debug, PartialEq)]
 pub enum LookupKey {
@@ -246,8 +316,18 @@ pub enum LookupKey {
 /// Occurrence indicator on a [`SequenceType`] (XPath 4.0 §2.5.4).
 ///
 /// ```
-/// use exege::xpath::Occurrence;
-/// assert_ne!(Occurrence::One, Occurrence::ZeroOrMore);
+/// use exege::xpath::{Expr, Occurrence, SequenceType, parse};
+/// for (xpath, want) in [
+///     ("1 instance of item()", Occurrence::One),
+///     ("1 instance of item()?", Occurrence::ZeroOrOne),
+///     ("1 instance of item()*", Occurrence::ZeroOrMore),
+///     ("1 instance of item()+", Occurrence::OneOrMore),
+/// ] {
+///     let Expr::InstanceOf { ty, .. } = parse(xpath)? else { panic!() };
+///     let SequenceType::Items { occurrence, .. } = ty else { panic!() };
+///     assert_eq!(occurrence, want);
+/// }
+/// # Ok::<(), exege::Error>(())
 /// ```
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Occurrence {
@@ -258,6 +338,20 @@ pub enum Occurrence {
 }
 
 /// One field of a record type.
+///
+/// ```
+/// use exege::xpath::{Expr, ItemType, SequenceType, parse};
+/// let e = parse("$r instance of record(id, note? as xs:string)")?;
+/// let Expr::InstanceOf { ty: SequenceType::Items { item, .. }, .. } = e
+/// else { panic!() };
+/// let ItemType::Record { fields, extensible } = item else { panic!() };
+/// assert!(!extensible);
+/// assert_eq!(fields[0].name.as_ref(), "id");
+/// assert!(!fields[0].optional);
+/// assert_eq!(fields[1].name.as_ref(), "note");
+/// assert!(fields[1].optional);
+/// # Ok::<(), exege::Error>(())
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordField {
     /// The key, a string.
@@ -271,8 +365,19 @@ pub struct RecordField {
 /// An item type in a [`SequenceType`] (XPath 4.0 §2.5.4.2).
 ///
 /// ```
-/// use exege::xpath::ItemType;
-/// assert_eq!(ItemType::AnyItem, ItemType::AnyItem);
+/// use exege::xpath::{Expr, ItemType, SequenceType, parse};
+/// let item = |ty| match parse(&format!("1 instance of {ty}")) {
+///     Ok(Expr::InstanceOf {
+///         ty: SequenceType::Items { item, .. }, ..
+///     }) => item,
+///     other => panic!("not a type: {other:?}"),
+/// };
+/// assert_eq!(item("item()"), ItemType::AnyItem);
+/// assert_eq!(item("array(*)"), ItemType::AnyArray);
+/// assert_eq!(
+///     item("enum('a', 'b')"),
+///     ItemType::Enum(vec!["a".into(), "b".into()])
+/// );
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ItemType {
@@ -340,6 +445,18 @@ pub struct SingleType {
 }
 
 /// What [`Expr::ForEach`] walks.
+///
+/// ```
+/// use exege::xpath::ast::ForEachKind;
+/// use exege::xpath::{Expr, parse};
+/// let over = |xpath| match parse(xpath) {
+///     Ok(Expr::ForEach { over, .. }) => over,
+///     other => panic!("not a for: {other:?}"),
+/// };
+/// assert_eq!(over("for $x at $p in E return $p"), ForEachKind::Item);
+/// assert_eq!(over("for member $m in E return $m"), ForEachKind::Member);
+/// assert_eq!(over("for key $k in E return $k"), ForEachKind::Entry);
+/// ```
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ForEachKind {
     /// The items of a sequence.
@@ -374,6 +491,17 @@ pub(crate) struct SequencePattern {
 }
 
 /// An XPath 4.0 expression node.
+///
+/// ```
+/// use exege::xdm::Atomic;
+/// use exege::xpath::{Expr, parse};
+/// assert_eq!(parse("(: one :) 1")?, Expr::Literal(Atomic::integer(1)));
+/// assert!(matches!(parse("a/b")?, Expr::Path { .. }));
+/// assert!(matches!(parse("f(?, 1)")?, Expr::DynamicCall { .. }));
+/// let Expr::If { cond, .. } = parse("if (.) then 1 else 2")? else { panic!() };
+/// assert_eq!(*cond, Expr::ContextItem);
+/// # Ok::<(), exege::Error>(())
+/// ```
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     Literal(Atomic),

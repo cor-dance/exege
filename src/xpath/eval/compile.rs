@@ -80,8 +80,11 @@ fn prepare(expr: &mut Expr, sc: &StaticContext) {
         Expr::Binary { op, left, right } => {
             visit(left);
             visit(right);
-            if let Some(value) = fold(*op, left, right) {
-                *expr = Expr::Literal(value);
+            // XPath 1.0 compatibility mode computes in xs:double.
+            if !sc.compat {
+                if let Some(value) = fold(*op, left, right) {
+                    *expr = Expr::Literal(value);
+                }
             }
         }
         Expr::Path { base, step }

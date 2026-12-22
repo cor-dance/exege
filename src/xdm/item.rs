@@ -1007,6 +1007,16 @@ impl Sequence {
 }
 
 /// Iterator over references to items in a [`Sequence`].
+///
+/// ```
+/// use exege::xdm::{Atomic, Item, Sequence};
+/// let seq: Sequence =
+///     (1..=3).map(|n| Item::Atomic(Atomic::integer(n))).collect();
+/// let mut items = seq.iter();
+/// assert_eq!(items.len(), 3);
+/// assert_eq!(items.next(), seq.first());
+/// assert_eq!(items.len(), 2);
+/// ```
 pub struct SequenceIter<'a> {
     seq: &'a Sequence,
     index: usize,

@@ -418,6 +418,21 @@ fn node_name(
     })
 }
 
+/// The first entity reference left in a tree. exi keeps one when a DTD
+/// it does not read may declare the entity. The data model has no such
+/// node, so its text would be lost without a word.
+#[cfg(feature = "xml")]
+pub(super) fn undeclared_entity(doc: &Document<'_>) -> Option<String> {
+    let mut stack: Vec<_> = doc.root().into_iter().collect();
+    while let Some(n) = stack.pop() {
+        if doc.kind(n) == exi::dom::NodeKind::EntityReference {
+            return Some(doc.node_name(n).into());
+        }
+        stack.extend(doc.children(n));
+    }
+    None
+}
+
 #[cfg(feature = "xml")]
 pub(super) fn parse_xml(
     text: &Sequence,
@@ -448,6 +463,12 @@ pub(super) fn parse_xml(
     let doc = Document::parse_xml(strings, text.as_bytes()).map_err(|e| {
         Error::new(ErrorCode::Fodc0006, format!("not well-formed XML: {e}"))
     })?;
+    if let Some(name) = undeclared_entity(&doc) {
+        return Err(Error::new(
+            ErrorCode::Fodc0006,
+            format!("undeclared entity &{name};"),
+        ));
+    }
     let node = doc.document_node();
     let id = ctx.docs.store_created(doc, fragment, ctx.static_ctx.base_uri());
     Ok(Sequence::from(Node::dom(id, node)))

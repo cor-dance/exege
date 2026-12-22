@@ -24,6 +24,14 @@ use crate::xpath::{DynamicContext, Expr, HostFunctions, parse};
 use crate::{Error, ErrorCode, Result};
 
 /// One segment of a parsed [`ValueTemplate`].
+///
+/// ```
+/// use exege::xslt::ValueTemplate;
+/// // All text is one literal part, so nothing needs evaluating.
+/// assert!(ValueTemplate::parse("a {{b}}")?.is_literal());
+/// assert!(!ValueTemplate::parse("a {b}")?.is_literal());
+/// # Ok::<(), exege::Error>(())
+/// ```
 #[derive(Clone, Debug, PartialEq)]
 pub enum TemplatePart {
     Literal(Box<str>),

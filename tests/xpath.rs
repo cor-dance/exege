@@ -1925,3 +1925,19 @@ fn range_positions_do_not_materialize_unselected_items() {
         ErrorCode::LimitExceeded
     );
 }
+
+#[test]
+fn compiled_arithmetic_uses_xpath_1_compatibility_mode() {
+    let mut sc = StaticContext::new();
+    sc.set_compat(true);
+    let ctx = DynamicContext::new(DocSet::new()).with_static(sc.clone());
+    for expr in ["1 div 3", "9007199254740993 + 0", "1 div 0"] {
+        let compiled = sc.compile(expr).unwrap().evaluate(&ctx).unwrap();
+        let direct = parse(expr).unwrap().evaluate(&ctx).unwrap();
+        assert_eq!(
+            compiled.first().unwrap().as_atomic(),
+            direct.first().unwrap().as_atomic(),
+            "{expr}"
+        );
+    }
+}

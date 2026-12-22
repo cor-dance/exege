@@ -52,6 +52,10 @@ use crate::{Error, ErrorCode, Result};
 const FN_NS: &str = "http://www.w3.org/2005/xpath-functions";
 const ERR_NS: &str = "http://www.w3.org/2005/xqt-errors";
 const DEFAULT_MAX_DEPTH: usize = 256;
+
+/// The namespace of `exsl:node-set`. XSLT 1.0 stylesheets use it to
+/// select within a temporary tree, which later versions allow without.
+const EXSL_NS: &str = "http://exslt.org/common";
 const DEFAULT_MAX_OUTPUT_NODES: usize = 1_000_000;
 const DEFAULT_MAX_SEQUENCE_LEN: usize = 1_000_000;
 
@@ -159,6 +163,36 @@ impl core::fmt::Debug for TextSource {
 pub trait MessageListener {
     /// Takes one message as XML text. `terminate` is set when the
     /// message ends the transformation.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::ErrorCode;
+    /// use exege::xslt::{MessageListener, Stylesheet, TransformOptions};
+    /// use std::{cell::RefCell, rc::Rc};
+    ///
+    /// #[derive(Default)]
+    /// struct Log(RefCell<Vec<(String, bool)>>);
+    /// impl MessageListener for Log {
+    ///     fn message(&self, xml: &str, terminate: bool) {
+    ///         self.0.borrow_mut().push((xml.into(), terminate));
+    ///     }
+    /// }
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    ///   <xsl:template match="/"><xsl:message>one</xsl:message>
+    ///     <xsl:message terminate="yes">two</xsl:message></xsl:template>
+    /// </xsl:stylesheet>"#;
+    /// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+    /// let log = Rc::new(Log::default());
+    /// let opts = TransformOptions::new().with_message_listener(log.clone());
+    /// let src = Document::parse_xml(&strings, b"<a/>")?;
+    /// let e = sheet.transform_with(&src, &opts).err().unwrap();
+    /// assert_eq!(e.code(), ErrorCode::Xtmm9000);
+    /// let log = log.0.borrow();
+    /// assert_eq!(*log, [("one".into(), false), ("two".into(), true)]);
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
     fn message(&self, xml: &str, terminate: bool);
 }
 
@@ -173,7 +207,34 @@ impl core::fmt::Debug for MessageSink {
 
 impl TransformOptions {
     /// Sends messages to `listener`. Without one they are dropped.
-    /// See [`MessageListener`].
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xslt::{MessageListener, Stylesheet, TransformOptions};
+    /// use std::{cell::Cell, rc::Rc};
+    ///
+    /// #[derive(Default)]
+    /// struct Count(Cell<usize>);
+    /// impl MessageListener for Count {
+    ///     fn message(&self, _xml: &str, _terminate: bool) {
+    ///         self.0.set(self.0.get() + 1);
+    ///     }
+    /// }
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    ///   <xsl:template match="a"><xsl:message select="."/><a/></xsl:template>
+    /// </xsl:stylesheet>"#;
+    /// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+    /// let src = Document::parse_xml(&strings, b"<a/>")?;
+    /// let count = Rc::new(Count::default());
+    /// let opts = TransformOptions::new().with_message_listener(count.clone());
+    /// sheet.transform_with(&src, &opts)?;
+    /// // The result is the same when nobody listens.
+    /// assert_eq!(sheet.transform(&src)?.to_xml()?, "<a/>");
+    /// assert_eq!(count.0.get(), 1);
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
     pub fn with_message_listener(
         mut self,
         listener: Rc<dyn MessageListener>,
@@ -187,13 +248,32 @@ impl TransformOptions {
     /// other templates.
     ///
     /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
     /// use exege::xdm::{Atomic, Sequence};
-    /// use exege::xslt::TransformOptions;
+    /// use exege::xslt::{Stylesheet, TransformOptions};
     /// use exi::OwnedName;
-    /// let one = Sequence::from(Atomic::integer(1));
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    ///   <xsl:template match="/">
+    ///     <xsl:param name="n"/>
+    ///     <o n="{$n}"><xsl:apply-templates/></o>
+    ///   </xsl:template>
+    ///   <xsl:template match="r">
+    ///     <xsl:param name="n" select="'none'"/>
+    ///     <xsl:param name="t" tunnel="yes"/>
+    ///     <xsl:value-of select="$n, $t"/>
+    ///   </xsl:template>
+    /// </xsl:stylesheet>"#;
+    /// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+    /// let int = |n| Sequence::from(Atomic::integer(n));
     /// let opts = TransformOptions::new()
-    ///     .with_template_param(OwnedName::new("", "n"), one, false);
-    /// # let _ = opts;
+    ///     .with_template_param(OwnedName::new("", "n"), int(1), false)
+    ///     .with_template_param(OwnedName::new("", "t"), int(2), true);
+    /// let src = Document::parse_xml(&strings, b"<r/>")?;
+    /// let out = sheet.transform_with(&src, &opts)?;
+    /// assert_eq!(out.to_xml()?, "<o n=\"1\">none 2</o>");
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
     /// ```
     pub fn with_template_param(
         mut self,
@@ -212,11 +292,26 @@ impl TransformOptions {
     /// Starts by calling a public `xsl:function` (XSLT 4.0 §2.4).
     ///
     /// ```
-    /// use exege::xslt::TransformOptions;
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::{Atomic, Sequence};
+    /// use exege::xslt::{Stylesheet, TransformOptions};
     /// use exi::OwnedName;
-    /// let f = OwnedName::new("urn:app", "main");
-    /// let opts = TransformOptions::new().with_initial_function(f, vec![]);
-    /// # let _ = opts;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns:a="urn:app" exclude-result-prefixes="a">
+    ///   <xsl:function name="a:main" visibility="public">
+    ///     <xsl:param name="n"/>
+    ///     <o><xsl:value-of select="$n * 2"/></o>
+    ///   </xsl:function>
+    /// </xsl:stylesheet>"#;
+    /// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+    /// let main = OwnedName::new("urn:app", "main");
+    /// let args = vec![Sequence::from(Atomic::integer(21))];
+    /// let opts = TransformOptions::new().with_initial_function(main, args);
+    /// let src = Document::parse_xml(&strings, b"<r/>")?;
+    /// let out = sheet.transform_with(&src, &opts)?;
+    /// assert_eq!(out.to_xml()?, "<o>42</o>");
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
     /// ```
     pub fn with_initial_function(
         mut self,
@@ -232,11 +327,21 @@ impl TransformOptions {
     /// must belong to the documents given to [`Stylesheet::execute`].
     ///
     /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
     /// use exege::xdm::{Atomic, Sequence};
-    /// use exege::xslt::TransformOptions;
+    /// use exege::xslt::{Stylesheet, TransformOptions};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    ///   <xsl:template match="."><o><xsl:value-of select=". + 1"/></o></xsl:template>
+    /// </xsl:stylesheet>"#;
+    /// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
     /// let opts = TransformOptions::new()
     ///     .with_initial_selection(Sequence::from(Atomic::integer(1)));
-    /// # let _ = opts;
+    /// let src = Document::parse_xml(&strings, b"<r/>")?;
+    /// let out = sheet.transform_with(&src, &opts)?;
+    /// assert_eq!(out.to_xml()?, "<o>2</o>");
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
     /// ```
     pub fn with_initial_selection(mut self, items: Sequence) -> Self {
         self.initial_items = Some(items);
@@ -528,6 +633,33 @@ pub struct TransformOutput<'g, P = Document<'g>> {
 }
 
 /// One result of [`Stylesheet::execute`].
+///
+/// ```
+/// # use exi::dom::Document;
+/// # use exi::strings::{GlobalConfig, GlobalStrings};
+/// use exege::xdm::DocSet;
+/// use exege::xslt::{Stylesheet, TransformOptions};
+/// use exi::OwnedName;
+/// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+/// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+///   <xsl:template name="go">
+///     <main/>
+///     <xsl:result-document href="n.json" method="json">
+///       <xsl:sequence select="[1, 2]"/>
+///     </xsl:result-document>
+///   </xsl:template>
+/// </xsl:stylesheet>"#;
+/// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+/// let opts = TransformOptions::new()
+///     .with_initial_template(OwnedName::new("", "go"))
+///     .with_base_output_uri("http://example.com/out/");
+/// let docs = DocSet::new().with_strings(&strings);
+/// let out = sheet.execute(&docs, None, &opts)?;
+/// assert_eq!(out[1].uri.as_deref(), Some("http://example.com/out/n.json"));
+/// assert_eq!(out[1].output.method(), "json");
+/// assert_eq!(out[1].serialize(&docs)?, "[1,2]");
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
 #[derive(Clone, Debug)]
 pub struct ResultDocument {
     /// The absolute URI of the result, if it has one.
@@ -737,6 +869,29 @@ impl Stylesheet {
     /// Transforms `source` with explicit [`TransformOptions`],
     /// returning both the primary result document and any secondary
     /// `xsl:result-document` outputs.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xslt::{Stylesheet, TransformOptions};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    ///   <xsl:template match="/"><index/>
+    ///     <xsl:for-each select="r/p"><xsl:result-document href="{@id}.xml">
+    ///       <page><xsl:value-of select="."/></page>
+    ///     </xsl:result-document></xsl:for-each>
+    ///   </xsl:template>
+    /// </xsl:stylesheet>"#;
+    /// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+    /// let src = br#"<r><p id="a">A</p><p id="b">B</p></r>"#;
+    /// let src = Document::parse_xml(&strings, src)?;
+    /// let out = sheet.transform_full(&src, &TransformOptions::new())?;
+    /// assert_eq!(out.primary.to_xml()?, "<index/>");
+    /// let (uri, page) = &out.secondary[1];
+    /// assert_eq!(uri.as_ref(), "b.xml");
+    /// assert_eq!(page.to_xml()?, "<page>B</page>");
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
     pub fn transform_full<'g>(
         &self,
         source: &Document<'g>,
@@ -827,7 +982,28 @@ impl Stylesheet {
     /// trees may have any number of children, and all nodes belong to
     /// `docs`.
     ///
-    /// See [`ResultDocument::serialize`] for an example.
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::{DocSet, Node};
+    /// use exege::xslt::{Stylesheet, TransformOptions};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    ///   <xsl:template match="/">text<a/><b/></xsl:template>
+    /// </xsl:stylesheet>"#;
+    /// let sheet = Stylesheet::compile(&Document::parse_xml(&strings, xsl)?)?;
+    /// let src = Document::parse_xml(&strings, b"<in/>")?;
+    /// let mut docs = DocSet::new();
+    /// let id = docs.add(&src);
+    /// let node = Node::dom(id, src.document_node());
+    /// let out = sheet.execute(&docs, Some(&node), &TransformOptions::new())?;
+    /// assert_eq!(out.len(), 1);
+    /// let tree = out[0].value.first().unwrap().as_node().unwrap();
+    /// let view = docs.get(tree.doc_id()).unwrap();
+    /// let (_, root) = tree.as_dom().unwrap();
+    /// assert_eq!(view.children(root).len(), 3);
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
     pub fn execute<'g>(
         &self,
         docs: &DocSet<'_, 'g>,
@@ -1367,7 +1543,7 @@ pub(crate) const SYSTEM_PROPERTIES: &[(&str, &str)] = &[
     ("product-version", env!("CARGO_PKG_VERSION")),
     ("is-schema-aware", "no"),
     ("supports-serialization", "yes"),
-    ("supports-backwards-compatibility", "no"),
+    ("supports-backwards-compatibility", "yes"),
     ("supports-namespace-axis", "yes"),
     ("supports-streaming", "no"),
     ("supports-dynamic-evaluation", "yes"),
@@ -1419,6 +1595,10 @@ impl<'g> HostFunctions<'g> for XsltHost<'_, '_, 'g> {
         args: &[Sequence],
         ctx: &DynamicContext<'_, 'g>,
     ) -> Option<Result<Sequence>> {
+        if let ([tree], true) = (args, name.as_name().is(EXSL_NS, "node-set"))
+        {
+            return Some(Ok(tree.clone()));
+        }
         if name.as_name().uri() == FN_NS {
             match (name.as_name().local_name(), args.len()) {
                 ("current-output-uri", 0) => {
@@ -2418,7 +2598,8 @@ fn function_available(
         None => (0..=16)
             .any(|n| crate::xpath::eval::function_available(uri, local, n)),
     };
-    Ok(Sequence::from(Atomic::boolean(user || xslt || builtin)))
+    let node_set = name.is(EXSL_NS, "node-set") && fits(1);
+    Ok(Sequence::from(Atomic::boolean(user || xslt || builtin || node_set)))
 }
 
 fn parse_qname_in_sc(raw: &str, sc: &StaticContext) -> Result<OwnedName> {
@@ -3462,6 +3643,16 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                             None => " ".to_string(),
                         };
                         let seq = sel.evaluate_with_host(&ictx, self.host)?;
+                        let seq = match seq.first() {
+                            // As in XSLT 1.0 (XSLT 4.0 §11.4.3).
+                            Some(first)
+                                if separator.is_none()
+                                    && static_ctx.is_compat() =>
+                            {
+                                Sequence::one(first.clone())
+                            }
+                            _ => seq,
+                        };
                         join_seq(&seq, &sep, &ictx)?
                     } else {
                         self.eval_body_text(body, &local_ctx)?
