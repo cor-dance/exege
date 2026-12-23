@@ -222,7 +222,7 @@ pub(super) fn check(
             }
             I::ValueOf { body, .. }
             | I::Map { body, .. }
-            | I::Document(body)
+            | I::Document(body, _)
             | I::Array(body)
             | I::MapEntry { value: body, .. } => check(body, used)?,
             I::ForEach { select, body, .. }

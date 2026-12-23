@@ -1041,6 +1041,28 @@ pub struct EvaluateSpec {
 /// assert_eq!(sheet.transform(&src)?.to_xml()?, "<o><small/><i>1</i><i>2</i><i>3</i></o>");
 /// # Ok::<(), Box<dyn core::error::Error>>(())
 /// ```
+/// How constructed or read nodes are validated against a schema.
+///
+/// ```
+/// use exege::xslt::Validation;
+/// assert_ne!(Validation::Strict, Validation::Strip);
+/// ```
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Validation {
+    Strict,
+    Lax,
+    Preserve,
+    Strip,
+}
+
+/// Optional `validation` / `type` specification on a constructing
+/// instruction.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ValidationSpec {
+    pub validation: Option<Validation>,
+    pub type_name: Option<OwnedName>,
+}
+
 #[derive(Clone, Debug)]
 pub enum Instruction {
     LiteralElement {
@@ -1048,6 +1070,7 @@ pub enum Instruction {
         attrs: Vec<(OwnedName, ValueTemplate)>,
         use_attribute_sets: Vec<OwnedName>,
         namespaces: Vec<(Option<Box<str>>, Box<str>)>,
+        validation: ValidationSpec,
         body: Vec<Instruction>,
         static_ctx: StaticContext,
     },
@@ -1102,6 +1125,7 @@ pub enum Instruction {
     Copy {
         select: Option<Expr>,
         use_attribute_sets: Vec<OwnedName>,
+        validation: ValidationSpec,
         body: Vec<Instruction>,
         /// Whether an element's namespaces are copied.
         namespaces: bool,
@@ -1114,12 +1138,14 @@ pub enum Instruction {
         select: Expr,
         namespaces: bool,
         accumulators: bool,
+        validation: ValidationSpec,
         static_ctx: StaticContext,
     },
     Element {
         name: ValueTemplate,
         namespace: Option<ValueTemplate>,
         use_attribute_sets: Vec<OwnedName>,
+        validation: ValidationSpec,
         body: Vec<Instruction>,
         static_ctx: StaticContext,
     },
@@ -1128,6 +1154,7 @@ pub enum Instruction {
         name: ValueTemplate,
         namespace: Option<ValueTemplate>,
         select: Option<Expr>,
+        validation: ValidationSpec,
         body: Vec<Instruction>,
         static_ctx: StaticContext,
     },
@@ -1229,6 +1256,7 @@ pub enum Instruction {
         /// Serialization attributes, which override the definition.
         params: Vec<(Box<str>, ValueTemplate)>,
         use_maps: Vec<OwnedName>,
+        validation: ValidationSpec,
         body: Vec<Instruction>,
         static_ctx: StaticContext,
     },
@@ -1259,12 +1287,13 @@ pub enum Instruction {
     /// `xsl:array-member`, inside `xsl:array`.
     ArrayMember(Vec<Instruction>),
     /// `xsl:document`: a new document node.
-    Document(Vec<Instruction>),
+    Document(Vec<Instruction>, ValidationSpec),
     /// `xsl:source-document`: the body with the document at `href` as
     /// the context item.
     SourceDocument {
         accumulators: Option<Vec<OwnedName>>,
         href: ValueTemplate,
+        validation: ValidationSpec,
         body: Vec<Instruction>,
         static_ctx: StaticContext,
     },
@@ -1956,6 +1985,7 @@ pub struct CompileOptions<'r, 'g> {
     base_uri: Option<Box<str>>,
     max_depth: usize,
     max_modules: usize,
+    schemas: Vec<(Box<str>, Vec<u8>)>,
 }
 
 impl<'r, 'g> Default for CompileOptions<'r, 'g> {
@@ -1982,6 +2012,7 @@ impl<'r, 'g> CompileOptions<'r, 'g> {
             base_uri: None,
             max_depth: 32,
             max_modules: 256,
+            schemas: Vec::new(),
         }
     }
 
@@ -2116,6 +2147,24 @@ impl<'r, 'g> CompileOptions<'r, 'g> {
         self.max_depth
     }
 
+    /// Registers an XSD schema document (by URI or location) for
+    /// `xsl:import-schema` and `xs:include`/`xs:import`.
+    ///
+    /// ```
+    /// use exege::xslt::CompileOptions;
+    /// let opts: CompileOptions<'_, '_> = CompileOptions::new()
+    ///     .with_schema("types.xsd", b"<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'/>");
+    /// assert!(opts.base_uri().is_none());
+    /// ```
+    pub fn with_schema(
+        mut self,
+        uri: impl Into<Box<str>>,
+        xsd: impl Into<Vec<u8>>,
+    ) -> Self {
+        self.schemas.push((uri.into(), xsd.into()));
+        self
+    }
+
     /// Returns the maximum total number of modules loaded.
     ///
     /// ```
@@ -2159,7 +2208,7 @@ pub(crate) struct GlobalDecl {
 /// assert_eq!(sheet.template_count(), 1);
 /// # Ok::<(), Box<dyn core::error::Error>>(())
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Stylesheet {
     pub(crate) multiple_match: Vec<(ModeName, bool)>,
     pub(crate) modes: Vec<(ModeName, OnNoMatch)>,
@@ -2181,6 +2230,21 @@ pub struct Stylesheet {
     pub(crate) context: Option<ContextDecl>,
     /// Parameters that `xsl:use-package` sets, by package.
     pub(crate) package_params: Vec<(usize, ParamDecl)>,
+    /// Compiled XSD grammars from `xsl:import-schema`, if any.
+    pub(crate) schema: Option<Rc<exi::grammar::GrammarSet>>,
+    /// Whether `input-type-annotations="strip"` was set.
+    pub(crate) strip_input_annotations: bool,
+}
+
+impl core::fmt::Debug for Stylesheet {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Stylesheet")
+            .field("version", &self.version)
+            .field("templates", &self.templates.len())
+            .field("functions", &self.functions.len())
+            .field("has_schema", &self.schema.is_some())
+            .finish()
+    }
 }
 
 /// The output definitions and character maps of one package.
@@ -2310,6 +2374,10 @@ struct ModuleCompiler<'r, 'g> {
     space_rules: Vec<SpaceRule>,
     attribute_sets: Vec<AttributeSetDecl>,
     accumulators: Vec<Accumulator>,
+    #[cfg_attr(not(feature = "xml"), allow(dead_code))]
+    schema_docs: Vec<(Box<str>, Vec<u8>)>,
+    #[cfg_attr(not(feature = "xml"), allow(dead_code))]
+    schema_roots: Vec<Box<str>>,
 }
 
 /// What belongs to one package while it is compiled.
@@ -2350,6 +2418,8 @@ struct Local<'g> {
     open_rules: Vec<ModeName>,
     /// `input-type-annotations="strip"` (true) or `"preserve"`.
     annotations: Option<bool>,
+    /// Compiled XSD grammars from `xsl:import-schema`, if any.
+    schema: Option<Rc<exi::grammar::GrammarSet>>,
     /// Values for static parameters.
     static_params: Vec<(OwnedName, crate::xdm::Sequence)>,
     /// Every module's `xsl:decimal-format` declarations so far.
@@ -2392,6 +2462,7 @@ impl Local<'_> {
             enclosing: Vec::new(),
             open_rules: Vec::new(),
             annotations: None,
+            schema: None,
             static_params,
             decimal_formats: Vec::new(),
             aliases: Vec::new(),
@@ -2422,6 +2493,8 @@ impl Local<'_> {
             enclosed: false,
             statics: Rc::from(self.statics.clone()),
             base_uri,
+            schema: self.schema.clone(),
+            default_validation: None,
         }
     }
 }
@@ -2662,6 +2735,9 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                 }
                 "use-package" => {
                     self.use_package(child, &view, &st, base_uri)?;
+                }
+                "import-schema" => {
+                    self.collect_schema(child, &view, &st, base_uri)?;
                 }
                 "function" => {
                     self.bare_function(child, &view);
@@ -3088,10 +3164,12 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                 continue;
             }
             if local == "import-schema" && !forwards_compatible(child, &view) {
+                #[cfg(not(feature = "xml"))]
                 return Err(Error::new(
                     ErrorCode::Xtse1650,
-                    "schema import requires schema awareness",
+                    "schema import requires feature xml",
                 ));
+                continue;
             }
             if local == "import" {
                 if seen_non_import {
@@ -4411,7 +4489,21 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
             }
             let code = match symbol.kind {
                 Kind::Template => ErrorCode::Xtse0650,
-                Kind::Function => ErrorCode::Xpst0017,
+                Kind::Function => {
+                    if symbol.arity == 1
+                        && self
+                            .local
+                            .schema
+                            .as_deref()
+                            .and_then(|s| {
+                                s.simple_type_id(&symbol.uri, &symbol.local)
+                            })
+                            .is_some()
+                    {
+                        continue;
+                    }
+                    ErrorCode::Xpst0017
+                }
                 Kind::AttributeSet => ErrorCode::Xtse0710,
                 Kind::Variable => ErrorCode::Xpst0008,
                 Kind::Type => ErrorCode::Xpst0051,
@@ -4954,9 +5046,20 @@ impl Stylesheet {
             space_rules: Vec::new(),
             attribute_sets: Vec::new(),
             accumulators: Vec::new(),
+            schema_docs: Vec::new(),
+            schema_roots: Vec::new(),
         };
         let mut doc = module_copy(doc, opts.root)?;
         compiler.prepare(&mut doc, opts.base_uri.as_deref())?;
+        #[cfg(feature = "xml")]
+        if !compiler.schema_roots.is_empty() {
+            let schema = compile_schemas(
+                &compiler.schema_docs,
+                &compiler.schema_roots,
+                &opts.schemas,
+            )?;
+            compiler.local.schema = Some(Rc::new(schema));
+        }
         let version =
             compiler.compile_module(&doc, opts.base_uri.as_deref(), None)?;
         compiler.finish_package()?;
@@ -5036,6 +5139,8 @@ impl Stylesheet {
             context: compiler.local.context,
             links: compiler.links,
             package_params: compiler.package_params,
+            schema: compiler.local.schema,
+            strip_input_annotations: compiler.local.annotations == Some(true),
         })
     }
 
@@ -5053,6 +5158,23 @@ impl Stylesheet {
     /// ```
     pub fn version(&self) -> &str {
         &self.version
+    }
+
+    /// Returns the compiled schema [`exi::grammar::GrammarSet`] from
+    /// `xsl:import-schema`, if any.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xslt::Stylesheet;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let xsl = br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"/>"#;
+    /// let doc = Document::parse_xml(&strings, xsl)?;
+    /// assert!(Stylesheet::compile(&doc)?.schema().is_none());
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    pub fn schema(&self) -> Option<&Rc<exi::grammar::GrammarSet>> {
+        self.schema.as_ref()
     }
 
     /// Whether there is a template with this name.
@@ -5182,6 +5304,8 @@ struct CompileState {
     /// Static parameters and variables so far, for `use-when`.
     statics: Rc<[(OwnedName, crate::xdm::Sequence)]>,
     base_uri: Option<Rc<str>>,
+    schema: Option<Rc<exi::grammar::GrammarSet>>,
+    default_validation: Option<Validation>,
 }
 
 impl CompileState {
@@ -5580,25 +5704,31 @@ fn update_state(
             doc.attribute(el, (XSL_NS, name))
         }
     };
-    let constructs = !is_xsl
-        || matches!(
-            doc.node_name(el),
-            "element"
-                | "attribute"
-                | "copy"
-                | "copy-of"
-                | "document"
-                | "result-document"
-        );
-    if matches!(attr("default-validation").as_deref(), Some("strict"))
-        || constructs
-            && (attr("type").is_some()
-                || matches!(attr("validation").as_deref(), Some("strict")))
+    if let Some(dv) = attr("default-validation") {
+        state.default_validation = Some(parse_validation(&dv)?);
+    }
+    #[cfg(not(feature = "xml"))]
     {
-        return Err(Error::new(
-            ErrorCode::Xtse1660,
-            "schema validation requires schema awareness",
-        ));
+        let constructs = !is_xsl
+            || matches!(
+                doc.node_name(el),
+                "element"
+                    | "attribute"
+                    | "copy"
+                    | "copy-of"
+                    | "document"
+                    | "result-document"
+            );
+        if matches!(attr("default-validation").as_deref(), Some("strict"))
+            || constructs
+                && (attr("type").is_some()
+                    || matches!(attr("validation").as_deref(), Some("strict")))
+        {
+            return Err(Error::new(
+                ErrorCode::Xtse1660,
+                "schema validation requires schema awareness",
+            ));
+        }
     }
 
     let default_mode = if is_xsl {
@@ -5755,6 +5885,9 @@ fn build_static_context(
     }
     sc.set_item_types(state.item_types.clone());
     sc.set_bare_functions(state.bare_functions.clone());
+    if let Some(schema) = &state.schema {
+        sc = sc.with_schema(schema.clone());
+    }
     sc.package = state.package;
     sc.original.clone_from(&state.original);
     for (name, df) in state.decimal_formats.iter() {
@@ -6646,11 +6779,13 @@ fn compile_literal_element(
     if !flag(inherit, true)? {
         body.insert(0, Instruction::NoInherit);
     }
+    let validation = parse_validation_spec(el, false, view, &state)?;
     Ok(Instruction::LiteralElement {
         name,
         attrs,
         use_attribute_sets,
         namespaces,
+        validation,
         body,
         static_ctx: sc,
     })
@@ -7488,12 +7623,14 @@ fn compile_xsl_instr(
                 view,
                 &state,
             )?;
+            let validation = parse_validation_spec(el, true, view, &state)?;
             Instruction::Copy {
                 select: doc
                     .attribute(el, "select")
                     .map(|raw| xpath(&raw, el, view, &state))
                     .transpose()?,
                 use_attribute_sets,
+                validation,
                 body: element_body(el, view, &state, "inherit-namespaces")?,
                 namespaces: flag(doc.attribute(el, "copy-namespaces"), true)?,
                 static_ctx: sc,
@@ -7503,6 +7640,7 @@ fn compile_xsl_instr(
             let raw_sel = doc.attribute(el, "select").ok_or_else(|| {
                 Error::new(ErrorCode::Xtse0010, "xsl:copy-of missing 'select'")
             })?;
+            let validation = parse_validation_spec(el, true, view, &state)?;
             Instruction::CopyOf {
                 select: xpath(&raw_sel, el, view, &state)?,
                 namespaces: flag(doc.attribute(el, "copy-namespaces"), true)?,
@@ -7510,6 +7648,7 @@ fn compile_xsl_instr(
                     doc.attribute(el, "copy-accumulators"),
                     false,
                 )?,
+                validation,
                 static_ctx: sc,
             }
         }
@@ -7527,10 +7666,12 @@ fn compile_xsl_instr(
                 view,
                 &state,
             )?;
+            let validation = parse_validation_spec(el, true, view, &state)?;
             Instruction::Element {
                 name: avt(&raw_name, el, view, &state)?,
                 namespace,
                 use_attribute_sets,
+                validation,
                 body: element_body(el, view, &state, "inherit-namespaces")?,
                 static_ctx: sc,
             }
@@ -7552,11 +7693,13 @@ fn compile_xsl_instr(
             } else {
                 Vec::new()
             };
+            let validation = parse_validation_spec(el, true, view, &state)?;
             Instruction::Attribute {
                 separator: separator()?,
                 name: avt(&raw_name, el, view, &state)?,
                 namespace,
                 select,
+                validation,
                 body,
                 static_ctx: sc,
             }
@@ -8040,6 +8183,7 @@ fn compile_xsl_instr(
                     params.push((key.into(), template));
                 }
             }
+            let validation = parse_validation_spec(el, true, view, &state)?;
             Instruction::ResultDocument {
                 href: avt(&raw_href, el, view, &state)?,
                 format: doc
@@ -8052,6 +8196,7 @@ fn compile_xsl_instr(
                     el,
                     view,
                 )?,
+                validation,
                 body: compile_body(el, view, &state)?,
                 static_ctx: sc,
             }
@@ -8115,7 +8260,10 @@ fn compile_xsl_instr(
         "array-member" => Instruction::ArrayMember(compile_branch(
             el, "select", view, &state, &sc,
         )?),
-        "document" => Instruction::Document(compile_body(el, view, &state)?),
+        "document" => {
+            let validation = parse_validation_spec(el, true, view, &state)?;
+            Instruction::Document(compile_body(el, view, &state)?, validation)
+        }
         "source-document" => {
             let href = doc.attribute(el, "href").ok_or_else(|| {
                 Error::new(
@@ -8133,9 +8281,11 @@ fn compile_xsl_instr(
                     ));
                 })?;
             }
+            let validation = parse_validation_spec(el, true, view, &state)?;
             Instruction::SourceDocument {
                 accumulators: applicable(el, view)?,
                 href: avt(&href, el, view, &state)?,
+                validation,
                 body,
                 static_ctx: sc,
             }
@@ -8614,5 +8764,319 @@ fn parse_space_name_test(tok: &str) -> Result<NameTest> {
             prefix: None,
             local: tok.into(),
         }))
+    }
+}
+
+fn parse_validation(raw: &str) -> Result<Validation> {
+    match raw.trim() {
+        "strict" => Ok(Validation::Strict),
+        "lax" => Ok(Validation::Lax),
+        "preserve" => Ok(Validation::Preserve),
+        "strip" => Ok(Validation::Strip),
+        _ => Err(Error::new(
+            ErrorCode::Xtse0020,
+            format!("invalid validation mode '{raw}'"),
+        )),
+    }
+}
+
+fn parse_validation_spec(
+    el: NodeId,
+    is_xsl: bool,
+    view: &TreeView<'_, '_>,
+    state: &CompileState,
+) -> Result<ValidationSpec> {
+    let doc = view.document();
+    let attr = |name: &str| {
+        if is_xsl {
+            doc.attribute(el, name)
+        } else {
+            doc.attribute(el, (XSL_NS, name))
+        }
+    };
+    let val_attr = attr("validation");
+    let type_attr = attr("type");
+    if val_attr.is_some() && type_attr.is_some() {
+        return Err(Error::new(
+            ErrorCode::Xtse1505,
+            "cannot specify both 'validation' and 'type'",
+        ));
+    }
+    let validation = match val_attr {
+        Some(v) => Some(parse_validation(&v)?),
+        None if type_attr.is_none() => state.default_validation,
+        None => None,
+    };
+    let type_name = match type_attr {
+        Some(raw) => {
+            let name = resolve_attr_qname(&raw, el, view)?;
+            let n = name.as_name();
+            let builtin = n.uri() == "http://www.w3.org/2001/XMLSchema"
+                && (crate::xpath::eval::atomic_type_named(n.local_name())
+                    || matches!(
+                        n.local_name(),
+                        "anyType" | "anySimpleType" | "untyped"
+                    ));
+            let in_schema = state
+                .schema
+                .as_deref()
+                .is_some_and(|s| s.has_type(n.uri(), n.local_name()));
+            if !builtin && !in_schema {
+                return Err(Error::new(
+                    ErrorCode::Xtse1520,
+                    format!("unknown schema type {}", n.local_name()),
+                ));
+            }
+            Some(name)
+        }
+        None => None,
+    };
+    Ok(ValidationSpec { validation, type_name })
+}
+
+#[cfg(feature = "xml")]
+fn schema_target_namespace(bytes: &[u8]) -> Option<String> {
+    let strings =
+        exi::strings::GlobalStrings::new(exi::strings::GlobalConfig::new())
+            .ok()?;
+    let doc = Document::parse_xml(&strings, bytes).ok()?;
+    let root = doc.root()?;
+    doc.attribute(root, "targetNamespace")
+}
+
+#[cfg(feature = "xml")]
+fn serialize_subtree(doc: &Document<'_>, el: NodeId) -> Result<Vec<u8>> {
+    let mut w = exi::xml::XmlWriter::new(
+        Vec::new(),
+        exi::xml::XmlWriterConfig::new()
+            .prefixes(exi::xml::PrefixPolicy::FromEvents),
+    );
+    doc.write_subtree(el, &mut w)?;
+    w.end_document()?;
+    Ok(w.into_sink())
+}
+
+#[cfg(feature = "xml")]
+const BUILTIN_XML_XSD: &[u8] = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://www.w3.org/XML/1998/namespace">
+  <xs:attribute name="lang" type="xs:string"/>
+  <xs:attribute name="space" type="xs:NCName"/>
+  <xs:attribute name="base" type="xs:anyURI"/>
+  <xs:attribute name="id" type="xs:ID"/>
+</xs:schema>"#;
+
+#[cfg(feature = "xml")]
+fn compile_schemas(
+    docs: &[(Box<str>, Vec<u8>)],
+    roots: &[Box<str>],
+    extra: &[(Box<str>, Vec<u8>)],
+) -> Result<exi::grammar::GrammarSet> {
+    const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+    let mut compiler = exi::xsd::XsdCompiler::new();
+    let mut has_xml = false;
+    for (uri, bytes) in docs {
+        if schema_target_namespace(bytes).as_deref() == Some(XML_NS) {
+            has_xml = true;
+        }
+        compiler = compiler.document(uri, bytes);
+    }
+    for (uri, bytes) in extra {
+        if !docs.iter().any(|(u, _)| u == uri) {
+            if schema_target_namespace(bytes).as_deref() == Some(XML_NS) {
+                has_xml = true;
+            }
+            compiler = compiler.document(uri, bytes);
+        }
+    }
+    let mut root_refs: Vec<&str> = roots.iter().map(Box::as_ref).collect();
+    if !has_xml {
+        compiler = compiler.document("__builtin_xml.xsd", BUILTIN_XML_XSD);
+        root_refs.push("__builtin_xml.xsd");
+    }
+    compiler
+        .compile_documents(root_refs)
+        .map_err(|e| Error::new(ErrorCode::Xtse0210, e.to_string()))
+}
+
+impl<'r, 'g> ModuleCompiler<'r, 'g> {
+    fn collect_schema(
+        &mut self,
+        el: NodeId,
+        view: &TreeView<'_, '_>,
+        state: &CompileState,
+        base_uri: Option<&str>,
+    ) -> Result<()> {
+        #[cfg(not(feature = "xml"))]
+        {
+            let _ = (el, view, state, base_uri);
+            return Err(Error::new(
+                ErrorCode::Xtse1650,
+                "schema import requires feature xml",
+            ));
+        }
+        #[cfg(feature = "xml")]
+        {
+            const XS_NS: &str = "http://www.w3.org/2001/XMLSchema";
+            let doc = view.document();
+            let loc = doc.attribute(el, "schema-location");
+            let ns = doc.attribute(el, "namespace");
+            let inline = view.children(el).into_iter().find(|&c| {
+                view.node_name(c).is_some_and(|n| {
+                    n.uri() == XS_NS && n.local_name() == "schema"
+                })
+            });
+            if loc.is_some() && inline.is_some() {
+                return Err(Error::new(
+                    ErrorCode::Xtse0215,
+                    "xsl:import-schema cannot have both schema-location and inline xs:schema",
+                ));
+            }
+            if let Some(schema_el) = inline {
+                let tns = doc
+                    .attribute(schema_el, "targetNamespace")
+                    .unwrap_or_default();
+                if let Some(ref want) = ns {
+                    if want != &tns {
+                        return Err(Error::new(
+                            ErrorCode::Xtse0220,
+                            "schema targetNamespace does not match namespace attribute",
+                        ));
+                    }
+                }
+                let bytes = serialize_subtree(doc, schema_el)?;
+                let id: Box<str> =
+                    format!("__inline_schema_{}.xsd", self.schema_docs.len())
+                        .into();
+                self.schema_docs.push((id.clone(), bytes));
+                self.schema_roots.push(id);
+                return Ok(());
+            }
+            if let Some(href) = loc {
+                let base = module_base(el, view, state, base_uri);
+                let norm: Box<str> =
+                    normalize_relative_path(&href, base.as_deref())
+                        .unwrap_or_else(|_| href.clone())
+                        .into();
+                let bytes = if let Some((_, b)) = self
+                    .opts
+                    .schemas
+                    .iter()
+                    .find(|(u, _)| u == &norm || u.as_ref() == href)
+                {
+                    b.clone()
+                } else if let Some(resolver) = self.opts.resolver {
+                    let found = resolver.resolve(&href, base.as_deref())?;
+                    found
+                        .document
+                        .to_xml()
+                        .map_err(|e| {
+                            Error::new(ErrorCode::Xtse0165, e.to_string())
+                        })?
+                        .into_bytes()
+                } else {
+                    return Err(Error::new(
+                        ErrorCode::Xtse0165,
+                        format!("cannot resolve schema-location '{href}'"),
+                    ));
+                };
+                if let Some(ref want) = ns {
+                    let tns =
+                        schema_target_namespace(&bytes).unwrap_or_default();
+                    if want != &tns {
+                        return Err(Error::new(
+                            ErrorCode::Xtse0220,
+                            "schema targetNamespace does not match namespace attribute",
+                        ));
+                    }
+                }
+                if !self.schema_docs.iter().any(|(u, _)| u == &norm) {
+                    self.schema_docs.push((norm.clone(), bytes.clone()));
+                    self.collect_schema_refs(&norm, &bytes);
+                }
+                if !self.schema_roots.contains(&norm) {
+                    self.schema_roots.push(norm);
+                }
+                return Ok(());
+            }
+            if let Some(want) = ns {
+                if want == XS_NS {
+                    return Ok(());
+                }
+                for (uri, bytes) in &self.opts.schemas {
+                    let tns =
+                        schema_target_namespace(bytes).unwrap_or_default();
+                    if tns == want {
+                        if !self.schema_docs.iter().any(|(u, _)| u == uri) {
+                            self.schema_docs
+                                .push((uri.clone(), bytes.clone()));
+                            self.collect_schema_refs(uri, bytes);
+                        }
+                        if !self.schema_roots.contains(uri) {
+                            self.schema_roots.push(uri.clone());
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "xml")]
+    fn collect_schema_refs(&mut self, base: &str, bytes: &[u8]) {
+        const XS_NS: &str = "http://www.w3.org/2001/XMLSchema";
+        let Ok(strings) = exi::strings::GlobalStrings::new(
+            exi::strings::GlobalConfig::new(),
+        ) else {
+            return;
+        };
+        let Ok(doc) = Document::parse_xml(&strings, bytes) else {
+            return;
+        };
+        let Some(root) = doc.root() else { return };
+        let mut stack = vec![root];
+        while let Some(el) = stack.pop() {
+            for c in doc.children(el) {
+                if doc.kind(c) == exi::dom::NodeKind::Element {
+                    stack.push(c);
+                }
+            }
+            let Some(name) = doc.name(el) else { continue };
+            if name.uri() != XS_NS
+                || !matches!(
+                    name.local_name(),
+                    "include" | "import" | "redefine"
+                )
+            {
+                continue;
+            }
+            let Some(loc) = doc.attribute(el, "schemaLocation") else {
+                continue;
+            };
+            let norm: Box<str> = normalize_relative_path(&loc, Some(base))
+                .unwrap_or_else(|_| loc.clone())
+                .into();
+            if self.schema_docs.iter().any(|(u, _)| u == &norm) {
+                continue;
+            }
+            let loaded = if let Some((_, b)) = self
+                .opts
+                .schemas
+                .iter()
+                .find(|(u, _)| u == &norm || u.as_ref() == loc)
+            {
+                Some(b.clone())
+            } else if let Some(resolver) = self.opts.resolver {
+                resolver
+                    .resolve(&loc, Some(base))
+                    .ok()
+                    .and_then(|found| found.document.to_xml().ok())
+                    .map(String::into_bytes)
+            } else {
+                None
+            };
+            if let Some(sub) = loaded {
+                self.schema_docs.push((norm.clone(), sub.clone()));
+                self.collect_schema_refs(&norm, &sub);
+            }
+        }
     }
 }

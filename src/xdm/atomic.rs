@@ -1283,6 +1283,118 @@ impl Atomic {
         Ok(out)
     }
 
+    /// Parses a lexical value according to a built-in XSD atomic type
+    /// local name (such as `"int"`, `"decimal"`, `"date"`, `"string"`).
+    pub(crate) fn parse_xs(local: &str, text: &str) -> Result<Atomic> {
+        let t = trim_xml_ws(text);
+        let bad = || {
+            Error::new(
+                ErrorCode::Forg0001,
+                format!("invalid xs:{local}: {t:?}"),
+            )
+        };
+        let atom = match local {
+            "string" => Atomic::string(text),
+            "untypedAtomic" => Atomic::untyped(text),
+            "anyURI" => {
+                Atomic::AnyUri(super::lexical::normalize_space(t).into())
+            }
+            "boolean" => match t {
+                "true" | "1" => Atomic::boolean(true),
+                "false" | "0" => Atomic::boolean(false),
+                _ => return Err(bad()),
+            },
+            "decimal" => Atomic::Decimal(DecimalValue::parse(t)?),
+            "float" => Atomic::float(parse_xpath_f64(t)? as f32),
+            "double" => Atomic::double(parse_xpath_f64(t)?),
+            "integer" => Atomic::Integer(Integer::parse(t)?),
+            "long" | "int" | "short" | "byte" | "unsignedLong"
+            | "unsignedInt" | "unsignedShort" | "unsignedByte"
+            | "positiveInteger" | "negativeInteger" | "nonPositiveInteger"
+            | "nonNegativeInteger" => {
+                let i = Integer::parse(t)?;
+                let kind = match local {
+                    "long" => DerivedIntegerType::Long,
+                    "int" => DerivedIntegerType::Int,
+                    "short" => DerivedIntegerType::Short,
+                    "byte" => DerivedIntegerType::Byte,
+                    "unsignedLong" => DerivedIntegerType::UnsignedLong,
+                    "unsignedInt" => DerivedIntegerType::UnsignedInt,
+                    "unsignedShort" => DerivedIntegerType::UnsignedShort,
+                    "unsignedByte" => DerivedIntegerType::UnsignedByte,
+                    "positiveInteger" => DerivedIntegerType::PositiveInteger,
+                    "negativeInteger" => DerivedIntegerType::NegativeInteger,
+                    "nonPositiveInteger" => {
+                        DerivedIntegerType::NonPositiveInteger
+                    }
+                    _ => DerivedIntegerType::NonNegativeInteger,
+                };
+                Atomic::Integer(Integer::Derived(i.to_string().into(), kind))
+            }
+            "date" => {
+                Atomic::DateTime(parse_date_time(DateTimeKind::Date, t)?)
+            }
+            "dateTime" | "dateTimeStamp" => {
+                Atomic::DateTime(parse_date_time(DateTimeKind::DateTime, t)?)
+            }
+            "time" => {
+                Atomic::DateTime(parse_date_time(DateTimeKind::Time, t)?)
+            }
+            "gDay" => {
+                Atomic::DateTime(parse_date_time(DateTimeKind::GDay, t)?)
+            }
+            "gMonth" => {
+                Atomic::DateTime(parse_date_time(DateTimeKind::GMonth, t)?)
+            }
+            "gYear" => {
+                Atomic::DateTime(parse_date_time(DateTimeKind::GYear, t)?)
+            }
+            "gMonthDay" => {
+                Atomic::DateTime(parse_date_time(DateTimeKind::GMonthDay, t)?)
+            }
+            "gYearMonth" => {
+                Atomic::DateTime(parse_date_time(DateTimeKind::GYearMonth, t)?)
+            }
+            "duration" => {
+                Atomic::Duration(Duration::parse(DurationKind::Duration, t)?)
+            }
+            "yearMonthDuration" => {
+                Atomic::Duration(Duration::parse(DurationKind::YearMonth, t)?)
+            }
+            "dayTimeDuration" => {
+                Atomic::Duration(Duration::parse(DurationKind::DayTime, t)?)
+            }
+            "hexBinary" => Atomic::HexBinary(
+                exi::lexical::parse_hex(t).map_err(|_| bad())?.into(),
+            ),
+            "base64Binary" => Atomic::Base64Binary(
+                exi::lexical::parse_base64(t).map_err(|_| bad())?.into(),
+            ),
+            "normalizedString" | "token" | "language" | "Name" | "NCName"
+            | "NMTOKEN" | "ID" | "IDREF" | "ENTITY" => {
+                let kind = match local {
+                    "normalizedString" => DerivedStringType::NormalizedString,
+                    "token" => DerivedStringType::Token,
+                    "language" => DerivedStringType::Language,
+                    "Name" => DerivedStringType::Name,
+                    "NCName" => DerivedStringType::NcName,
+                    "NMTOKEN" => DerivedStringType::NmToken,
+                    "ID" => DerivedStringType::Id,
+                    "IDREF" => DerivedStringType::IdRef,
+                    _ => DerivedStringType::Entity,
+                };
+                let s = if kind == DerivedStringType::NormalizedString {
+                    text.replace(['\t', '\r', '\n'], " ")
+                } else {
+                    super::lexical::normalize_space(text)
+                };
+                Atomic::DerivedString(s.into(), kind)
+            }
+            _ => return Err(bad()),
+        };
+        Ok(atom)
+    }
+
     /// Converts this atomic value to an [`exi::OwnedValue`], keeping
     /// typed representations for EXI output and DOM mutation.
     ///

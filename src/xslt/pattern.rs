@@ -860,7 +860,9 @@ fn test_priority(test: &NodeTest) -> f64 {
             NameTest::Wildcard => -0.5,
         },
         NodeTest::ProcessingInstruction(Some(_)) => 0.0,
-        // XSLT 3.0 §6.5: element(E, T) is 0.25, element(*, T) is 0.
+        // XSLT 3.0 §6.5: element(E, T), schema-element(E),
+        // schema-attribute(A) are 0.25.
+        NodeTest::SchemaElement(_) | NodeTest::SchemaAttribute(_) => 0.25,
         NodeTest::Typed { test, .. } => match **test {
             NodeTest::Element(Some(_)) | NodeTest::Attribute(Some(_)) => 0.25,
             _ => 0.0,

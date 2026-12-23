@@ -41,6 +41,7 @@ use alloc::vec::Vec;
 use core::cell::{Cell, OnceCell, RefCell};
 use core::cmp::Ordering;
 
+use exi::OwnedName;
 use exi::dom::{Document, NodeId, NodeKind};
 use exi::strings::GlobalStrings;
 use exi::{GlobalName, Name, Value};
@@ -775,6 +776,25 @@ impl<'d, 'g> TreeView<'d, 'g> {
             | NodeKind::Element
             | NodeKind::Attribute
             | NodeKind::Text => {
+                if let Some(tname) = self.type_annotation(id) {
+                    let q = tname.as_name();
+                    if q.uri() == "http://www.w3.org/2001/XMLSchema"
+                        && !matches!(
+                            q.local_name(),
+                            "untyped"
+                                | "untypedAtomic"
+                                | "anyType"
+                                | "anySimpleType"
+                        )
+                    {
+                        if let Ok(a) = Atomic::parse_xs(
+                            q.local_name(),
+                            &self.string_value(id),
+                        ) {
+                            return Ok(vec![a]);
+                        }
+                    }
+                }
                 if mode == AtomizationMode::Typed {
                     if let Some(val) = self.exi_value(id) {
                         if !matches!(val, Value::Str(_)) {
@@ -1175,6 +1195,22 @@ impl<'d, 'g> TreeView<'d, 'g> {
     /// assert_eq!(view.preceding_siblings(c), [a, b]);
     /// # Ok::<(), exi::Error>(())
     /// ```
+    /// Returns the schema type annotation recorded for `id`, if any.
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xdm::TreeView;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element("n")?;
+    /// assert!(TreeView::new(&doc).type_annotation(root).is_none());
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn type_annotation(&self, id: NodeId) -> Option<&OwnedName> {
+        self.detached?.types.get(&id)
+    }
+
     pub fn preceding_siblings(&self, id: NodeId) -> Vec<NodeId> {
         let mut nodes: Vec<_> = self.siblings(id, true).collect();
         nodes.reverse();
@@ -1184,15 +1220,38 @@ impl<'d, 'g> TreeView<'d, 'g> {
 
 #[derive(Clone)]
 enum DocEntry<'d, 'g> {
-    Borrowed { doc: &'d Document<'g>, fragment: bool },
-    Owned(Rc<Document<'g>>),
+    Borrowed {
+        doc: &'d Document<'g>,
+        fragment: bool,
+        detached: Option<Detached>,
+    },
+    Owned {
+        doc: Rc<Document<'g>>,
+        detached: Option<Detached>,
+    },
 }
 
 impl<'g> DocEntry<'_, 'g> {
     fn as_doc(&self) -> &Document<'g> {
         match self {
             DocEntry::Borrowed { doc, .. } => doc,
-            DocEntry::Owned(d) => d.as_ref(),
+            DocEntry::Owned { doc, .. } => doc.as_ref(),
+        }
+    }
+
+    fn detached(&self) -> Option<&Detached> {
+        match self {
+            DocEntry::Borrowed { detached, .. }
+            | DocEntry::Owned { detached, .. } => detached.as_ref(),
+        }
+    }
+
+    fn detached_mut(&mut self) -> &mut Detached {
+        match self {
+            DocEntry::Borrowed { detached, .. }
+            | DocEntry::Owned { detached, .. } => {
+                detached.get_or_insert_with(Detached::default)
+            }
         }
     }
 }
@@ -1261,6 +1320,8 @@ pub(crate) struct Detached {
     pub(crate) holder: bool,
     /// Elements that do not inherit the namespaces of their parents.
     pub(crate) isolated: Vec<NodeId>,
+    /// Schema type annotations assigned by validation.
+    pub(crate) types: BTreeMap<NodeId, OwnedName>,
 }
 
 struct Chunk<'g> {
@@ -1326,7 +1387,11 @@ impl<'d, 'g> DocSet<'d, 'g> {
     /// ```
     pub fn from_doc(doc: &'d Document<'g>) -> Self {
         DocSet {
-            docs: Rc::new(vec![DocEntry::Borrowed { doc, fragment: false }]),
+            docs: Rc::new(vec![DocEntry::Borrowed {
+                doc,
+                fragment: false,
+                detached: None,
+            }]),
             created: Rc::default(),
             strings: Some(doc.strings()),
         }
@@ -1349,8 +1414,11 @@ impl<'d, 'g> DocSet<'d, 'g> {
     pub fn add(&mut self, doc: &'d Document<'g>) -> DocId {
         self.strings.get_or_insert(doc.strings());
         let id = DocId(self.docs.len() as u32);
-        Rc::make_mut(&mut self.docs)
-            .push(DocEntry::Borrowed { doc, fragment: false });
+        Rc::make_mut(&mut self.docs).push(DocEntry::Borrowed {
+            doc,
+            fragment: false,
+            detached: None,
+        });
         id
     }
 
@@ -1374,7 +1442,8 @@ impl<'d, 'g> DocSet<'d, 'g> {
     pub fn add_owned(&mut self, doc: Document<'g>) -> DocId {
         self.strings.get_or_insert(doc.strings());
         let id = DocId(self.docs.len() as u32);
-        Rc::make_mut(&mut self.docs).push(DocEntry::Owned(Rc::new(doc)));
+        Rc::make_mut(&mut self.docs)
+            .push(DocEntry::Owned { doc: Rc::new(doc), detached: None });
         id
     }
 
@@ -1564,7 +1633,42 @@ impl<'d, 'g> DocSet<'d, 'g> {
         let mut view = TreeView::with_doc_id(entry.as_doc(), id);
         view.fragment =
             matches!(entry, DocEntry::Borrowed { fragment: true, .. });
+        view.detached = entry.detached();
         Some(view)
+    }
+
+    /// Records schema type annotations for nodes of registered
+    /// document `id`.
+    ///
+    /// ```
+    /// # use std::collections::BTreeMap;
+    /// # use exi::{OwnedName, dom::Document, strings::{GlobalConfig, GlobalStrings}};
+    /// use exege::xdm::DocSet;
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let mut doc = Document::new(&strings);
+    /// let root = doc.new_element("n")?;
+    /// doc.set_root(root)?;
+    /// let mut docs = DocSet::new();
+    /// let id = docs.add_owned(doc);
+    /// let mut types = BTreeMap::new();
+    /// types.insert(root, OwnedName::new("http://www.w3.org/2001/XMLSchema", "int"));
+    /// docs.set_types(id, types);
+    /// assert_eq!(
+    ///     docs.get(id).unwrap().type_annotation(root).unwrap().as_name().local_name(),
+    ///     "int"
+    /// );
+    /// # Ok::<(), exi::Error>(())
+    /// ```
+    pub fn set_types(
+        &mut self,
+        id: DocId,
+        types: BTreeMap<NodeId, OwnedName>,
+    ) {
+        if let Some(entry) =
+            Rc::make_mut(&mut self.docs).get_mut(id.0 as usize)
+        {
+            entry.detached_mut().types = types;
+        }
     }
 
     #[cfg(feature = "xslt")]

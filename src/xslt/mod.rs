@@ -53,7 +53,8 @@ pub use compile::{
     CatchClause, CompileOptions, DocumentResolver, EvaluateSpec, FunctionDecl,
     GroupSpec, Instruction, KeyDecl, MemoryDocResolver, MemoryResolver,
     ModeName, ModuleResolver, NumberLevel, OutputProperties, ParamDecl,
-    ResolvedModule, SortKey, Stylesheet, Template, VarValue, XSL_NS,
+    ResolvedModule, SortKey, Stylesheet, Template, Validation, ValidationSpec,
+    VarValue, XSL_NS,
 };
 pub use eval::{
     MessageListener, ResultDocument, TransformOptions, TransformOutput,

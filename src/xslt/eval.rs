@@ -27,6 +27,7 @@ use core::cmp::Ordering;
 
 use exi::OwnedName;
 use exi::dom::{Document, NodeId};
+use exi::strings::GlobalStrings;
 
 use crate::xdm::{
     Atomic, AtomizationMode, Detached, DocId, DocSet, Item, Node, Sequence,
@@ -47,6 +48,7 @@ use crate::xslt::number;
 use crate::xslt::package::{Kind, Symbol, Visibility};
 use crate::xslt::pattern::Pattern;
 use crate::xslt::sort::{self, Key, Order};
+use crate::xslt::{Validation, ValidationSpec};
 use crate::{Error, ErrorCode, Result};
 
 const FN_NS: &str = "http://www.w3.org/2005/xpath-functions";
@@ -1210,6 +1212,7 @@ impl Stylesheet {
             raw: raw.is_some().then(RawSequence::default),
             node_count: 0,
             isolated: Vec::new(),
+            types: BTreeMap::new(),
             text_modes: BTreeMap::new(),
             preserve: true,
             max_nodes: opts.max_output_nodes,
@@ -1217,7 +1220,15 @@ impl Stylesheet {
 
         let source_id = if docs.is_some() { opts.source_id } else { DocId(0) };
         let mut base_ctx = if let Some(docs) = docs {
-            let mut ctx = DynamicContext::new(docs.clone());
+            let mut stripped;
+            let ds = if self.strip_input_annotations {
+                stripped = docs.clone();
+                stripped.set_types(source_id, BTreeMap::new());
+                &stripped
+            } else {
+                docs
+            };
+            let mut ctx = DynamicContext::new(ds.clone());
             if opts.global_context {
                 let root = Item::from(Node::dom(
                     source_id,
@@ -1487,6 +1498,7 @@ impl Stylesheet {
             (None, Some(docs)) => Output::Raw(tree_result(
                 &mut output,
                 dst,
+                detached,
                 docs,
                 opts.base_output_uri.as_deref(),
             )),
@@ -1632,7 +1644,7 @@ pub(crate) const SYSTEM_PROPERTIES: &[(&str, &str)] = &[
     ("vendor-url", "https://github.com/arcriley/exege"),
     ("product-name", "exege"),
     ("product-version", env!("CARGO_PKG_VERSION")),
-    ("is-schema-aware", "no"),
+    ("is-schema-aware", if cfg!(feature = "xml") { "yes" } else { "no" }),
     ("supports-serialization", "yes"),
     ("supports-backwards-compatibility", "yes"),
     ("supports-namespace-axis", "yes"),
@@ -2741,11 +2753,12 @@ fn collect_key_nodes(
 fn tree_result<'g>(
     output: &mut OutputProperties,
     doc: Document<'g>,
+    detached: Detached,
     docs: &DocSet<'_, 'g>,
     uri: Option<&str>,
 ) -> Sequence {
     let root = doc.document_node();
-    let id = docs.store_created(doc, true, uri);
+    let id = docs.store_detached(doc, true, uri, detached);
     output.text_doc = Some(id);
     Sequence::from(Node::dom(id, root))
 }
@@ -2825,6 +2838,8 @@ struct ResultBuilder<'r, 'g> {
     max_nodes: usize,
     /// Elements that do not inherit their parent's namespaces.
     isolated: Vec<NodeId>,
+    /// Schema type annotations assigned by validation.
+    types: BTreeMap<NodeId, OwnedName>,
     text_modes: BTreeMap<NodeId, TextMode>,
     /// Whether copied elements keep the namespaces their names do not
     /// use.
@@ -3098,6 +3113,7 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
         Detached {
             holder: false,
             isolated: core::mem::take(&mut self.isolated),
+            types: core::mem::take(&mut self.types),
         }
     }
 }
@@ -3720,6 +3736,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     attrs,
                     use_attribute_sets,
                     namespaces,
+                    validation,
                     body,
                     static_ctx,
                 } => {
@@ -3765,6 +3782,13 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         builder,
                     )?;
                     builder.close_element();
+                    apply_validation(
+                        builder,
+                        el,
+                        self.sheet.schema.as_deref(),
+                        validation,
+                        self.source.strings(),
+                    )?;
                 }
                 Instruction::ValueOf {
                     cdata,
@@ -4224,6 +4248,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                 Instruction::Copy {
                     select,
                     use_attribute_sets,
+                    validation,
                     body,
                     namespaces,
                     static_ctx,
@@ -4268,6 +4293,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         ambient.rule = None;
                         self.active_templates.push(None);
                     }
+                    let before = builder.dst.last_child(builder.current().id);
                     let result = host.within(ambient, || {
                         self.exec_copy(
                             &item,
@@ -4284,16 +4310,34 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         self.active_templates.pop();
                     }
                     result?;
+                    if let Some(el) = builder
+                        .dst
+                        .last_child(builder.current().id)
+                        .filter(|&n| Some(n) != before)
+                    {
+                        if builder.dst.kind(el) == exi::dom::NodeKind::Element
+                        {
+                            apply_validation(
+                                builder,
+                                el,
+                                self.sheet.schema.as_deref(),
+                                validation,
+                                self.source.strings(),
+                            )?;
+                        }
+                    }
                 }
                 Instruction::CopyOf {
                     select,
                     namespaces,
+                    validation,
                     static_ctx,
                     accumulators,
                 } => {
                     let ictx =
                         local_ctx.clone().with_static(static_ctx.clone());
                     let seq = select.evaluate_with_host(&ictx, self.host)?;
+                    let before = builder.dst.last_child(builder.current().id);
                     if builder.stack.len() == 1 && builder.raw.is_some() {
                         let seq = self.copy_items(
                             &seq,
@@ -4320,6 +4364,30 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         );
                         builder.preserve = true;
                         result?;
+                    }
+                    if validation.validation.is_some()
+                        || validation.type_name.is_some()
+                    {
+                        let mut cur = match before {
+                            Some(b) => builder.dst.next_sibling(b),
+                            None => {
+                                builder.dst.first_child(builder.current().id)
+                            }
+                        };
+                        while let Some(n) = cur {
+                            if builder.dst.kind(n)
+                                == exi::dom::NodeKind::Element
+                            {
+                                apply_validation(
+                                    builder,
+                                    n,
+                                    self.sheet.schema.as_deref(),
+                                    validation,
+                                    self.source.strings(),
+                                )?;
+                            }
+                            cur = builder.dst.next_sibling(n);
+                        }
                     }
                 }
                 Instruction::Sequence { select, static_ctx } => {
@@ -4355,7 +4423,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         builder,
                     )?;
                 }
-                Instruction::Document(body) => {
+                Instruction::Document(body, validation) => {
                     self.emit_document(
                         body,
                         &local_ctx,
@@ -4363,10 +4431,24 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         tunnel_params,
                         builder,
                     )?;
+                    if let Some(root) = builder.dst.root() {
+                        if validation.validation.is_some()
+                            || validation.type_name.is_some()
+                        {
+                            apply_validation(
+                                builder,
+                                root,
+                                self.sheet.schema.as_deref(),
+                                validation,
+                                self.source.strings(),
+                            )?;
+                        }
+                    }
                 }
                 Instruction::SourceDocument {
                     accumulators,
                     href,
+                    validation,
                     body,
                     static_ctx,
                 } => {
@@ -4375,6 +4457,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     let uri = href.evaluate_with_host(&ictx, self.host)?;
                     let node =
                         source_document(&uri, accumulators, &ictx, self.host)?;
+                    let _ = validation;
                     let fctx = ictx.with_focus(node, 1, 1);
                     self.exec_body(body, &fctx, mode, tunnel_params, builder)?;
                 }
@@ -4471,6 +4554,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     name,
                     namespace,
                     use_attribute_sets,
+                    validation,
                     body,
                     static_ctx,
                 } => {
@@ -4490,7 +4574,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         false,
                         static_ctx,
                     )?;
-                    builder.open_element(qname)?;
+                    let el = builder.open_element(qname)?;
                     let mut seen_sets = Vec::new();
                     self.apply_attribute_sets(
                         use_attribute_sets,
@@ -4508,12 +4592,20 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         builder,
                     )?;
                     builder.close_element();
+                    apply_validation(
+                        builder,
+                        el,
+                        self.sheet.schema.as_deref(),
+                        validation,
+                        self.source.strings(),
+                    )?;
                 }
                 Instruction::Attribute {
                     separator,
                     name,
                     namespace,
                     select,
+                    validation,
                     body,
                     static_ctx,
                 } => {
@@ -4549,10 +4641,24 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     } else {
                         self.eval_body_text(body, &ictx, &sep)?
                     };
+                    let attr_ty = validate_attribute_value(
+                        &qname,
+                        &val,
+                        self.sheet.schema.as_deref(),
+                        validation,
+                    )?;
+                    let parent = builder.current().id;
                     builder.emit_attribute(
-                        qname,
+                        qname.clone(),
                         exi::OwnedValue::Str(val.into_boxed_str()),
                     )?;
+                    if let Some(ty) = attr_ty {
+                        if let Some(aid) =
+                            builder.dst.attribute_node(parent, qname.as_name())
+                        {
+                            builder.types.insert(aid, ty);
+                        }
+                    }
                 }
                 Instruction::Comment { select, body, static_ctx } => {
                     let ictx =
@@ -4796,6 +4902,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     format,
                     params,
                     use_maps,
+                    validation,
                     body,
                     static_ctx,
                 } => {
@@ -4870,6 +4977,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         raw: raw.then(RawSequence::default),
                         node_count: 0,
                         isolated: Vec::new(),
+                        types: BTreeMap::new(),
                         text_modes: BTreeMap::new(),
                         preserve: true,
                         max_nodes: rem,
@@ -4881,6 +4989,19 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         tunnel_params,
                         &mut sec_builder,
                     )?;
+                    if let Some(root) = sec_builder.dst.root() {
+                        if validation.validation.is_some()
+                            || validation.type_name.is_some()
+                        {
+                            apply_validation(
+                                &mut sec_builder,
+                                root,
+                                self.sheet.schema.as_deref(),
+                                validation,
+                                self.source.strings(),
+                            )?;
+                        }
+                    }
                     if self
                         .host
                         .secondary
@@ -4909,6 +5030,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                             Output::Raw(tree_result(
                                 &mut output,
                                 sec_doc,
+                                detached,
                                 output_ctx.docs(),
                                 Some(&absolute),
                             ))
@@ -5165,6 +5287,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
             raw: None,
             node_count: 0,
             isolated: Vec::new(),
+            types: BTreeMap::new(),
             text_modes: BTreeMap::new(),
             preserve: true,
             max_nodes: builder.max_nodes.saturating_sub(builder.node_count),
@@ -5212,6 +5335,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
             raw: Some(RawSequence::default()),
             node_count: 0,
             isolated: Vec::new(),
+            types: BTreeMap::new(),
             text_modes: BTreeMap::new(),
             preserve: true,
             max_nodes,
@@ -5347,6 +5471,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                 raw: None,
                 node_count: 0,
                 isolated: Vec::new(),
+                types: BTreeMap::new(),
                 text_modes: BTreeMap::new(),
                 preserve: true,
                 max_nodes: builder
@@ -5476,6 +5601,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
             raw: None,
             node_count: 0,
             isolated: Vec::new(),
+            types: BTreeMap::new(),
             text_modes: BTreeMap::new(),
             preserve: true,
             max_nodes: builder.max_nodes.saturating_sub(builder.node_count),
@@ -5688,7 +5814,8 @@ fn copy_item<'g>(
     } else {
         graft.copy(&view, *id, None, false)?
     };
-    let detached = Detached { holder: false, isolated };
+    let detached =
+        Detached { holder: false, isolated, types: Default::default() };
     let doc =
         ctx.docs().store_detached(dst, document, base.as_deref(), detached);
     Ok(Item::Node(Node::dom(doc, copy)))
@@ -5767,7 +5894,8 @@ fn snapshot<'g>(
         result = found.unwrap_or(result);
     }
     let base = node_base(&Node::dom(node.doc_id(), top), ctx)?;
-    let detached = Detached { holder: false, isolated };
+    let detached =
+        Detached { holder: false, isolated, types: Default::default() };
     let doc =
         ctx.docs().store_detached(dst, document, base.as_deref(), detached);
     Ok(Item::Node(match node {
@@ -6210,7 +6338,7 @@ fn eval_seq_body<'d, 'g>(
                     member,
                 ]))));
             }
-            Instruction::Document(body) => {
+            Instruction::Document(body, validation) => {
                 let mut doc = Document::new(host.source.strings());
                 let doc_node = fragment_root(&mut doc)?;
                 let mut builder = ResultBuilder {
@@ -6226,6 +6354,7 @@ fn eval_seq_body<'d, 'g>(
                     raw: None,
                     node_count: 0,
                     isolated: Vec::new(),
+                    types: BTreeMap::new(),
                     text_modes: BTreeMap::new(),
                     preserve: true,
                     max_nodes: host.max_output_nodes,
@@ -6246,6 +6375,19 @@ fn eval_seq_body<'d, 'g>(
                     &ambient.tunnels,
                     &mut builder,
                 )?;
+                if let Some(root) = builder.dst.first_element_child(doc_node) {
+                    if validation.validation.is_some()
+                        || validation.type_name.is_some()
+                    {
+                        apply_validation(
+                            &mut builder,
+                            root,
+                            host.sheet.schema.as_deref(),
+                            validation,
+                            host.source.strings(),
+                        )?;
+                    }
+                }
                 let detached = builder.detached();
                 let root = doc.document_node();
                 let id = ctx.docs().store_detached(
@@ -6259,12 +6401,14 @@ fn eval_seq_body<'d, 'g>(
             Instruction::SourceDocument {
                 accumulators,
                 href,
+                validation,
                 body,
                 static_ctx,
             } => {
                 let ictx = ctx.clone().with_static(static_ctx.clone());
                 let uri = href.evaluate_with_host(&ictx, host)?;
                 let node = source_document(&uri, accumulators, &ictx, host)?;
+                let _ = validation;
                 let mut fctx = ctx.with_focus(node, 1, 1);
                 out = out.concat(eval_seq_body(body, &mut fctx, host)?);
             }
@@ -6976,6 +7120,7 @@ fn apply_templates_call<'d, 'g>(
         raw: Some(RawSequence::default()),
         node_count: 0,
         isolated: Vec::new(),
+        types: BTreeMap::new(),
         text_modes: BTreeMap::new(),
         preserve: true,
         max_nodes: host.max_output_nodes,
@@ -7330,6 +7475,7 @@ fn var_value<'d, 'g>(
                 raw: None,
                 node_count: 0,
                 isolated: Vec::new(),
+                types: BTreeMap::new(),
                 text_modes: BTreeMap::new(),
                 preserve: true,
                 max_nodes: host.max_output_nodes,
@@ -7697,4 +7843,184 @@ fn build_dynamic_qname(
         q = q.with_prefix(p);
     }
     Ok(q)
+}
+
+fn strip_subtree_types(
+    doc: &Document<'_>,
+    id: NodeId,
+    types: &mut BTreeMap<NodeId, OwnedName>,
+) {
+    types.remove(&id);
+    for a in doc.attributes(id) {
+        types.remove(&a);
+    }
+    for c in doc.children(id) {
+        if doc.kind(c) == exi::dom::NodeKind::Element {
+            strip_subtree_types(doc, c, types);
+        }
+    }
+}
+
+fn validate_attribute_value(
+    name: &OwnedName,
+    value: &str,
+    schema: Option<&exi::grammar::GrammarSet>,
+    spec: &ValidationSpec,
+) -> Result<Option<OwnedName>> {
+    if spec.validation.is_none() && spec.type_name.is_none() {
+        return Ok(None);
+    }
+    if matches!(
+        spec.validation,
+        Some(Validation::Preserve | Validation::Strip)
+    ) {
+        return Ok(None);
+    }
+    if let Some(tname) = &spec.type_name {
+        let q = tname.as_name();
+        if q.uri() == "http://www.w3.org/2001/XMLSchema" {
+            if matches!(
+                q.local_name(),
+                "anySimpleType" | "anyAtomicType" | "untypedAtomic"
+            ) {
+                return Ok(Some(tname.clone()));
+            }
+            Atomic::parse_xs(q.local_name(), value)
+                .map_err(|e| Error::new(ErrorCode::Xtte1540, e.to_string()))?;
+            return Ok(Some(tname.clone()));
+        }
+        let s = schema.ok_or_else(|| {
+            Error::new(ErrorCode::Xtte1540, "no schema for attribute type")
+        })?;
+        let st = s
+            .simple_type_id(q.uri(), q.local_name())
+            .ok_or_else(|| Error::new(ErrorCode::Xtte1540, "unknown type"))?;
+        s.check_simple_value(st, value)
+            .map_err(|e| Error::new(ErrorCode::Xtte1540, e.to_string()))?;
+        return Ok(Some(tname.clone()));
+    }
+    let Some(s) = schema else {
+        return match spec.validation {
+            Some(Validation::Strict) => Err(Error::new(
+                ErrorCode::Xtte1510,
+                "no global declaration for attribute",
+            )),
+            _ => Ok(None),
+        };
+    };
+    let n = name.as_name();
+    match s.global_attribute(n.uri(), n.local_name()) {
+        Some((st, tname)) => {
+            s.check_simple_value(st, value)
+                .map_err(|e| Error::new(ErrorCode::Xtte1540, e.to_string()))?;
+            Ok(tname)
+        }
+        None if spec.validation == Some(Validation::Strict) => {
+            Err(Error::new(
+                ErrorCode::Xtte1510,
+                "no global declaration for attribute",
+            ))
+        }
+        None => Ok(None),
+    }
+}
+
+fn apply_validation(
+    builder: &mut ResultBuilder<'_, '_>,
+    id: NodeId,
+    schema: Option<&exi::grammar::GrammarSet>,
+    spec: &ValidationSpec,
+    strings: &GlobalStrings,
+) -> Result<()> {
+    if spec.validation.is_none() && spec.type_name.is_none() {
+        return Ok(());
+    }
+    match spec.validation {
+        Some(Validation::Preserve) => return Ok(()),
+        Some(Validation::Strip) => {
+            strip_subtree_types(builder.dst, id, &mut builder.types);
+            return Ok(());
+        }
+        _ => {}
+    }
+    #[cfg(not(feature = "xml"))]
+    {
+        let _ = (schema, strings);
+        return Err(Error::new(
+            ErrorCode::Xtte1510,
+            "schema validation requires feature xml",
+        ));
+    }
+    #[cfg(feature = "xml")]
+    {
+        let builtin;
+        let set = match schema {
+            Some(s) => s,
+            None => {
+                builtin = exi::grammar::GrammarSet::builtin_types().map_err(
+                    |e| Error::new(ErrorCode::Xtte1510, e.to_string()),
+                )?;
+                &builtin
+            }
+        };
+        let grammars = set
+            .attach(strings)
+            .map_err(|e| Error::new(ErrorCode::Xtte1510, e.to_string()))?;
+        let mode = match spec.validation {
+            Some(Validation::Lax) => exi::validate::ValidationMode::Lax,
+            _ => exi::validate::ValidationMode::Strict,
+        };
+        let expected_type = match &spec.type_name {
+            Some(tname) => {
+                let q = tname.as_name();
+                if q.uri() == "http://www.w3.org/2001/XMLSchema"
+                    && matches!(
+                        q.local_name(),
+                        "untyped" | "anyType" | "anySimpleType"
+                    )
+                {
+                    if q.local_name() == "untyped" {
+                        strip_subtree_types(
+                            builder.dst,
+                            id,
+                            &mut builder.types,
+                        );
+                    }
+                    builder.types.insert(id, tname.clone());
+                    return Ok(());
+                }
+                let ty =
+                    set.type_id(q.uri(), q.local_name()).ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::Xtte1540,
+                            format!("unknown schema type {}", q.local_name()),
+                        )
+                    })?;
+                Some(ty)
+            }
+            None => None,
+        };
+        let res = builder
+            .dst
+            .validate_node(id, &grammars, mode, expected_type)
+            .map_err(|e| {
+                let msg = e.to_string();
+                let code = if expected_type.is_some() {
+                    ErrorCode::Xtte1540
+                } else if mode == exi::validate::ValidationMode::Lax {
+                    ErrorCode::Xtte1512
+                } else if msg.contains("undeclared root element") {
+                    ErrorCode::Xtte1550
+                } else {
+                    ErrorCode::Xtte1510
+                };
+                Error::new(code, msg)
+            })?;
+        for (nid, tname) in
+            res.element_types.into_iter().chain(res.attribute_types)
+        {
+            builder.types.insert(nid, tname);
+        }
+        Ok(())
+    }
 }

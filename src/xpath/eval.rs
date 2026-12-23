@@ -425,7 +425,7 @@ pub(crate) type BareFunctions =
 /// assert!(resolved.as_name().is("urn:example", "item"));
 /// # Ok::<(), exege::Error>(())
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct StaticContext {
     xpath31: bool,
     /// Shared, like the formats below.
@@ -441,6 +441,8 @@ pub struct StaticContext {
     decimal_formats: Rc<Vec<(Option<OwnedName>, DecimalFormat)>>,
     base_uri: Option<Rc<str>>,
     item_types: Rc<Vec<NamedType>>,
+    /// Imported XSD schema grammars for schema-aware checks and casts.
+    schema: Option<Rc<exi::grammar::GrammarSet>>,
     /// The stylesheet functions in no namespace, and their arities.
     #[cfg(feature = "xslt")]
     bare_functions: Rc<BareFunctions>,
@@ -450,6 +452,20 @@ pub struct StaticContext {
     /// What `xsl:original` means: a name and its package.
     #[cfg(feature = "xslt")]
     pub(crate) original: Option<Rc<(OwnedName, usize)>>,
+}
+
+impl core::fmt::Debug for StaticContext {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StaticContext")
+            .field("xpath31", &self.xpath31)
+            .field("namespaces", &self.namespaces)
+            .field("default_element_ns", &self.default_element_ns)
+            .field("default_collation", &self.default_collation)
+            .field("compat", &self.compat)
+            .field("base_uri", &self.base_uri)
+            .field("has_schema", &self.schema.is_some())
+            .finish()
+    }
 }
 
 impl Default for StaticContext {
@@ -487,6 +503,7 @@ impl StaticContext {
             xpath31: false,
             base_uri: None,
             item_types: Rc::default(),
+            schema: None,
             #[cfg(feature = "xslt")]
             bare_functions: Rc::default(),
             #[cfg(feature = "xslt")]
@@ -501,6 +518,36 @@ impl StaticContext {
     #[cfg(feature = "xslt")]
     pub(crate) fn set_item_types(&mut self, types: Rc<Vec<NamedType>>) {
         self.item_types = types;
+    }
+
+    /// Attaches an [`exi::grammar::GrammarSet`] for schema-aware type
+    /// checking, node tests, and simple-type casts.
+    ///
+    /// ```
+    /// use std::rc::Rc;
+    /// use exege::xpath::StaticContext;
+    /// use exi::grammar::GrammarSet;
+    /// let sc = StaticContext::new()
+    ///     .with_schema(Rc::new(GrammarSet::schemaless()));
+    /// assert!(sc.schema().is_some());
+    /// ```
+    pub fn with_schema(
+        mut self,
+        schema: Rc<exi::grammar::GrammarSet>,
+    ) -> Self {
+        self.schema = Some(schema);
+        self
+    }
+
+    /// Returns the attached schema [`exi::grammar::GrammarSet`], if
+    /// any.
+    ///
+    /// ```
+    /// use exege::xpath::StaticContext;
+    /// assert!(StaticContext::new().schema().is_none());
+    /// ```
+    pub fn schema(&self) -> Option<&Rc<exi::grammar::GrammarSet>> {
+        self.schema.as_ref()
     }
 
     /// Declares the functions that calls without a prefix prefer
@@ -703,6 +750,12 @@ impl StaticContext {
                     && arity <= 1
                     && (cast::constructor(local)
                         || matches!(local, "dateTimeStamp" | "error"))
+                || arity <= 1
+                    && self
+                        .schema
+                        .as_deref()
+                        .and_then(|s| s.simple_type_id(uri, local))
+                        .is_some()
         }
     }
 
@@ -2663,12 +2716,26 @@ fn eval_cast_single(
             _ => {}
         }
     }
-    if qn.as_name().uri() != XS_NS
-        || !(cast::constructor(qn.as_name().local_name())
-            || matches!(
+    if qn.as_name().uri() != XS_NS {
+        if let Some(schema) = ctx.static_ctx.schema.as_deref() {
+            if let Some(res) = cast_user_simple_type(
+                schema,
+                qn.as_name().uri(),
                 qn.as_name().local_name(),
-                "NOTATION" | "anyAtomicType"
-            ))
+                seq,
+                ty.optional,
+                ctx,
+            ) {
+                return res;
+            }
+        }
+        return Err(Error::new(
+            ErrorCode::Xpst0051,
+            format!("unknown cast target type {}", qn.as_name().local_name()),
+        ));
+    }
+    if !(cast::constructor(qn.as_name().local_name())
+        || matches!(qn.as_name().local_name(), "NOTATION" | "anyAtomicType"))
     {
         return Err(Error::new(
             ErrorCode::Xpst0051,
@@ -2892,18 +2959,43 @@ pub(crate) fn validate_node_test(
         NodeTest::Name(n)
         | NodeTest::Element(Some(n))
         | NodeTest::Attribute(Some(n)) => n,
-        NodeTest::SchemaElement(q) | NodeTest::SchemaAttribute(q) => {
-            ctx.resolve_element_name(q)?;
-            return Err(Error::new(
-                ErrorCode::Xpst0008,
-                format!("no schema declaration for {}", q.local()),
-            ));
+        NodeTest::SchemaElement(q) => {
+            let name = ctx.resolve_element_name(q)?;
+            let n = name.as_name();
+            let ok = ctx
+                .schema
+                .as_deref()
+                .and_then(|s| s.global_element(n.uri(), n.local_name()))
+                .is_some();
+            if !ok {
+                return Err(Error::new(
+                    ErrorCode::Xpst0008,
+                    format!("no schema declaration for {}", q.local()),
+                ));
+            }
+            return Ok(());
+        }
+        NodeTest::SchemaAttribute(q) => {
+            let name = ctx.resolve_element_name(q)?;
+            let n = name.as_name();
+            let ok = ctx
+                .schema
+                .as_deref()
+                .and_then(|s| s.global_attribute(n.uri(), n.local_name()))
+                .is_some();
+            if !ok {
+                return Err(Error::new(
+                    ErrorCode::Xpst0008,
+                    format!("no schema declaration for {}", q.local()),
+                ));
+            }
+            return Ok(());
         }
         NodeTest::Typed { test, type_name } => {
             let name = ctx.resolve_element_name(type_name)?;
             let q = name.as_name();
-            if q.uri() != XS_NS
-                || !(cast::constructor(q.local_name())
+            let builtin = q.uri() == XS_NS
+                && (cast::constructor(q.local_name())
                     || matches!(
                         q.local_name(),
                         "anyType"
@@ -2912,8 +3004,12 @@ pub(crate) fn validate_node_test(
                             | "anyAtomicType"
                             | "NOTATION"
                             | "dateTimeStamp"
-                    ))
-            {
+                    ));
+            let in_schema = ctx
+                .schema
+                .as_deref()
+                .is_some_and(|s| s.has_type(q.uri(), q.local_name()));
+            if !builtin && !in_schema {
                 return Err(Error::new(
                     ErrorCode::Xpst0008,
                     "unknown schema type",
@@ -2967,6 +3063,14 @@ fn validate_atomic_type(q: &QNameRef, ctx: &StaticContext) -> Result<()> {
                 local,
                 "anyAtomicType" | "NOTATION" | "dateTimeStamp" | "error"
             ))
+    {
+        return Ok(());
+    }
+    if ctx
+        .schema
+        .as_deref()
+        .and_then(|s| s.simple_type_id(name.as_name().uri(), local))
+        .is_some()
     {
         return Ok(());
     }
@@ -4082,7 +4186,63 @@ pub(crate) fn match_node_test(
         NodeTest::Choice(tests) => {
             tests.iter().any(|t| match_node_test(axis, t, node, view, sc))
         }
-        NodeTest::SchemaElement(_) | NodeTest::SchemaAttribute(_) => false,
+        NodeTest::SchemaElement(q) => {
+            let Node::Dom { id, .. } = node else { return false };
+            if view.kind(*id) != Some(XdmNodeKind::Element) {
+                return false;
+            }
+            let Ok(name) = sc.resolve_element_name(q) else { return false };
+            let n = name.as_name();
+            let Some(schema) = sc.schema.as_deref() else { return false };
+            let Some(decl) = schema.global_element(n.uri(), n.local_name())
+            else {
+                return false;
+            };
+            let matches_name = view.node_name(*id).is_some_and(|vn| {
+                vn.uri() == n.uri() && vn.local_name() == n.local_name()
+            });
+            if !matches_name {
+                return false;
+            }
+            match decl.type_name {
+                None => true,
+                Some(expected) => type_derives_from(
+                    view.type_annotation(*id),
+                    &expected,
+                    true,
+                    Some(schema),
+                ),
+            }
+        }
+        NodeTest::SchemaAttribute(q) => {
+            let Node::Dom { id, .. } = node else { return false };
+            if view.kind(*id) != Some(XdmNodeKind::Attribute) {
+                return false;
+            }
+            let Ok(name) = sc.resolve_element_name(q) else { return false };
+            let n = name.as_name();
+            let Some(schema) = sc.schema.as_deref() else { return false };
+            let Some((_, expected)) =
+                schema.global_attribute(n.uri(), n.local_name())
+            else {
+                return false;
+            };
+            let matches_name = view.node_name(*id).is_some_and(|vn| {
+                vn.uri() == n.uri() && vn.local_name() == n.local_name()
+            });
+            if !matches_name {
+                return false;
+            }
+            match expected {
+                None => true,
+                Some(expected) => type_derives_from(
+                    view.type_annotation(*id),
+                    &expected,
+                    false,
+                    Some(schema),
+                ),
+            }
+        }
         NodeTest::Text => {
             matches!(node, Node::Dom { id, .. } if view.kind(*id) == Some(XdmNodeKind::Text))
         }
@@ -4126,27 +4286,21 @@ pub(crate) fn match_node_test(
             }
         }
         NodeTest::Typed { test, type_name } => {
+            let Node::Dom { id, .. } = node else { return false };
             let Ok(t) = sc.resolve_element_name(type_name) else {
                 return false;
             };
-            let t = t.as_name();
             let one = match &**test {
                 NodeTest::Choice(tests) => tests.first(),
                 test => Some(test),
             };
             let element = matches!(one, Some(NodeTest::Element(_)));
-            let fits = t.uri() == XS_NS
-                && if element {
-                    matches!(t.local_name(), "untyped" | "anyType")
-                } else {
-                    matches!(
-                        t.local_name(),
-                        "untypedAtomic"
-                            | "anyAtomicType"
-                            | "anySimpleType"
-                            | "anyType"
-                    )
-                };
+            let fits = type_derives_from(
+                view.type_annotation(*id),
+                &t,
+                element,
+                sc.schema.as_deref(),
+            );
             fits && match_node_test(axis, test, node, view, sc)
         }
         NodeTest::Element(name_test) => {
@@ -5650,6 +5804,15 @@ fn eval_engine_call<'g>(
     }
     if uri == XS_NS {
         return eval_xs_cast(local, vals, ctx);
+    }
+    if vals.len() == 1 {
+        if let Some(schema) = ctx.static_ctx.schema.as_deref() {
+            if let Some(res) =
+                cast_user_simple_type(schema, uri, local, &vals[0], true, ctx)
+            {
+                return res;
+            }
+        }
     }
     if uri == MAP_NS {
         return eval_map_fn(local, vals, ctx, host);
@@ -7401,6 +7564,79 @@ fn deep_equal_node(
         }
         _ => Ok(false),
     }
+}
+
+fn type_derives_from(
+    actual: Option<&OwnedName>,
+    expected: &OwnedName,
+    is_element: bool,
+    schema: Option<&exi::grammar::GrammarSet>,
+) -> bool {
+    let e = expected.as_name();
+    if e.uri() == XS_NS {
+        if e.local_name() == "anyType" {
+            return true;
+        }
+        if !is_element
+            && matches!(e.local_name(), "anySimpleType" | "anyAtomicType")
+        {
+            return true;
+        }
+        let Some(act) = actual else {
+            return if is_element {
+                e.local_name() == "untyped"
+            } else {
+                e.local_name() == "untypedAtomic"
+            };
+        };
+        let a = act.as_name();
+        if a.uri() == XS_NS
+            && (a.local_name() == e.local_name()
+                || signatures::atomic_subtype(a.local_name(), e.local_name()))
+        {
+            return true;
+        }
+    }
+    let Some(act) = actual else { return false };
+    let a = act.as_name();
+    if a.uri() == e.uri() && a.local_name() == e.local_name() {
+        return true;
+    }
+    schema.is_some_and(|s| {
+        s.derives_from(a.uri(), a.local_name(), e.uri(), e.local_name())
+    })
+}
+
+fn cast_user_simple_type(
+    schema: &exi::grammar::GrammarSet,
+    uri: &str,
+    local: &str,
+    val: &Sequence,
+    optional: bool,
+    ctx: &DynamicContext<'_, '_>,
+) -> Option<Result<Sequence>> {
+    let st = schema.simple_type_id(uri, local)?;
+    Some((|| {
+        if val.is_empty() {
+            if optional {
+                return Ok(Sequence::empty());
+            }
+            return Err(Error::new(
+                ErrorCode::Xpty0004,
+                "empty sequence cannot be cast to non-optional type",
+            ));
+        }
+        let atom = single_atomic(val, ctx)?;
+        let text = atom.to_xpath_string();
+        let owned = schema.check_simple_value(st, &text).map_err(|_| {
+            Error::new(
+                ErrorCode::Forg0001,
+                format!("invalid value for {{{uri}}}{local}"),
+            )
+        })?;
+        let items = Atomic::from_exi(owned.as_value())?;
+        Ok(items.into_iter().map(Item::from).collect())
+    })())
 }
 
 fn eval_xs_cast(

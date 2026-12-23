@@ -308,7 +308,7 @@ fn dependency(name: &str, value: &str, yes: bool) -> Check {
         "feature" => match value {
             // Run without streaming, whatever the case asks for.
             "streaming" => Ok(()),
-            "schema_aware" | "binary" if yes => Err(Skip(text)),
+            "binary" if yes => Err(Skip(text)),
             "schema_aware" | "binary" => Ok(()),
             "HTML4" => other(!yes),
             _ => other(yes),
@@ -394,6 +394,7 @@ struct Outcome<'d, 'g> {
     /// The name `output/@result-var` binds.
     var: Option<OwnedName>,
     base: String,
+    schema: Option<Rc<exi::grammar::GrammarSet>>,
 }
 
 impl<'g> Set<'_, 'g> {
@@ -442,7 +443,11 @@ impl<'g> Set<'_, 'g> {
             let mut pending = vec![m.document_node()];
             while let Some(el) = pending.pop() {
                 pending.extend(elements(m, el));
-                if !m.name(el).is_some_and(|q| q.uri() == XSL_NS) {
+                let is_xsl = m.name(el).is_some_and(|q| q.uri() == XSL_NS);
+                let is_xs = m.name(el).is_some_and(|q| {
+                    q.uri() == "http://www.w3.org/2001/XMLSchema"
+                });
+                if !is_xsl && !is_xs {
                     continue;
                 }
                 let xml_base = m.attribute(
@@ -453,17 +458,26 @@ impl<'g> Set<'_, 'g> {
                     Some(b) => join(base, &b),
                     None => base.clone(),
                 };
-                if let Some(names) = m.attribute(el, "fixed-namespaces") {
-                    for token in names.split_ascii_whitespace() {
-                        if token.contains('/') && !token.contains('=') {
-                            found.push(join(&base, token));
+                if is_xsl {
+                    if let Some(names) = m.attribute(el, "fixed-namespaces") {
+                        for token in names.split_ascii_whitespace() {
+                            if token.contains('/') && !token.contains('=') {
+                                found.push(join(&base, token));
+                            }
                         }
                     }
-                }
-                for key in ["href", "parameter-document", "_href"] {
-                    if let Some(href) = m.attribute(el, key) {
-                        found.push(join(&base, href.trim()));
+                    for key in [
+                        "href",
+                        "parameter-document",
+                        "_href",
+                        "schema-location",
+                    ] {
+                        if let Some(href) = m.attribute(el, key) {
+                            found.push(join(&base, href.trim()));
+                        }
                     }
+                } else if let Some(loc) = m.attribute(el, "schemaLocation") {
+                    found.push(join(&base, loc.trim()));
                 }
             }
             for uri in found {
@@ -521,14 +535,26 @@ impl<'g> Set<'_, 'g> {
             large: RefCell::default(),
         };
         // Documents first: selections and parameters refer to them.
+        let mut schemas: Vec<(String, Vec<u8>)> = Vec::new();
+        for &n in &setup {
+            if d.node_name(n) == "schema" {
+                let file = d.attribute(n, "file");
+                let uri = d
+                    .attribute(n, "uri")
+                    .or_else(|| file.clone())
+                    .map(|u| join(&here, &u))
+                    .unwrap_or_else(|| {
+                        format!("__env_schema_{}.xsd", schemas.len())
+                    });
+                let bytes = match file {
+                    Some(ref f) => load(self.base, self.dir, f)?,
+                    None => self.bytes(n)?,
+                };
+                schemas.push((uri, bytes));
+            }
+        }
         let mut inputs: Vec<(NodeId, bool, Rc<Document<'g>>)> = Vec::new();
         let read = |n: NodeId| -> Check<Rc<Document<'g>>> {
-            if matches!(
-                d.attribute(n, "validation").as_deref(),
-                Some("strict" | "lax")
-            ) {
-                return Err(Skip("source validation".into()));
-            }
             let file = d.attribute(n, "file");
             let url = d
                 .attribute(n, "uri")
@@ -591,8 +617,69 @@ impl<'g> Set<'_, 'g> {
         }
         let mut docs = DocSet::new().with_strings(pool);
         let mut source = None;
+        let env_grammars = if inputs.iter().any(|(n, _, _)| {
+            matches!(
+                d.attribute(*n, "validation").as_deref(),
+                Some("strict" | "lax")
+            )
+        }) {
+            if schemas.is_empty() {
+                exi::grammar::GrammarSet::builtin_types().ok()
+            } else {
+                const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+                const BUILTIN_XML_XSD: &[u8] = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://www.w3.org/XML/1998/namespace">
+  <xs:attribute name="lang" type="xs:string"/>
+  <xs:attribute name="space" type="xs:NCName"/>
+  <xs:attribute name="base" type="xs:anyURI"/>
+  <xs:attribute name="id" type="xs:ID"/>
+</xs:schema>"#;
+                let mut c = exi::xsd::XsdCompiler::new();
+                let mut has_xml = false;
+                for (u, b) in &schemas {
+                    if b.windows(XML_NS.len()).any(|w| w == XML_NS.as_bytes())
+                    {
+                        has_xml = true;
+                    }
+                    c = c.document(u, b);
+                }
+                let mut roots: Vec<&str> =
+                    schemas.iter().map(|(u, _)| u.as_str()).collect();
+                if !has_xml {
+                    c = c.document("__builtin_xml.xsd", BUILTIN_XML_XSD);
+                    roots.push("__builtin_xml.xsd");
+                }
+                c.compile_documents(roots)
+                    .ok()
+                    .or_else(|| exi::grammar::GrammarSet::builtin_types().ok())
+            }
+        } else {
+            None
+        };
         for (n, principal, input) in &inputs {
             let id = docs.add(input);
+            if let Some(mode) = match d.attribute(*n, "validation").as_deref()
+            {
+                Some("strict") => Some(exi::validate::ValidationMode::Strict),
+                Some("lax") => Some(exi::validate::ValidationMode::Lax),
+                _ => None,
+            } {
+                let set = env_grammars.as_ref().ok_or_else(|| {
+                    Fail("source validation without compiled schema".into())
+                })?;
+                let g = set
+                    .attach(pool)
+                    .map_err(|e| Fail(format!("attach schema: {e}")))?;
+                let res = input
+                    .validate(&g, mode)
+                    .map_err(|e| Fail(format!("source validation: {e}")))?;
+                let mut types = std::collections::BTreeMap::new();
+                for (nid, tn) in
+                    res.element_types.into_iter().chain(res.attribute_types)
+                {
+                    types.insert(nid, tn);
+                }
+                docs.set_types(id, types);
+            }
             if *principal && source.is_none() {
                 source = Some((*n, Node::dom(id, input.document_node())));
             }
@@ -735,6 +822,7 @@ impl<'g> Set<'_, 'g> {
                         };
                     }
                 }
+                "schema" => {}
                 _ => return Err(Skip(format!("setup {name}"))),
             }
         }
@@ -803,11 +891,16 @@ impl<'g> Set<'_, 'g> {
         if let Some(root) = embedded {
             compile = compile.with_stylesheet_root(root);
         }
+        for (uri, bytes) in &schemas {
+            compile = compile.with_schema(uri.as_str(), bytes.clone());
+        }
         for (name, value) in compile_params {
             compile = compile.with_static_param(name.clone(), value.clone());
         }
+        let mut sheet_schema = None;
         let results =
             Stylesheet::compile_with(style, &compile).and_then(|sheet| {
+                sheet_schema = sheet.schema().cloned();
                 let start = OwnedName::new(XSL_NS, "initial-template");
                 if !initial && sheet.has_template(&start) {
                     opts = opts.with_initial_template(start);
@@ -832,6 +925,7 @@ impl<'g> Set<'_, 'g> {
             messages: messages.0.take(),
             var,
             base: base_output,
+            schema: sheet_schema.or_else(|| env_grammars.map(Rc::new)),
         };
         self.check(result, &outcome, None)
     }
@@ -922,6 +1016,13 @@ impl<'g> Set<'_, 'g> {
                 for text in &out.messages {
                     let Some(inner) = inner else { return Ok(()) };
                     let mut ctx = DynamicContext::new(out.docs.clone());
+                    if let Some(schema) = &out.schema {
+                        let sc = ctx
+                            .static_context()
+                            .clone()
+                            .with_schema(schema.clone());
+                        ctx = ctx.with_static(sc);
+                    }
                     ctx.bind_var(
                         OwnedName::new("", "message"),
                         Sequence::from(Atomic::string(text)),
@@ -942,6 +1043,7 @@ impl<'g> Set<'_, 'g> {
                         messages: Vec::new(),
                         var: None,
                         base: out.base.clone(),
+                        schema: out.schema.clone(),
                     };
                     match self.check(inner, &found, None) {
                         Ok(()) => return Ok(()),
@@ -970,6 +1072,10 @@ impl<'g> Set<'_, 'g> {
         }
         let result = secondary.unwrap_or(&results[0]);
         let mut ctx = DynamicContext::new(out.docs.clone());
+        if let Some(schema) = &out.schema {
+            let sc = ctx.static_context().clone().with_schema(schema.clone());
+            ctx = ctx.with_static(sc);
+        }
         if let (Some(item), 1) = (result.value.first(), result.value.len()) {
             ctx = ctx.with_context_item(item.clone());
         }
@@ -1266,6 +1372,7 @@ fn inline_catalog() {
         messages: vec!["early".into(), "late".into()],
         var: None,
         base: String::new(),
+        schema: None,
     };
     let mut cases =
         elements(&d, d.first_element_child(d.root().unwrap()).unwrap())

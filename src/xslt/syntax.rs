@@ -395,10 +395,6 @@ fn check_attributes(
     }
     for (name, required, _) in known() {
         if required && view.document().attribute(el, name).is_none() {
-            if view.document().attribute(el, "validation").is_some() {
-                // XTSE1660 without a schema processor.
-                continue;
-            }
             return Err(error(
                 ErrorCode::Xtse0010,
                 format!("xsl:{local} missing '{name}'"),
