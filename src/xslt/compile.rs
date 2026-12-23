@@ -1035,6 +1035,7 @@ pub enum Instruction {
     ApplyTemplates {
         select: Option<Expr>,
         mode: ModeName,
+        separator: Option<ValueTemplate>,
         sorts: Vec<SortKey>,
         with_params: Vec<ParamDecl>,
         static_ctx: StaticContext,
@@ -1047,6 +1048,7 @@ pub enum Instruction {
     },
     ForEach {
         select: Expr,
+        separator: Option<ValueTemplate>,
         sorts: Vec<SortKey>,
         body: Vec<Instruction>,
         static_ctx: StaticContext,
@@ -6919,16 +6921,18 @@ fn compile_xsl_instr(
             ));
         }
     }
+    let separator = || {
+        doc.attribute(el, "separator")
+            .map(|s| avt(&s, el, view, &state))
+            .transpose()
+    };
     let instr = match local {
         "text" | "value-of" => {
             let select = doc
                 .attribute(el, "select")
                 .map(|s| xpath(&s, el, view, &state))
                 .transpose()?;
-            let separator = doc
-                .attribute(el, "separator")
-                .map(|s| avt(&s, el, view, &state))
-                .transpose()?;
+            let separator = separator()?;
             let body = if select.is_none() {
                 compile_body(el, view, &state)?
             } else {
@@ -6963,6 +6967,7 @@ fn compile_xsl_instr(
             let (sorts, with_params) =
                 compile_sorts_and_params(el, view, &state)?;
             Instruction::ApplyTemplates {
+                separator: separator()?,
                 select,
                 mode,
                 sorts,
@@ -7030,7 +7035,13 @@ fn compile_xsl_instr(
                     body.push(i);
                 }
             }
-            Instruction::ForEach { select, sorts, body, static_ctx: sc }
+            Instruction::ForEach {
+                select,
+                separator: separator()?,
+                sorts,
+                body,
+                static_ctx: sc,
+            }
         }
         "if" => {
             let raw_test = doc.attribute(el, "test").ok_or_else(|| {

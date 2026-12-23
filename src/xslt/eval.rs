@@ -1419,6 +1419,7 @@ impl Stylesheet {
             };
             engine.apply_templates(
                 &items,
+                None,
                 &mode,
                 &opts.template_params,
                 &opts.tunnel_params,
@@ -3292,9 +3293,11 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_templates(
         &mut self,
         items: &[Item],
+        separator: Option<&str>,
         mode: &ModeName,
         passed_params: &[(OwnedName, Sequence)],
         tunnel_params: &[(OwnedName, Sequence)],
@@ -3303,6 +3306,9 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
     ) -> Result<()> {
         let size = items.len();
         for (idx, item) in items.iter().enumerate() {
+            if let Some(text) = separator.filter(|_| idx > 0) {
+                builder.emit_text(text)?;
+            }
             let pos = idx + 1;
             let focus = ctx
                 .with_focus(item.clone(), pos, size)
@@ -3546,6 +3552,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                 view.attributes(*id).into_iter().map(item).collect();
             self.apply_templates(
                 &attrs,
+                None,
                 mode,
                 &[],
                 tunnel_params,
@@ -3557,6 +3564,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
             view.children(*id).into_iter().map(item).collect();
         self.apply_templates(
             &children,
+            None,
             mode,
             &[],
             tunnel_params,
@@ -3716,6 +3724,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     builder.emit_text(&text)?;
                 }
                 Instruction::ApplyTemplates {
+                    separator,
                     select,
                     mode: target_mode,
                     sorts,
@@ -3746,6 +3755,12 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         },
                     };
                     sort_items(&mut items, sorts, &local_ctx, self.host)?;
+                    let separator = iteration_separator(
+                        separator.as_ref(),
+                        items.len(),
+                        &ictx,
+                        self.host,
+                    )?;
                     let (params, new_tunnels) =
                         self.eval_params(with_params, &mut local_ctx)?;
                     let eff_tunnels =
@@ -3756,6 +3771,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     };
                     self.apply_templates(
                         &items,
+                        separator.as_deref(),
                         eff_mode,
                         &params,
                         &eff_tunnels,
@@ -3870,7 +3886,13 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         builder,
                     )?;
                 }
-                Instruction::ForEach { select, sorts, body, static_ctx } => {
+                Instruction::ForEach {
+                    select,
+                    separator,
+                    sorts,
+                    body,
+                    static_ctx,
+                } => {
                     let ictx =
                         local_ctx.clone().with_static(static_ctx.clone());
                     let mut items: Vec<Item> = select
@@ -3878,8 +3900,19 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         .into_iter()
                         .collect();
                     sort_items(&mut items, sorts, &local_ctx, self.host)?;
+                    let separator = iteration_separator(
+                        separator.as_ref(),
+                        items.len(),
+                        &ictx,
+                        self.host,
+                    )?;
                     let size = items.len();
                     for (idx, item) in items.into_iter().enumerate() {
+                        if let Some(text) =
+                            separator.as_deref().filter(|_| idx > 0)
+                        {
+                            builder.emit_text(text)?;
+                        }
                         let fctx = local_ctx
                             .with_focus(item.clone(), idx + 1, size)
                             .with_current_item(item);
@@ -5916,15 +5949,32 @@ fn eval_seq_body<'d, 'g>(
                     )?);
                 }
             }
-            Instruction::ForEach { select, sorts, body, static_ctx } => {
+            Instruction::ForEach {
+                select,
+                separator,
+                sorts,
+                body,
+                static_ctx,
+            } => {
                 let ictx = ctx.clone().with_static(static_ctx.clone());
                 let mut items: Vec<Item> = select
                     .evaluate_with_host(&ictx, host)?
                     .into_iter()
                     .collect();
                 sort_items(&mut items, sorts, ctx, host)?;
+                let separator = iteration_separator(
+                    separator.as_ref(),
+                    items.len(),
+                    &ictx,
+                    host,
+                )?;
                 let size = items.len();
                 for (idx, item) in items.into_iter().enumerate() {
+                    if let Some(text) =
+                        separator.as_deref().filter(|_| idx > 0)
+                    {
+                        out.push(text_node(text, ctx));
+                    }
                     let mut fctx = ctx
                         .with_focus(item.clone(), idx + 1, size)
                         .with_current_item(item);
@@ -6772,6 +6822,7 @@ fn apply_templates_call<'d, 'g>(
     let tunnels = merge_params(&ambient.tunnels, &tunnels);
     engine.apply_templates(
         &items,
+        None,
         &mode,
         &normal,
         &tunnels,
@@ -7344,6 +7395,20 @@ fn sort_by_keys<'d, 'g, T>(
     }
     sort::sort(&mut keyed, &orders, ErrorCode::Xtde1030)?;
     Ok(keyed.into_iter().map(|(_, item)| item).collect())
+}
+
+/// XSLT 4.0 §§6.6.3, 7.1.1. Evaluate the separator in the outer
+/// focus. It separates iterations even when a body returns nothing.
+fn iteration_separator<'d, 'g>(
+    separator: Option<&crate::xslt::avt::ValueTemplate>,
+    size: usize,
+    ctx: &DynamicContext<'d, 'g>,
+    host: &XsltHost<'_, 'd, 'g>,
+) -> Result<Option<String>> {
+    separator
+        .filter(|_| size > 1)
+        .map(|avt| avt.evaluate_with_host(ctx, host))
+        .transpose()
 }
 
 fn sort_items<'d, 'g>(

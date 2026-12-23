@@ -1910,3 +1910,31 @@ fn compile_errors_say_where() {
     let text = e.to_string();
     assert!(text.contains("1 +") && text.contains("value-of"), "{text}");
 }
+
+#[test]
+fn for_each_separator_uses_outer_focus_even_between_empty_results() {
+    let body = r#"<xsl:for-each select="3, 1, 2" separator="{name(/*)}">
+        <xsl:sort select="."/>
+        <xsl:if test=". != 2"><xsl:value-of select="."/></xsl:if>
+    </xsl:for-each>"#;
+    assert_eq!(run_version("4.0", body).unwrap(), "1rr3");
+}
+
+#[test]
+fn for_each_separator_is_a_text_node() {
+    let body = r#"<xsl:variable name="v" as="item()*">
+        <xsl:for-each select="1 to 3" separator="|">
+            <xsl:sequence select="."/>
+        </xsl:for-each>
+    </xsl:variable>
+    <xsl:value-of select="count($v[. instance of text()])"/>"#;
+    assert_eq!(run_version("4.0", body).unwrap(), "2");
+}
+
+#[test]
+fn apply_templates_separator_follows_sort_order() {
+    let body = r#"<xsl:apply-templates select="r/a" separator="{name(/*)}">
+        <xsl:sort select="." order="descending"/>
+    </xsl:apply-templates>"#;
+    assert_eq!(run_version("4.0", body).unwrap(), "x;r3;");
+}
