@@ -249,9 +249,14 @@ impl Text {
         while self.peek().is_some_and(is_name) {
             self.pos += 1;
         }
-        // The full stop after a name ends the rule.
-        while self.chars[self.pos - 1] == '.' {
-            self.pos -= 1;
+        // A name may end with a full stop. It ends the rule instead
+        // when nothing after it goes on with the rule.
+        let end = self.pos;
+        if self.chars[end - 1] == '.' {
+            self.space()?;
+            let goes_on =
+                self.peek().is_some_and(|c| "=:>,;|)?*+.".contains(c));
+            self.pos = if goes_on { end } else { end - 1 };
         }
         Ok(self.chars[start..self.pos].iter().collect())
     }

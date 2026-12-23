@@ -2453,3 +2453,21 @@ fn half_surrogate_pairs_are_different_keys() {
     let e = trip(r#"\uDD00":1,"\udd00"#).unwrap_err();
     assert_eq!(e.code(), ErrorCode::Fojs0006);
 }
+
+#[test]
+fn ixml_names_may_end_with_a_full_stop() {
+    let strings = pool();
+    let doc = Document::new(&strings);
+    for (grammar, xml) in [
+        ("S.: 'a'.", "<S.>a</S.>"),
+        ("S: A.. A.: 'a'.", "<S><A.>a</A.></S>"),
+        ("S: A., B. A.: 'a'. B: .", "<S><A.>a</A.><B/></S>"),
+        ("S: (A. {c})+ . A.='a'.", "<S><A.>a</A.></S>"),
+        ("S: A. A: 'a'.", "<S><A>a</A></S>"),
+        ("S: A. {c} -A: 'a'.", "<S>a</S>"),
+    ] {
+        let grammar = grammar.replace('\'', "''");
+        let expr = format!("serialize(invisible-xml('{grammar}')('a'))");
+        assert_eq!(eval_str(&expr, &doc), xml, "{grammar}");
+    }
+}

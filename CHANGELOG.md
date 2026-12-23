@@ -69,6 +69,7 @@ All notable changes to `exege` are documented in this file.
   the sequence limit. 24 KB of text could take gigabytes of memory.
 - JSON strings that hold U+FFFE or U+FFFF without an escape give them to
   `fallback`, as those with an escape do.
+- Names in the grammars of `fn:invisible-xml` may end with a full stop.
 - `dtd-validation` refuses text after the name in a DOCTYPE or after the
   value of an entity.
 - `fn:xml-to-json` takes keys that are different halves of a surrogate
