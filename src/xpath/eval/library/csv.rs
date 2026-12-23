@@ -137,6 +137,15 @@ fn parse(text: &str, c: &Call<'_, '_, '_>) -> Result<Table> {
         }
     } else if o.boolean("trim-rows", false) {
         let width = rows.first().map_or(0, Vec::len);
+        // One wide row and many short ones make a table much larger
+        // than the text.
+        let short = rows.iter().map(|r| width.saturating_sub(r.len()));
+        if short.sum::<usize>() > c.ctx.max_sequence_len() {
+            return Err(Error::new(
+                ErrorCode::LimitExceeded,
+                "'trim-rows' adds too many fields",
+            ));
+        }
         for row in &mut rows {
             row.resize(width, String::new());
         }

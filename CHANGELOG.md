@@ -65,6 +65,8 @@ All notable changes to `exege` are documented in this file.
 
 - Validating a document against a DTD takes little time however deeply a
   content model nests `+`. A model of 150 bytes could hang it.
+- `trim-rows` of `fn:parse-csv` fails when it would add more fields than
+  the sequence limit. 24 KB of text could take gigabytes of memory.
 - `dtd-validation` refuses text after the name in a DOCTYPE or after the
   value of an entity.
 - `fn:format-number` wrote the smallest double as `5.0e-324`. The closest

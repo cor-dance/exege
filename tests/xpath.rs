@@ -2367,6 +2367,24 @@ fn dtd_content_models_match_in_little_time() {
     assert!(!valid(&model, &format!("{}b", "a".repeat(60))));
 }
 
+#[test]
+fn csv_rows_are_not_padded_without_limit() {
+    let strings = pool();
+    let doc = Document::new(&strings);
+    let table = |columns: usize, rows: usize| {
+        let expr = format!(
+            "let $nl := char('\\n') return parse-csv(
+                string-join((1 to {columns}) ! ',')
+                || string-join((1 to {rows}) ! ('x' || $nl)),
+                {{ 'trim-rows': true() }})?rows => count()"
+        );
+        evaluate(&expr, &doc)
+    };
+    assert_eq!(table(50, 40).unwrap(), Atomic::integer(40).into());
+    let e = table(4000, 4000).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::LimitExceeded);
+}
+
 #[cfg(feature = "xml")]
 #[test]
 fn a_malformed_dtd_is_refused_while_validating() {
