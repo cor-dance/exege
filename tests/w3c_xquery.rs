@@ -35,11 +35,6 @@ use fots::*;
 /// recursion is slow to overflow in an unoptimized build.
 const STACK: usize = 4 << 30;
 
-/// Cases that change a large map once per key, which copies the map
-/// each time. They count as failures.
-const TOO_SLOW: [&str; 2] =
-    ["op-same-key/same-key-023", "op-same-key/same-key-024"];
-
 /// How long one case may take.
 const PATIENCE: Duration = Duration::from_secs(40);
 
@@ -306,10 +301,8 @@ fn run_set(
         }
         *progress.lock().unwrap() =
             Some((format!("{name}/{label}"), Instant::now()));
-        let slow = TOO_SLOW.contains(&&*format!("{name}/{label}"));
         let verdict = match set.missing.clone().or(own.missing) {
             Some(reason) => Skip(reason),
-            None if slow => Fail("too slow to run".into()),
             // A panic fails this case even if it expected an error.
             None => catch_unwind(AssertUnwindSafe(|| {
                 run_case(strings, &doc, case, &envs, path)

@@ -492,3 +492,80 @@ fn lexical_buffers_cover_binary_boundaries_and_unicode_names() {
     let name = OwnedName::new("urn:test", &local).with_prefix("π");
     assert_eq!(Atomic::qname(name).to_xpath_string(), format!("π:{local}"));
 }
+
+#[test]
+fn maps_share_entries_and_keep_their_order() {
+    let value = |n: u64| Sequence::from(Atomic::integer(n as i64));
+    let check = |map: &XdmMap, list: &[(String, u64)]| {
+        assert_eq!(map.len(), list.len());
+        assert_eq!(map.entries().len(), list.len());
+        let mut entries = map.entries();
+        for (key, n) in list {
+            let (k, v) = entries.next().unwrap();
+            assert_eq!((k.to_xpath_string(), v), (key.clone(), &value(*n)));
+            assert_eq!(map.get(&Atomic::untyped(key)), Some(v));
+        }
+        assert!(entries.next().is_none());
+    };
+    let mut seed = 7_u64;
+    let mut random = move |n: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) % n
+    };
+    // Few keys change often, and many keys make deep trees.
+    for keys in [6, 12, 60, 900] {
+        let mut map = XdmMap::new();
+        let mut list: Vec<(String, u64)> = Vec::new();
+        let mut kept = Vec::new();
+        for step in 0..4000 {
+            // It grows for a while, then shrinks.
+            let removes = if step % 2000 < 1200 { 2 } else { 8 };
+            let key = random(keys).to_string();
+            let at = list.iter().position(|(k, _)| *k == key);
+            if random(10) < removes {
+                let old = at.map(|at| value(list.remove(at).1));
+                assert_eq!(map.remove(&Atomic::string(&key)), old);
+            } else {
+                match at {
+                    Some(at) => list[at].1 = step,
+                    None => list.push((key.clone(), step)),
+                }
+                let key = Atomic::string(&key);
+                if step % 2 == 0 {
+                    map.insert(key, value(step));
+                } else {
+                    map = map.put(key, value(step));
+                }
+            }
+            if step % 250 == 0 {
+                check(&map, &list);
+                kept.push((map.clone(), list.clone()));
+            }
+        }
+        // Later changes did not reach the copies.
+        for (map, list) in &kept {
+            check(map, list);
+        }
+    }
+}
+
+#[test]
+fn maps_hold_keys_that_hash_alike() {
+    // Every date has the same hash.
+    let date = |n: u32| {
+        let text = format!("20{:02}-01-{:02}", n / 28, n % 28 + 1);
+        Atomic::DateTime(
+            exege::xdm::parse_date_time(DateTimeKind::Date, &text).unwrap(),
+        )
+    };
+    let mut map = XdmMap::new();
+    for n in 0..100 {
+        map.insert(date(n), Sequence::from(Atomic::integer(n.into())));
+    }
+    for n in 0..100 {
+        let want = Sequence::from(Atomic::integer(n.into()));
+        assert_eq!(map.remove(&date(n)), Some(want));
+        assert!(!map.contains_key(&date(n)));
+    }
+    assert!(map.is_empty());
+}

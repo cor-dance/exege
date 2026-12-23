@@ -48,6 +48,7 @@
 pub mod atomic;
 pub mod item;
 pub(crate) mod lexical;
+pub mod map;
 pub mod tree;
 
 pub use atomic::{
@@ -57,8 +58,9 @@ pub use atomic::{
 };
 pub use item::{
     DocId, Item, JNode, NamespaceNode, Node, Sequence, SequenceIter, XdmArray,
-    XdmFunction, XdmMap,
+    XdmFunction,
 };
+pub use map::{Entries, XdmMap};
 #[cfg(feature = "xslt")]
 pub(crate) use tree::Detached;
 pub use tree::{AtomizationMode, DocSet, TreeView, XdmNodeKind};

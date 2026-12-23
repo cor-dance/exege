@@ -854,7 +854,7 @@ fn valid(c: char) -> char {
 
 impl<'g> Rules<'_, '_, 'g, '_> {
     fn build(&self, map: &XdmMap) -> Result<Sequence> {
-        let [(key, value)] = map.entries() else {
+        let (1, Some((key, value))) = (map.len(), map.entries().next()) else {
             return Err(no_element("the map needs one entry"));
         };
         let name = self.name(&key.to_xpath_string(), Some(""))?;
@@ -1218,7 +1218,7 @@ impl<'g> Rules<'_, '_, 'g, '_> {
                 continue;
             };
             after_text = false;
-            let [(key, v)] = map.entries() else {
+            let (1, Some((key, v))) = (map.len(), map.entries().next()) else {
                 return Err(no_element("a member needs one entry"));
             };
             let role = self.role(map, &key.to_xpath_string(), true);

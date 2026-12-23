@@ -6215,7 +6215,7 @@ fn eval_engine_call<'g>(
                             n => (n + 0.0).to_bits(),
                         })
                     } else {
-                        crate::xdm::item::key_hash(&a)
+                        crate::xdm::map::key_hash(&a)
                     };
                     seen.entry(hash).or_default()
                 } else {
@@ -6787,11 +6787,9 @@ fn eval_map_fn<'g>(
             let map = single_map(m)?;
             let remove_keys =
                 ctx.docs.atomize_sequence(ks, ctx.atomization)?;
-            let mut out = XdmMap::new();
-            for (k, v) in map.entries() {
-                if !remove_keys.iter().any(|rk| k.same_key(rk)) {
-                    out.insert(k.clone(), v.clone());
-                }
+            let mut out = map.clone().without_label();
+            for key in &remove_keys {
+                out.remove(key);
             }
             Ok(Sequence::from(Item::from(out)))
         }

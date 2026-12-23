@@ -823,7 +823,7 @@ fn equality_hash(a: &Atomic, col: &collation::Collation) -> Option<u64> {
             | Atomic::AnyUri(_)
     );
     (text && matches!(col, collation::Collation::Codepoint))
-        .then(|| crate::xdm::item::key_hash(a))
+        .then(|| crate::xdm::map::key_hash(a))
 }
 
 /// Whether two values are the same for `distinct-values`.
