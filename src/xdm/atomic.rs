@@ -1348,8 +1348,8 @@ impl Atomic {
             }
             Atomic::Integer(i) => i.to_string(),
             Atomic::Decimal(d) => d.to_xpath_string(),
-            Atomic::Float(f) => format_xpath_float(*f),
-            Atomic::Double(d) => format_xpath_float(*d),
+            Atomic::Float(f) => format_xpath_float(*f, 1e-6_f32 as f64),
+            Atomic::Double(d) => format_xpath_float(*d, 1e-6),
             Atomic::Duration(d) => d.to_xpath_string(),
             Atomic::DateTime(dt) => write_value_lexical(Value::DateTime(*dt)),
             Atomic::Base64Binary(b) => {
@@ -2182,6 +2182,7 @@ fn format_xpath_float<
     T: Into<f64> + Copy + core::fmt::Display + core::fmt::LowerExp,
 >(
     value: T,
+    low: f64,
 ) -> String {
     let x = value.into();
     if x.is_nan() {
@@ -2194,7 +2195,7 @@ fn format_xpath_float<
         return if x.is_sign_negative() { "-0" } else { "0" }.to_string();
     }
     let ax = abs_f64(x);
-    if (1e-6..1e6).contains(&ax) {
+    if (low..1e6).contains(&ax) {
         format!("{value}")
     } else {
         let s = format!("{value:e}");

@@ -572,6 +572,12 @@ impl Parser<'_> {
             if format.get(&property).is_none() {
                 return Err(self.err("unknown decimal format property"));
             }
+            if &*property == "minus-sign" && value.chars().count() != 1 {
+                return Err(error(
+                    ErrorCode::Xqst0097,
+                    "invalid property value",
+                ));
+            }
             format.set(&property, &value).map_err(|_| {
                 error(ErrorCode::Xqst0097, "invalid property value")
             })?;

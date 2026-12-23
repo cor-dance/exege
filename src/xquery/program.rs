@@ -321,11 +321,9 @@ impl Instance {
         ctx: &DynamicContext<'_, 'g>,
     ) -> Result<Sequence> {
         let ctx = self.focus(ctx)?;
-        // A value of the wrong type is an error even when unused.
-        for (i, v) in self.program.variables.iter().enumerate() {
-            if v.external {
-                self.global(i, &ctx)?;
-            }
+        // Variable initializers are evaluated before the query body.
+        for (i, _) in self.program.variables.iter().enumerate() {
+            self.global(i, &ctx)?;
         }
         match &self.program.body {
             Some(body) => eval_expr(body, &ctx, Some(self)),
@@ -605,7 +603,14 @@ pub(crate) fn load_module(
         return Err(error(ErrorCode::Xpty0004, "invalid option value"));
     }
     if let Some(v) = option("xquery-version").filter(|v| !v.is_empty()) {
-        let v = single_atomic(v, ctx)?.to_f64()?;
+        let atom = single_atomic(v, ctx)?;
+        if !matches!(atom, Atomic::Decimal(_) | Atomic::Integer(_)) {
+            return Err(error(
+                ErrorCode::Xpty0004,
+                "xquery-version must be xs:decimal",
+            ));
+        }
+        let v = atom.to_f64()?;
         if ![1.0, 3.0, 3.1, 4.0].contains(&v) {
             return Err(error(
                 ErrorCode::Foqm0006,

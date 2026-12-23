@@ -128,6 +128,13 @@ struct Open<'a> {
     top: bool,
     namespaces: Bindings,
     attributes: Vec<(OwnedName, String)>,
+    /// Whether this element is isolated from its DOM parent's
+    /// namespaces (either `no-inherit` or a parent with synthesized
+    /// namespaces).
+    isolate: bool,
+    /// Whether `start` synthesized a namespace for this element's own
+    /// name or one of its attributes.
+    synthesized: bool,
     /// The start tag is written.
     started: bool,
     /// Something other than an attribute or namespace was added.
@@ -142,7 +149,7 @@ pub(crate) fn element<'g>(
     host: Host<'_, 'g>,
 ) -> Result<Sequence> {
     let mut b = Builder::new(ctx, host)?;
-    let id = b.element(e, None, ctx)?;
+    let id = b.element(e, None, false, ctx)?;
     Ok(b.finish(id, false))
 }
 
@@ -172,6 +179,8 @@ pub(crate) fn node<'g>(
                 namespaces: Vec::new(),
                 attributes: Vec::new(),
                 started: true,
+                isolate: false,
+                synthesized: false,
                 closed: false,
                 text: String::new(),
             };
@@ -459,7 +468,7 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
     ) -> Result<Sequence> {
         let root = self.doc.new_element(FRAGMENT)?;
         self.doc.set_root(root)?;
-        let id = self.attach(root, &name, value)?;
+        let (id, _) = self.attach(root, &name, value)?;
         let docs = self.ctx.docs();
         let holder = Detached { holder: true, isolated: Vec::new() };
         let doc = docs.store_detached(self.doc, false, None, holder);
@@ -472,9 +481,10 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
         el: NodeId,
         name: &OwnedName,
         value: &str,
-    ) -> Result<NodeId> {
+    ) -> Result<(NodeId, bool)> {
         let (prefix, uri) = binding(name);
         let mut chosen = String::from(prefix);
+        let mut synthesized = false;
         if uri == XML_NS {
             chosen = "xml".into();
         } else if !uri.is_empty() {
@@ -486,6 +496,7 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
             }
             if self.lookup(el, &chosen) != uri {
                 self.declare(el, &chosen, uri)?;
+                synthesized = true;
             }
         }
         let n = name.as_name();
@@ -494,7 +505,7 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
             if chosen.is_empty() { name } else { name.with_prefix(&chosen) };
         let attr = self.doc.new_attribute(name.as_name(), value)?;
         self.doc.attach_attribute(el, attr)?;
-        Ok(attr)
+        Ok((attr, synthesized))
     }
 
     fn declare(&mut self, el: NodeId, prefix: &str, uri: &str) -> Result<()> {
@@ -507,8 +518,19 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
 
     /// The URI in scope at `el` for `prefix`, empty for none.
     fn lookup(&self, el: NodeId, prefix: &str) -> &str {
-        let prefix = (!prefix.is_empty()).then_some(prefix);
-        self.doc.search_ns(el, prefix).unwrap_or("")
+        let mut cur = Some(el);
+        while let Some(e) = cur {
+            for (p, u) in self.doc.namespaces(e) {
+                if p.unwrap_or("") == prefix {
+                    return u;
+                }
+            }
+            if self.isolated.contains(&e) {
+                break;
+            }
+            cur = self.doc.parent(e);
+        }
+        ""
     }
 
     /// Whether `el` itself declares `prefix`.
@@ -537,6 +559,8 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
             top: parent.is_none(),
             namespaces: Vec::new(),
             attributes: Vec::new(),
+            isolate: !scope.inherit,
+            synthesized: false,
             started: false,
             closed: false,
             text: String::new(),
@@ -550,6 +574,9 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
         }
         let el = open.node;
         let Some(name) = &open.name else { return Ok(()) };
+        if open.isolate {
+            self.isolated.push(el);
+        }
         let (mut own_prefix, own_uri) = binding(name);
         let renamed;
         for (prefix, uri) in &open.namespaces {
@@ -565,6 +592,14 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
             }
             self.declare(el, prefix, uri)?;
         }
+        if open.top || open.isolate {
+            for (prefix, uri) in open.scope.outer.iter() {
+                let mine = &**prefix == own_prefix;
+                if !mine && !uri.is_empty() && !self.declares(el, prefix) {
+                    self.declare(el, prefix, uri)?;
+                }
+            }
+        }
         if own_uri != XML_NS && self.lookup(el, own_prefix) != own_uri {
             if self.declares(el, own_prefix) {
                 // A namespace node took the element's prefix.
@@ -573,21 +608,12 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
             }
             if self.lookup(el, own_prefix) != own_uri {
                 self.declare(el, own_prefix, own_uri)?;
-            }
-        }
-        if !open.scope.inherit {
-            self.isolated.push(el);
-        }
-        if open.top || !open.scope.inherit {
-            for (prefix, uri) in open.scope.outer.iter() {
-                let mine = &**prefix == own_prefix;
-                if !mine && !uri.is_empty() && !self.declares(el, prefix) {
-                    self.declare(el, prefix, uri)?;
-                }
+                open.synthesized = true;
             }
         }
         for (name, value) in core::mem::take(&mut open.attributes) {
-            self.attach(el, &name, &value)?;
+            let (_, syn) = self.attach(el, &name, &value)?;
+            open.synthesized |= syn;
         }
         Ok(())
     }
@@ -602,6 +628,9 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
                         return p.into();
                     }
                 }
+            }
+            if self.isolated.contains(&e) {
+                break;
             }
             cur = self.doc.parent(e);
         }
@@ -866,6 +895,7 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
         &mut self,
         e: &DirElement,
         parent: Option<NodeId>,
+        isolate: bool,
         outer: &DynamicContext<'_, 'g>,
     ) -> Result<NodeId> {
         let changed;
@@ -877,6 +907,7 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
         };
         let mut open =
             self.open(e.name.clone(), parent, &e.namespaces, &e.scope)?;
+        open.isolate |= isolate;
         for (name, value) in &e.attributes {
             let value = parts(value, ctx, self.host)?;
             let value = attribute_value(name, value);
@@ -895,7 +926,12 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
                 DirContent::Element(child) => {
                     open.closed = true;
                     self.flush(&mut open)?;
-                    self.element(child, Some(open.node), ctx)?;
+                    self.element(
+                        child,
+                        Some(open.node),
+                        open.synthesized,
+                        ctx,
+                    )?;
                 }
                 DirContent::Node(n) => {
                     open.closed = true;
