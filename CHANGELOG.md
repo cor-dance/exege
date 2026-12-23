@@ -67,8 +67,12 @@ All notable changes to `exege` are documented in this file.
   content model nests `+`. A model of 150 bytes could hang it.
 - `trim-rows` of `fn:parse-csv` fails when it would add more fields than
   the sequence limit. 24 KB of text could take gigabytes of memory.
+- JSON strings that hold U+FFFE or U+FFFF without an escape give them to
+  `fallback`, as those with an escape do.
 - `dtd-validation` refuses text after the name in a DOCTYPE or after the
   value of an entity.
+- `fn:xml-to-json` takes keys that are different halves of a surrogate
+  pair as different, and no longer compares every key with every other.
 - `fn:format-number` wrote the smallest double as `5.0e-324`. The closest
   two digits are `4.9e-324`.
 - `xsl:result-document` without `href` lost its result, and `exege xslt`

@@ -32,7 +32,7 @@
 //! compare equal when checking for duplicate keys.
 
 use crate::xdm::lexical::{is_ws, is_xml_char};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -192,8 +192,9 @@ pub fn double_value(text: &str) -> Result<Sequence> {
 }
 
 /// Parses JSON text. `fallback` gets each escape (as written) of a
-/// character XML cannot hold, and returns its replacement. It is not
-/// called when `options.escape` is set.
+/// character XML cannot hold, and returns its replacement. A character
+/// that is not escaped gets an escape for this. It is not called when
+/// `options.escape` is set.
 ///
 /// ```
 /// use exege::xpath::json::{Json, JsonOptions, parse};
@@ -546,8 +547,13 @@ impl Parser<'_, '_> {
                     self.pos += ch.len_utf8();
                     if self.options.escape && is_special(ch as u32) {
                         push_escape(&mut out, ch as u32);
-                    } else {
+                    } else if is_xml_char(ch as u32) {
                         out.push(ch);
+                    } else {
+                        // The fallback gets an escape here too.
+                        let mut written = String::new();
+                        push_escape(&mut written, ch as u32);
+                        out.push_str(&(self.fallback)(&written)?);
                     }
                 }
             }
@@ -856,7 +862,7 @@ impl JsonWriter<'_, '_, '_> {
         let children = self.element_children(id)?;
         self.out.push(open);
         self.depth += 1;
-        let mut keys: Vec<String> = Vec::new();
+        let mut keys = BTreeSet::new();
         for (i, &child) in children.iter().enumerate() {
             if i > 0 {
                 self.out.push(',');
@@ -866,11 +872,9 @@ impl JsonWriter<'_, '_, '_> {
             let at = self.out.len();
             if let Some(key) = self.element(child, kind)? {
                 // Keys are compared after unescaping (§17.5.4).
-                let plain = unescape(&key[1..key.len() - 1]);
-                if keys.contains(&plain) {
+                if !keys.insert(unescape(&key[1..key.len() - 1])) {
                     return Err(invalid("duplicate key in map"));
                 }
-                keys.push(plain);
                 let sep = if self.indent { ": " } else { ":" };
                 self.out.insert_str(at, &format!("{key}{sep}"));
             }
@@ -987,7 +991,7 @@ fn json_string(s: &str, escaped: bool, solidus: bool) -> Result<String> {
 }
 
 /// Undoes JSON escapes in a checked string body, to compare keys.
-fn unescape(s: &str) -> String {
+fn unescape(s: &str) -> Vec<u32> {
     let opts = JsonOptions::default();
     let mut p = Parser {
         bytes: s.as_bytes(),
@@ -996,14 +1000,13 @@ fn unescape(s: &str) -> String {
         options: &opts,
         fallback: &mut |w: &str| Ok(String::from(w)),
     };
-    let mut out = String::new();
+    let mut out = Vec::new();
     while p.pos < p.bytes.len() {
         if p.bytes[p.pos] == b'\\' {
-            let c = p.escape().ok().and_then(char::from_u32);
-            out.push(c.unwrap_or('\u{FFFD}'));
+            out.push(p.escape().unwrap_or(0xFFFD));
         } else {
             let ch = s[p.pos..].chars().next().unwrap();
-            out.push(ch);
+            out.push(ch.into());
             p.pos += ch.len_utf8();
         }
     }

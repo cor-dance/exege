@@ -2385,6 +2385,19 @@ fn csv_rows_are_not_padded_without_limit() {
     assert_eq!(e.code(), ErrorCode::LimitExceeded);
 }
 
+#[test]
+fn json_replaces_characters_xml_cannot_hold() {
+    use exege::xpath::json::{Json, JsonOptions, parse};
+    for text in ["\"a\u{ffff}\"", r#""a\uFFFF""#] {
+        let read = |escape| {
+            let options = JsonOptions { escape, ..JsonOptions::default() };
+            parse(text, &options, &mut |s| Ok(format!("<{s}>"))).unwrap()
+        };
+        assert_eq!(read(false), Json::String(r"a<\uFFFF>".into()));
+        assert_eq!(read(true), Json::String(r"a\uFFFF".into()));
+    }
+}
+
 #[cfg(feature = "xml")]
 #[test]
 fn a_malformed_dtd_is_refused_while_validating() {
@@ -2420,4 +2433,23 @@ fn a_malformed_dtd_is_refused_while_validating() {
         &doc,
     );
     assert_eq!(e.unwrap_err().code(), ErrorCode::Fodc0006);
+}
+
+#[test]
+fn half_surrogate_pairs_are_different_keys() {
+    let strings = pool();
+    let doc = Document::new(&strings);
+    let trip = |keys: &str| {
+        evaluate(
+            &format!(
+                "xml-to-json(json-to-xml('{{\"{keys}\":2}}', \
+                 {{ 'escape': true(), 'duplicates': 'retain' }}))"
+            ),
+            &doc,
+        )
+    };
+    trip(r#"\uDD00":1,"\uDD01"#).unwrap();
+    trip(r#"\\uDD00":1,"\uDD00"#).unwrap();
+    let e = trip(r#"\uDD00":1,"\udd00"#).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Fojs0006);
 }
