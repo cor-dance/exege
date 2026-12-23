@@ -2138,3 +2138,64 @@ fn namespace_node_suppresses_on_empty() {
         <xsl:on-empty select="42"/>"#;
     assert_eq!(run_version("4.0", body).unwrap(), "");
 }
+
+#[test]
+fn attribute_sets_are_checked_even_when_unused() {
+    let cycle = r#"<xsl:attribute-set name="a" use-attribute-sets="b"/>
+        <xsl:attribute-set name="b" use-attribute-sets="a"/>"#;
+    assert_eq!(run_or_error(cycle), Err(ErrorCode::Xtse0720));
+    let mixed = r#"<xsl:attribute-set name="a" streamable="yes" use-attribute-sets="b"/>
+        <xsl:attribute-set name="b"/>"#;
+    assert_eq!(run_or_error(mixed), Err(ErrorCode::Xtse0730));
+    let consuming = r#"<xsl:attribute-set name="a" streamable="yes">
+        <xsl:attribute name="x" select="last()"/>
+    </xsl:attribute-set>"#;
+    assert_eq!(run_or_error(consuming), Err(ErrorCode::Xtse3430));
+}
+
+#[test]
+fn streamed_element_requires_streamable_attribute_sets() {
+    let body = r#"<xsl:template match="/">
+        <xsl:source-document streamable="yes" href="data.xml">
+            <e xsl:use-attribute-sets="a"/>
+        </xsl:source-document>
+    </xsl:template>
+    <xsl:attribute-set name="a"/>"#;
+    assert_eq!(run_or_error(body), Err(ErrorCode::Xtse3430));
+}
+
+#[test]
+fn initial_mode_controls_applicable_accumulators() {
+    let style = r#"<xsl:mode use-accumulators=""/>
+      <xsl:accumulator name="count" initial-value="0">
+        <xsl:accumulator-rule match="*" select="$value + 1"/>
+      </xsl:accumulator>
+      <xsl:template match="/"><out>
+        <xsl:value-of select="accumulator-after('count')"/>
+      </out></xsl:template>"#;
+    assert_eq!(run_or_error(style), Err(ErrorCode::Xtde3362));
+    let all =
+        style.replace("use-accumulators=\"\"", "use-accumulators=\"#all\"");
+    assert_eq!(run_or_error(&all).unwrap(), "<out>4</out>");
+}
+
+#[test]
+fn typed_mode_rejects_untyped_elements() {
+    let style = r#"<xsl:mode typed="yes" on-no-match="shallow-copy"/>"#;
+    assert_eq!(run_or_error(style), Err(ErrorCode::Xtte3100));
+}
+
+#[test]
+fn accumulator_initial_focus_and_copy() {
+    let style = r##"<xsl:mode use-accumulators="#all"/>
+      <xsl:accumulator name="n" initial-value="count(/*/*)">
+        <xsl:accumulator-rule match="*" select="$value + 1"/>
+      </xsl:accumulator>
+      <xsl:template match="/">
+        <xsl:variable name="v" as="element()">
+          <xsl:copy-of select="a/b[2]" copy-accumulators="yes"/>
+        </xsl:variable>
+        <out><xsl:value-of select="$v ! accumulator-before('n')"/></out>
+      </xsl:template>"##;
+    assert_eq!(run_or_error(style).unwrap(), "<out>6</out>");
+}

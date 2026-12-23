@@ -188,7 +188,19 @@ fn operands<'a>(items: impl IntoIterator<Item = &'a Expr>) -> Result<Sweep> {
     Ok(result)
 }
 
-pub(super) fn check(body: &[Instruction]) -> Result<()> {
+pub(super) fn attributes(body: &[Instruction]) -> Result<()> {
+    for item in body {
+        if let Instruction::Attribute { select: Some(expr), .. } = item {
+            predicate(expr)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn check(
+    body: &[Instruction],
+    used: &mut dyn FnMut(&exi::OwnedName),
+) -> Result<()> {
     use Instruction as I;
     for instr in body {
         match instr {
@@ -200,22 +212,28 @@ pub(super) fn check(body: &[Instruction]) -> Result<()> {
             | I::ApplyTemplates { select: Some(select), .. } => {
                 expression(select)?;
             }
-            I::LiteralElement { body, .. }
-            | I::Element { body, .. }
-            | I::ValueOf { body, .. }
+            I::LiteralElement { use_attribute_sets, body, .. }
+            | I::Element { use_attribute_sets, body, .. }
+            | I::Copy { use_attribute_sets, body, .. } => {
+                for name in use_attribute_sets {
+                    used(name);
+                }
+                check(body, used)?;
+            }
+            I::ValueOf { body, .. }
             | I::Map { body, .. }
             | I::Document(body)
             | I::Array(body)
-            | I::MapEntry { value: body, .. } => check(body)?,
+            | I::MapEntry { value: body, .. } => check(body, used)?,
             I::ForEach { select, body, .. }
             | I::Iterate { select, body, .. } => {
                 if expression(select)?.streamed {
-                    check(body)?;
+                    check(body, used)?;
                 }
             }
             I::If { test, body, .. } => {
                 expression(test)?;
-                check(body)?;
+                check(body, used)?;
             }
             _ => {}
         }

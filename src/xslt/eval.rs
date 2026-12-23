@@ -1418,6 +1418,31 @@ impl Stylesheet {
                 }
                 None => vec![root_item],
             };
+            // §18.2. The initial mode determines applicability for
+            // the whole document, including calls in other modes.
+            if !self.accumulators.is_empty() {
+                let names = self
+                    .mode_property(&mode, "use-accumulators")
+                    .unwrap_or("");
+                if names != "#all" {
+                    let allowed: Vec<_> = names
+                        .split_ascii_whitespace()
+                        .filter_map(|n| {
+                            base_ctx.static_context().eqname(n, "")
+                        })
+                        .map(|q| q.to_owned())
+                        .collect();
+                    for item in &items {
+                        if let Item::Node(n) = item {
+                            host.cache
+                                .applicable
+                                .borrow_mut()
+                                .entry(n.doc_id())
+                                .or_insert_with(|| allowed.clone());
+                        }
+                    }
+                }
+            }
             engine.apply_templates(
                 &items,
                 None,
@@ -1511,12 +1536,26 @@ struct TransformCache {
     /// and arguments.
     results: RefCell<BTreeMap<(usize, Vec<String>), Sequence>>,
     accumulated: RefCell<BTreeMap<(usize, u32), NodeValues>>,
+    /// Only documents whose origin limits the applicable accumulators.
+    applicable: RefCell<BTreeMap<DocId, Vec<OwnedName>>>,
     /// The accumulator values being computed, to find cycles.
     accumulating: RefCell<Vec<AccumulatorCall>>,
     keys: RefCell<Vec<KeyIndex>>,
     /// Copies without whitespace text, by document and the rules used:
     /// a package's, or one of the two below.
     stripped: RefCell<Vec<((DocId, usize), DocId)>>,
+}
+
+impl TransformCache {
+    fn record_copy(&self, copy: &Item, source: &Item) {
+        if let (Item::Node(to), Item::Node(from)) = (copy, source) {
+            if to.doc_id() != from.doc_id() {
+                self.copies
+                    .borrow_mut()
+                    .insert(to.doc_id(), (to.clone(), from.clone()));
+            }
+        }
+    }
 }
 
 /// The rule of `doc()` with `strip-space`.
@@ -1680,15 +1719,7 @@ impl<'g> HostFunctions<'g> for XsltHost<'_, '_, 'g> {
                             }
                             _ => snapshot(item, ctx, self.source),
                         }?;
-                        if let (Item::Node(to), Item::Node(from)) =
-                            (&copy, item)
-                        {
-                            let mut copies = self.cache.copies.borrow_mut();
-                            copies.insert(
-                                to.doc_id(),
-                                (to.clone(), from.clone()),
-                            );
-                        }
+                        self.cache.record_copy(&copy, item);
                         Ok(copy)
                     };
                     return Some(match (args.first(), ctx.context_item()) {
@@ -3329,10 +3360,24 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
         ctx: &DynamicContext<'d, 'g>,
         builder: &mut ResultBuilder<'_, 'g>,
     ) -> Result<()> {
+        let typed = self.sheet.mode_property(mode, "typed") == Some("yes");
         let size = items.len();
         for (idx, item) in items.iter().enumerate() {
             if let Some(text) = separator.filter(|_| idx > 0) {
                 builder.emit_text(text)?;
+            }
+            if typed && ctx.atomization() == AtomizationMode::Untyped {
+                if let Item::Node(Node::Dom { doc, id }) = item {
+                    if matches!(
+                        ctx.view(*doc)?.kind(*id),
+                        Some(XdmNodeKind::Element | XdmNodeKind::Attribute)
+                    ) {
+                        return Err(Error::new(
+                            ErrorCode::Xtte3100,
+                            "typed mode received an untyped node",
+                        ));
+                    }
+                }
             }
             let pos = idx + 1;
             let focus = ctx
@@ -3530,14 +3575,19 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
         if rule == OnNoMatch::DeepSkip && !document {
             return Ok(());
         }
+        let namespaces =
+            self.sheet.mode_property(mode, "copy-namespaces") != Some("no");
         if rule == OnNoMatch::DeepCopy && (document || element) {
-            if document {
-                for child in view.children(*id) {
-                    builder.import_subtree(&view, child)?;
-                }
-                return Ok(());
-            }
-            return builder.import_subtree(&view, *id);
+            let old = core::mem::replace(&mut builder.preserve, namespaces);
+            let result = if document {
+                view.children(*id)
+                    .into_iter()
+                    .try_for_each(|child| builder.import_subtree(&view, child))
+            } else {
+                builder.import_subtree(&view, *id)
+            };
+            builder.preserve = old;
+            return result;
         }
         if !document && !element {
             if matches!(rule, OnNoMatch::DeepCopy | OnNoMatch::ShallowCopy) {
@@ -3567,7 +3617,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
         }
         let copy = element && rule == OnNoMatch::ShallowCopy;
         if copy {
-            builder.open_copy(&view, *id, true)?;
+            builder.open_copy(&view, *id, namespaces)?;
         }
         let item = |c| Item::from(Node::dom(*doc, c));
         if element
@@ -4236,7 +4286,10 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     result?;
                 }
                 Instruction::CopyOf {
-                    select, namespaces, static_ctx, ..
+                    select,
+                    namespaces,
+                    static_ctx,
+                    accumulators,
                 } => {
                     let ictx =
                         local_ctx.clone().with_static(static_ctx.clone());
@@ -4245,6 +4298,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         let seq = self.copy_items(
                             &seq,
                             *namespaces,
+                            *accumulators,
                             &ictx,
                             builder,
                         )?;
@@ -4310,10 +4364,17 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         builder,
                     )?;
                 }
-                Instruction::SourceDocument { href, body, static_ctx } => {
+                Instruction::SourceDocument {
+                    accumulators,
+                    href,
+                    body,
+                    static_ctx,
+                } => {
                     let ictx =
                         local_ctx.clone().with_static(static_ctx.clone());
-                    let node = source_document(href, &ictx, self.host)?;
+                    let uri = href.evaluate_with_host(&ictx, self.host)?;
+                    let node =
+                        source_document(&uri, accumulators, &ictx, self.host)?;
                     let fctx = ictx.with_focus(node, 1, 1);
                     self.exec_body(body, &fctx, mode, tunnel_params, builder)?;
                 }
@@ -5054,6 +5115,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
         &self,
         seq: &Sequence,
         namespaces: bool,
+        accumulators: bool,
         ctx: &DynamicContext<'_, 'g>,
         builder: &mut ResultBuilder<'_, 'g>,
     ) -> Result<Sequence> {
@@ -5068,7 +5130,11 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
             if matches!(item, Item::Node(_)) {
                 builder.charge_node()?;
             }
-            copies.push(copy_item(item, namespaces, ctx, self.source)?);
+            let copy = copy_item(item, namespaces, ctx, self.source)?;
+            if accumulators {
+                self.host.cache.record_copy(&copy, item);
+            }
+            copies.push(copy);
         }
         Ok(copies)
     }
@@ -6190,9 +6256,15 @@ fn eval_seq_body<'d, 'g>(
                 );
                 out.push(Item::Node(Node::dom(id, root)));
             }
-            Instruction::SourceDocument { href, body, static_ctx } => {
+            Instruction::SourceDocument {
+                accumulators,
+                href,
+                body,
+                static_ctx,
+            } => {
                 let ictx = ctx.clone().with_static(static_ctx.clone());
-                let node = source_document(href, &ictx, host)?;
+                let uri = href.evaluate_with_host(&ictx, host)?;
+                let node = source_document(&uri, accumulators, &ictx, host)?;
                 let mut fctx = ctx.with_focus(node, 1, 1);
                 out = out.concat(eval_seq_body(body, &mut fctx, host)?);
             }
@@ -6385,6 +6457,18 @@ fn accumulator_value<'g>(
         let Some(found) = original(target, &to, &from, ctx)? else { break };
         (doc, target) = found;
     }
+    if host
+        .cache
+        .applicable
+        .borrow()
+        .get(&doc)
+        .is_some_and(|names| !names.iter().any(|n| n.as_name().is(uri, local)))
+    {
+        return Err(Error::new(
+            ErrorCode::Xtde3362,
+            format!("accumulator {raw} does not apply to this tree"),
+        ));
+    }
     let view = ctx.view(doc)?;
     let (target, after) = match view.kind(target) {
         Some(XdmNodeKind::Attribute | XdmNodeKind::Namespace) => {
@@ -6410,7 +6494,12 @@ fn accumulator_value<'g>(
         ));
     }
     host.cache.accumulating.borrow_mut().push(call);
-    let actx = ctx.without_focus().with_static(acc.static_ctx.clone());
+    let root = view.ancestor_iter(target).last().unwrap_or(target);
+    let item = Item::from(Node::dom(doc, root));
+    let actx = ctx
+        .with_focus(item.clone(), 1, 1)
+        .with_current_item(item)
+        .with_static(acc.static_ctx.clone());
     let walk = Walk { acc, doc, ctx, host };
     let result = (|| {
         let mut value = convert_declared(
@@ -6419,7 +6508,7 @@ fn accumulator_value<'g>(
             &actx,
             ErrorCode::Xpty0004,
         )?;
-        walk.visit(view.document_node(), &view, &mut value)
+        walk.visit(root, &view, &mut value)
     })();
     // One walk finds the values of every node. An error after the
     // target does not concern it.
@@ -6579,11 +6668,13 @@ fn merge_groups<'g>(
                 (_, Some(e)) => {
                     let mut docs = Vec::new();
                     for uri in e.evaluate_with_host(&sctx, host)?.iter() {
-                        docs.push(Some(doc_node(
+                        let node = source_document(
                             &sctx.item_string(uri)?,
+                            &source.accumulators,
                             &sctx,
                             host,
-                        )?));
+                        )?;
+                        docs.push(Some(node));
                     }
                     docs
                 }
@@ -6744,22 +6835,19 @@ fn doc_node<'g>(
         .ok_or_else(|| Error::new(ErrorCode::Fodc0002, "no document"))
 }
 
-/// The document node `xsl:source-document` reads: `fn:doc` of its
-/// `href`, so the host's documents come first.
+/// The documents of xsl:source-document and xsl:merge-source
+/// restrict which accumulators apply (§18.2).
 fn source_document<'g>(
-    href: &crate::xslt::avt::ValueTemplate,
+    uri: &str,
+    accumulators: &Option<Vec<OwnedName>>,
     ctx: &DynamicContext<'_, 'g>,
     host: &XsltHost<'_, '_, 'g>,
 ) -> Result<Item> {
-    let uri = href.evaluate_with_host(ctx, host)?;
-    let call = Expr::FunctionCall {
-        name: QNameRef::Braced { uri: FN_NS.into(), local: "doc".into() },
-        args: vec![Expr::Literal(Atomic::string(&uri))],
-    };
-    call.evaluate_with_host(ctx, host)?
-        .first()
-        .cloned()
-        .ok_or_else(|| Error::new(ErrorCode::Fodc0002, "no document"))
+    let node = doc_node(uri, ctx, host)?;
+    if let (Item::Node(n), Some(allowed)) = (&node, accumulators) {
+        host.cache.applicable.borrow_mut().insert(n.doc_id(), allowed.clone());
+    }
+    Ok(node)
 }
 
 /// Checks a namespace node made by `xsl:namespace`.

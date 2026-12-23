@@ -26,28 +26,35 @@ pub(super) fn named(
                 || uses_focus(&name, arity, ctx)
                 || matches!(
                     (name.as_name().local_name(), arity),
-                    ("lang" | "id" | "idref" | "element-with-id", 1)
-                        | (
-                            "position"
-                                | "last"
-                                | "name"
-                                | "local-name"
-                                | "namespace-uri"
-                                | "root"
-                                | "string"
-                                | "string-length"
-                                | "normalize-space"
-                                | "number"
-                                | "data"
-                                | "base-uri"
-                                | "node-name"
-                                | "path"
-                                | "has-children"
-                                | "generate-id"
-                                | "document-uri"
-                                | "nilled",
-                            0
-                        )
+                    (
+                        "lang"
+                            | "id"
+                            | "idref"
+                            | "element-with-id"
+                            | "accumulator-before"
+                            | "accumulator-after",
+                        1
+                    ) | (
+                        "position"
+                            | "last"
+                            | "name"
+                            | "local-name"
+                            | "namespace-uri"
+                            | "root"
+                            | "string"
+                            | "string-length"
+                            | "normalize-space"
+                            | "number"
+                            | "data"
+                            | "base-uri"
+                            | "node-name"
+                            | "path"
+                            | "has-children"
+                            | "generate-id"
+                            | "document-uri"
+                            | "nilled",
+                        0
+                    )
                 ) {
                 ctx.context_value
                     .clone()

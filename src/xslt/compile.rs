@@ -224,6 +224,7 @@ pub struct AccumulatorRule {
 /// ```
 #[derive(Clone, Debug)]
 pub struct MergeSource {
+    pub(crate) accumulators: Option<Vec<OwnedName>>,
     pub name: Option<Box<str>>,
     pub for_each_item: Option<Expr>,
     pub for_each_source: Option<Expr>,
@@ -975,6 +976,7 @@ fn merge_outputs(
 /// A compiled `<xsl:attribute-set>` declaration.
 #[derive(Clone, Debug)]
 pub(crate) struct AttributeSetDecl {
+    streamable: bool,
     pub visibility: Option<Visibility>,
     pub name: OwnedName,
     pub use_attribute_sets: Vec<OwnedName>,
@@ -1261,6 +1263,7 @@ pub enum Instruction {
     /// `xsl:source-document`: the body with the document at `href` as
     /// the context item.
     SourceDocument {
+        accumulators: Option<Vec<OwnedName>>,
         href: ValueTemplate,
         body: Vec<Instruction>,
         static_ctx: StaticContext,
@@ -2183,12 +2186,30 @@ pub struct Stylesheet {
 /// The output definitions and character maps of one package.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PackageParts {
+    properties: Vec<ModeProperty>,
     /// The unnamed one comes first.
     pub outputs: Vec<(Option<OwnedName>, OutputProperties)>,
     pub character_maps: Vec<(OwnedName, BTreeMap<char, String>)>,
 }
 
 impl Stylesheet {
+    pub(crate) fn mode_property(
+        &self,
+        mode: &ModeName,
+        name: &str,
+    ) -> Option<&str> {
+        let (package, local) = match mode {
+            ModeName::In(i, Some(n)) => (*i, ModeName::Named(n.clone())),
+            ModeName::In(i, None) => (*i, ModeName::Default),
+            _ => (0, mode.clone()),
+        };
+        self.packages[package]
+            .properties
+            .iter()
+            .find(|p| p.name == name && p.mode.matches(&local))
+            .map(|p| p.value.as_str())
+    }
+
     /// The mode `package` means by `mode`.
     pub(crate) fn mode(&self, package: usize, mode: &ModeName) -> ModeName {
         mode_in(&self.links, package, mode)
@@ -2259,6 +2280,7 @@ fn resolve_character_map(
     Ok(index)
 }
 
+#[derive(Clone, Debug)]
 struct ModeProperty {
     mode: ModeName,
     name: String,
@@ -2312,6 +2334,7 @@ struct Local<'g> {
     /// Components of used packages that this one overrides.
     originals: BTreeMap<Symbol, Component>,
     refs: Rc<RefCell<BTreeSet<(Symbol, bool)>>>,
+    streamed_sets: Rc<RefCell<BTreeSet<Symbol>>>,
     item_types: Vec<NamedType>,
     /// The item types declared here and their visibility.
     type_names: Vec<(OwnedName, Option<Visibility>)>,
@@ -2359,6 +2382,7 @@ impl Local<'_> {
             uses: Vec::new(),
             originals: BTreeMap::new(),
             refs: Rc::default(),
+            streamed_sets: Rc::default(),
             item_types: Vec::new(),
             type_names: Vec::new(),
             bare_functions: Vec::new(),
@@ -2381,6 +2405,7 @@ impl Local<'_> {
             package: self.id,
             original: None,
             refs: self.refs.clone(),
+            streamed_sets: self.streamed_sets.clone(),
             item_types: Rc::new(self.item_types.clone()),
             bare_functions: Rc::new(self.bare_functions.clone()),
             calls: self.calls.clone(),
@@ -4020,9 +4045,75 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
         }
     }
 
+    /// Check the graph after all declarations, including forward
+    /// references and multiple declarations of the same set, are known.
+    fn check_attribute_sets(&self) -> Result<()> {
+        let symbol =
+            |name: &OwnedName| Symbol::new(Kind::AttributeSet, name, 0);
+        let sets = self
+            .attribute_sets
+            .iter()
+            .filter(|a| a.static_ctx.package == self.local.id);
+        let mut users: BTreeMap<Symbol, Vec<Symbol>> = BTreeMap::new();
+        let mut degree = BTreeMap::<Symbol, usize>::new();
+        let mut ordinary = BTreeSet::new();
+        for set in sets.clone() {
+            let name = symbol(&set.name);
+            if !set.streamable {
+                ordinary.insert(name.clone());
+            }
+            degree.entry(name).or_default();
+        }
+        for set in sets {
+            let name = symbol(&set.name);
+            for dependency in set.use_attribute_sets.iter().map(symbol) {
+                if set.streamable && ordinary.contains(&dependency) {
+                    return Err(Error::new(
+                        ErrorCode::Xtse0730,
+                        "a streamable attribute set uses a non-streamable set",
+                    ));
+                }
+                if degree.contains_key(&dependency) {
+                    *degree.get_mut(&name).unwrap() += 1;
+                    users.entry(dependency).or_default().push(name.clone());
+                }
+            }
+        }
+        // Remove leaves first. A cycle has no last leaf to remove.
+        let mut ready: Vec<_> = degree
+            .iter()
+            .filter(|(_, n)| **n == 0)
+            .map(|(name, _)| name.clone())
+            .collect();
+        while let Some(name) = ready.pop() {
+            degree.remove(&name);
+            for user in users.remove(&name).unwrap_or_default() {
+                let count = degree.get_mut(&user).unwrap();
+                *count -= 1;
+                if *count == 0 {
+                    ready.push(user);
+                }
+            }
+        }
+        if !degree.is_empty() {
+            return Err(Error::new(
+                ErrorCode::Xtse0720,
+                "circular attribute sets",
+            ));
+        }
+        if !ordinary.is_disjoint(&self.local.streamed_sets.borrow()) {
+            return Err(Error::new(
+                ErrorCode::Xtse3430,
+                "non-streamable attribute set in streamed content",
+            ));
+        }
+        Ok(())
+    }
+
     /// Settles the visibility of the package's own components, checks
     /// its references, and gathers its output definitions.
     fn finish_package(&mut self) -> Result<()> {
+        self.check_attribute_sets()?;
         let me = self.local.id;
         let implicit = !self.local.explicit;
         // Declarations by import precedence, so that the last counts.
@@ -4391,8 +4482,11 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                     .push((map.name.clone(), cache[i].clone().unwrap()));
             }
         }
-        self.packages[self.local.id] =
-            PackageParts { outputs, character_maps };
+        self.packages[self.local.id] = PackageParts {
+            outputs,
+            character_maps,
+            properties: core::mem::take(&mut self.local.properties),
+        };
         Ok(())
     }
 
@@ -4678,7 +4772,13 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                     ));
                 }
                 let order = self.attribute_sets.len();
+                let streamable =
+                    flag(doc.attribute(child, "streamable"), false)?;
+                if streamable {
+                    super::stream::attributes(&attrs)?;
+                }
                 self.attribute_sets.push(AttributeSetDecl {
+                    streamable,
                     visibility: declared_visibility(
                         child,
                         view,
@@ -5059,6 +5159,7 @@ struct CompileState {
     /// The components this package refers to. The flag marks a
     /// reference that has a fallback.
     refs: Rc<RefCell<BTreeSet<(Symbol, bool)>>>,
+    streamed_sets: Rc<RefCell<BTreeSet<Symbol>>>,
     item_types: Rc<Vec<NamedType>>,
     bare_functions: Rc<BareFunctions>,
     /// The `xsl:call-template` instructions of this package.
@@ -5826,6 +5927,18 @@ fn mode_name(el: NodeId, view: &TreeView<'_, '_>) -> Result<ModeName> {
     }
 }
 
+/// None denotes #all. The empty list selects no accumulators.
+fn applicable(
+    el: NodeId,
+    view: &TreeView<'_, '_>,
+) -> Result<Option<Vec<OwnedName>>> {
+    let raw = view.document().attribute(el, "use-accumulators");
+    if raw.as_deref().map(str::trim) == Some("#all") {
+        return Ok(None);
+    }
+    parse_qname_list(raw, el, view).map(Some)
+}
+
 fn check_mode(
     el: NodeId,
     view: &TreeView<'_, '_>,
@@ -5843,6 +5956,7 @@ fn check_mode(
         let name = q.local_name();
         let raw = view.string_value(a);
         let v = raw.trim();
+        let normalized;
         let value = match name {
             "visibility" => {
                 if !matches!(v, "public" | "private" | "final")
@@ -5867,7 +5981,21 @@ fn check_mode(
                     "no"
                 }
             }
-            "on-no-match" | "on-multiple-match" => v,
+            "use-accumulators" if v != "#all" => {
+                let names = parse_qname_list(Some(raw.clone()), el, view)?;
+                let mut keys: Vec<_> = names
+                    .iter()
+                    .map(|n| {
+                        let q = n.as_name();
+                        format!("Q{{{}}}{}", q.uri(), q.local_name())
+                    })
+                    .collect();
+                keys.sort_unstable();
+                keys.dedup();
+                normalized = keys.join(" ");
+                &normalized
+            }
+            "on-no-match" | "on-multiple-match" | "use-accumulators" => v,
             _ => continue,
         };
         if let Some(old) =
@@ -6942,6 +7070,7 @@ fn compile_merge(
                 ));
             }
             sources.push(MergeSource {
+                accumulators: applicable(child, view)?,
                 name,
                 for_each_item,
                 for_each_source,
@@ -7996,9 +8125,16 @@ fn compile_xsl_instr(
             })?;
             let body = compile_body(el, view, &state)?;
             if flag(doc.attribute(el, "streamable"), false)? {
-                super::stream::check(&body)?;
+                super::stream::check(&body, &mut |name| {
+                    state.streamed_sets.borrow_mut().insert(Symbol::new(
+                        Kind::AttributeSet,
+                        name,
+                        0,
+                    ));
+                })?;
             }
             Instruction::SourceDocument {
+                accumulators: applicable(el, view)?,
                 href: avt(&href, el, view, &state)?,
                 body,
                 static_ctx: sc,
@@ -8410,6 +8546,16 @@ fn compile_function(
         return Err(Error::new(
             ErrorCode::Xtse0580,
             "duplicate parameter name",
+        ));
+    }
+    if params.is_empty()
+        && doc
+            .attribute(el, "streamability")
+            .is_some_and(|s| s.trim() != "unclassified")
+    {
+        return Err(Error::new(
+            ErrorCode::Xtse3155,
+            "a streamable function needs a first parameter",
         ));
     }
     let cache = match doc.attribute(el, "cache") {
