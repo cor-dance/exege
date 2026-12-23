@@ -43,6 +43,7 @@ mod package;
 pub mod pattern;
 mod refs;
 mod sort;
+mod stream;
 mod syntax;
 
 pub use avt::{TemplatePart, ValueTemplate};

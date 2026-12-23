@@ -86,6 +86,7 @@ pub(crate) struct Uca {
     numeric: bool,
     /// Accents count from the end of the string, as in French.
     backwards: bool,
+    swedish: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -141,11 +142,14 @@ pub(super) fn resolve_arg(
     Collation::resolve(&absolute)
 }
 
+fn swedish(lang: &str) -> bool {
+    lang.split('-').next().is_some_and(|s| s.eq_ignore_ascii_case("sv"))
+}
+
 impl Collation {
     /// The order for a language, with the case that comes first.
-    /// Languages share the root order.
     #[cfg(feature = "xslt")]
-    pub(crate) fn language(upper_first: bool) -> Self {
+    pub(crate) fn language(lang: &str, upper_first: bool) -> Self {
         Collation::Uca(Uca {
             strength: 3,
             alternate: Alternate::NonIgnorable,
@@ -153,6 +157,7 @@ impl Collation {
             case_level: false,
             numeric: false,
             backwards: false,
+            swedish: swedish(lang),
         })
     }
 
@@ -182,6 +187,7 @@ impl Collation {
             case_level: false,
             numeric: false,
             backwards: false,
+            swedish: false,
         };
         let params: Vec<(&str, &str)> = query
             .split(';')
@@ -227,8 +233,8 @@ impl Collation {
                     }
                     matches!(value, "yes" | "no")
                 }
-                // Other languages' tailorings are not built in.
                 "lang" => {
+                    uca.swedish = swedish(value);
                     !strict
                         || value.is_empty()
                         || value == "root"
@@ -355,6 +361,22 @@ impl Collation {
                     let low = c.to_lowercase().next().unwrap_or(c);
                     out.push(unit(LETTER + low as u32, 0, case));
                 }
+            }
+        }
+        // Swedish orders å, ä and ö after z. Tailor the decomposed
+        // weights so combining marks and precomposed letters agree.
+        if uca.swedish {
+            for unit in &mut out {
+                let a = LETTER + u32::from('a');
+                let o = LETTER + u32::from('o');
+                let offset = match (unit.p, unit.s) {
+                    (p, 6) if p == a => 1,
+                    (p, 5) if p == a => 2,
+                    (p, 5) if p == o => 3,
+                    _ => continue,
+                };
+                unit.p = LETTER + u32::from('z') + offset;
+                unit.s = 0;
             }
         }
         out

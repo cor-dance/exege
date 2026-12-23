@@ -85,8 +85,12 @@ impl Walk<'_> {
             | Expr::ButWith { .. }
             | Expr::MethodCall { .. }
             | Expr::DynamicStep { .. }
-            | Expr::Construct { .. }
-            | Expr::Namespaces { .. } => self.all(expr.parts())?,
+            | Expr::Construct { .. } => self.all(expr.parts())?,
+            Expr::Namespaces { bindings, body } => {
+                let sc = self.sc.redeclare(bindings);
+                Walk { sc: &sc, scope: self.scope.clone(), found: self.found }
+                    .expr(body)?;
+            }
             Expr::QName(q) => {
                 self.sc.resolve_var_name(q)?;
             }

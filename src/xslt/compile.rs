@@ -572,6 +572,12 @@ impl TemplateIndex {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextMode {
+    Cdata,
+    Unescaped,
+}
+
 /// An output definition: the `<xsl:output>` declarations with one name,
 /// merged (XSLT 4.0 §26.2).
 ///
@@ -586,6 +592,9 @@ impl TemplateIndex {
 pub struct OutputProperties {
     /// Parameters with simple values, by attribute name.
     pub(crate) values: BTreeMap<Box<str>, Box<str>>,
+    pub(crate) implicit_1_0: bool,
+    pub(crate) text_doc: Option<crate::xdm::DocId>,
+    pub(crate) text_modes: BTreeMap<NodeId, TextMode>,
     pub(crate) cdata: Vec<OwnedName>,
     pub(crate) suppress: Vec<OwnedName>,
     pub(crate) use_maps: Vec<OwnedName>,
@@ -670,11 +679,11 @@ impl OutputProperties {
         self.values.get(name).map(|v| v.as_ref())
     }
 
-    /// Whether the result is a tree. The `json` and `adaptive` methods
-    /// serialize the sequence itself (XSLT 4.0 §26.2).
+    /// Whether the result is a tree. The `json`, `csv` and `adaptive`
+    /// methods serialize the sequence itself (XSLT 4.0 §26.2).
     pub(crate) fn build_tree(&self) -> bool {
         self.flag("build-tree")
-            .unwrap_or(!matches!(self.method(), "json" | "adaptive"))
+            .unwrap_or(!matches!(self.method(), "json" | "adaptive" | "csv"))
     }
 
     fn flag(&self, name: &str) -> Option<bool> {
@@ -699,6 +708,11 @@ pub(crate) const OUTPUT_VALUES: &[&str] = &[
     "build-tree",
     "byte-order-mark",
     "canonical",
+    "csv-header",
+    "csv-quote-character",
+    "csv-separator",
+    "indent-unit",
+    "line-ending",
     "doctype-public",
     "doctype-system",
     "encoding",
@@ -731,6 +745,7 @@ fn output_value(name: &str, raw: &str) -> Result<Option<Box<str>>> {
         | "build-tree"
         | "byte-order-mark"
         | "canonical"
+        | "csv-header"
         | "escape-solidus"
         | "escape-uri-attributes"
         | "include-content-type"
@@ -743,14 +758,23 @@ fn output_value(name: &str, raw: &str) -> Result<Option<Box<str>>> {
         "method" | "json-node-output-method" => {
             let known = matches!(
                 trimmed,
-                "xml" | "html" | "xhtml" | "text" | "json" | "adaptive"
+                "xml"
+                    | "html"
+                    | "xhtml"
+                    | "text"
+                    | "json"
+                    | "adaptive"
+                    | "csv"
             );
             // A prefixed method is the implementation's own.
             let extension = trimmed.starts_with("Q{")
                 || trimmed
                     .split_once(':')
                     .is_some_and(|(p, l)| ncname(p) && ncname(l));
-            if known && !(name != "method" && trimmed.len() > 5) || extension {
+            if known
+                && (name == "method" || !matches!(trimmed, "adaptive" | "csv"))
+                || extension
+            {
                 Ok(Some(trimmed.into()))
             } else {
                 invalid(ErrorCode::Xtse1570)
@@ -764,7 +788,11 @@ fn output_value(name: &str, raw: &str) -> Result<Option<Box<str>>> {
             }
         }
         "item-separator" if raw == "#absent" => Ok(None),
-        "item-separator" => Ok(Some(raw.into())),
+        "item-separator"
+        | "csv-separator"
+        | "csv-quote-character"
+        | "indent-unit"
+        | "line-ending" => Ok(Some(raw.into())),
         "doctype-public" | "doctype-system" if raw.is_empty() => Ok(None),
         "doctype-public" | "doctype-system" => Ok(Some(raw.into())),
         _ => Ok(Some(trimmed.into())),
@@ -1027,6 +1055,8 @@ pub enum Instruction {
         static_ctx: StaticContext,
     },
     ValueOf {
+        cdata: Option<ValueTemplate>,
+        disable_escaping: bool,
         select: Option<Expr>,
         body: Vec<Instruction>,
         separator: Option<ValueTemplate>,
@@ -1092,6 +1122,7 @@ pub enum Instruction {
         static_ctx: StaticContext,
     },
     Attribute {
+        separator: Option<ValueTemplate>,
         name: ValueTemplate,
         namespace: Option<ValueTemplate>,
         select: Option<Expr>,
@@ -1967,6 +1998,28 @@ impl<'r, 'g> CompileOptions<'r, 'g> {
         self
     }
 
+    /// Selects an embedded stylesheet element in the document passed
+    /// to [`Stylesheet::compile_with`].
+    ///
+    /// ```
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// use exege::xslt::{CompileOptions, Stylesheet};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let xml = br#"<doc xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+    ///   <xsl:stylesheet version="4.0"/>
+    /// </doc>"#;
+    /// let doc = Document::parse_xml(&strings, xml)?;
+    /// let root = doc.first_element_child(doc.root().unwrap()).unwrap();
+    /// let opts = CompileOptions::new().with_stylesheet_root(root);
+    /// Stylesheet::compile_with(&doc, &opts)?;
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    pub fn with_stylesheet_root(mut self, root: NodeId) -> Self {
+        self.root = Some(root);
+        self
+    }
+
     /// Sets the base URI of the root stylesheet module.
     ///
     /// ```
@@ -2443,6 +2496,78 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
         Ok(copy)
     }
 
+    /// §3.6.1. Expand the tokens once on the private module copy.
+    /// Native bindings still govern literal result names and
+    /// namespaces.
+    fn fix_namespaces(
+        &self,
+        doc: &mut Document<'g>,
+        root: NodeId,
+        base: Option<&str>,
+        raw: &str,
+    ) -> Result<()> {
+        const STANDARD: &str = "xsl xml xs xsi fn math map array err";
+        let defaults = StaticContext::new();
+        let mut bindings = BTreeMap::<String, String>::new();
+        for token in raw.split_ascii_whitespace() {
+            if let Some((prefix, uri)) = token
+                .split_once('=')
+                .filter(|(p, u)| ncname(p) && !u.is_empty())
+            {
+                bindings.insert(prefix.into(), uri.into());
+                continue;
+            }
+            if token == "#standard"
+                || ncname(token)
+                    && (doc.search_ns(root, Some(token)).is_some()
+                        || STANDARD
+                            .split_ascii_whitespace()
+                            .any(|p| p == token))
+            {
+                let names =
+                    if token == "#standard" { STANDARD } else { token };
+                for p in names.split_ascii_whitespace() {
+                    let uri =
+                        doc.search_ns(root, Some(p)).or_else(|| match p {
+                            "xsl" => Some(XSL_NS),
+                            "xsi" => Some(
+                                "http://www.w3.org/2001/XMLSchema-instance",
+                            ),
+                            "math" => Some(
+                                "http://www.w3.org/2005/xpath-functions/math",
+                            ),
+                            _ => defaults.namespace_uri(p),
+                        });
+                    if let Some(uri) = uri {
+                        bindings.insert(p.into(), uri.into());
+                    }
+                }
+                continue;
+            }
+            let resolver = self.opts.resolver.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Xtse0165,
+                    "fixed-namespaces needs a module resolver",
+                )
+            })?;
+            let found = resolver.resolve(token, doc.url().or(base))?;
+            if let Some(el) = found.document.root() {
+                for ns in TreeView::new(found.document).namespace_nodes(el) {
+                    if let Some(p) = ns.prefix() {
+                        bindings.insert(p.into(), ns.uri().into());
+                    }
+                }
+            }
+        }
+        let list = bindings
+            .iter()
+            .map(|(p, u)| format!("{p}={u}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        doc.set_attribute(root, "fixed-namespaces", &list)?;
+        Ok(())
+    }
+
     /// The static phase (XSLT 4.0 §3.13): evaluates static variables,
     /// `use-when` and shadow attributes in document order, following
     /// `xsl:include` and `xsl:import` where they stand.
@@ -2452,6 +2577,11 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
         base_uri: Option<&str>,
     ) -> Result<()> {
         let Some(root) = doc.root() else { return Ok(()) };
+        if doc.name(root).is_some_and(|n| n.uri() == XSL_NS) {
+            if let Some(raw) = doc.attribute(root, "fixed-namespaces") {
+                self.fix_namespaces(doc, root, base_uri, &raw)?;
+            }
+        }
         let base = |doc: &Document<'g>| doc.url().or(base_uri).map(Rc::from);
         let st = self.local.state(base(doc));
         if !prepare_element(doc, root, &st)? {
@@ -2909,7 +3039,14 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
         let mut seen_non_import = false;
         let mut my_precedence: Option<usize> = forced_precedence;
 
-        for child in view.children(root) {
+        // From XSLT 3.0, an import may follow local declarations.
+        // Allocate import precedence first, retaining order within
+        // each group.
+        let mut declarations = view.children(root);
+        if version.trim().parse::<f64>().is_ok_and(|v| v >= 3.0) {
+            declarations.sort_by_key(|&n| !is_xsl_element(n, &view, "import"));
+        }
+        for child in declarations {
             if view.kind(child) != Some(XdmNodeKind::Element)
                 || !use_when(child, &view, &root_state)?
             {
@@ -5174,8 +5311,7 @@ fn token_prefix(
     el: NodeId,
     view: &TreeView<'_, '_>,
 ) -> Result<String> {
-    let uri = view.document().search_ns(el, Some(prefix));
-    uri.map(String::from).ok_or_else(|| {
+    static_prefix(prefix, el, view).ok_or_else(|| {
         Error::new(
             ErrorCode::Xtse0020,
             format!("unbound namespace prefix '{prefix}'"),
@@ -5495,9 +5631,18 @@ fn build_static_context(
     state: &CompileState,
 ) -> StaticContext {
     let mut sc = StaticContext::new();
-    for ns in view.namespace_nodes(el) {
-        if let Some(p) = ns.prefix() {
-            sc.bind_namespace(p, ns.uri());
+    if let Some(fixed) = fixed_namespaces(view.document()) {
+        sc.clear_namespaces();
+        for (p, u) in
+            fixed.split_ascii_whitespace().filter_map(|s| s.split_once('='))
+        {
+            sc.bind_namespace(p, u);
+        }
+    } else {
+        for ns in view.namespace_nodes(el) {
+            if let Some(p) = ns.prefix() {
+                sc.bind_namespace(p, ns.uri());
+            }
         }
     }
     sc.set_default_element_namespace(&state.default_xpath_ns);
@@ -5573,6 +5718,29 @@ pub(super) fn parse_xsl_bool(raw: &str, attr: &str) -> Result<bool> {
     }
 }
 
+fn fixed_namespaces(doc: &Document<'_>) -> Option<String> {
+    let root = doc.root()?;
+    if doc.name(root)?.uri() != XSL_NS {
+        return None;
+    }
+    doc.attribute(root, "fixed-namespaces")
+}
+
+fn static_prefix(
+    prefix: &str,
+    el: NodeId,
+    view: &TreeView<'_, '_>,
+) -> Option<String> {
+    if let Some(fixed) = fixed_namespaces(view.document()) {
+        return fixed
+            .split_ascii_whitespace()
+            .filter_map(|s| s.split_once('='))
+            .find(|(p, _)| *p == prefix)
+            .map(|(_, u)| u.to_string());
+    }
+    view.document().search_ns(el, Some(prefix)).map(String::from)
+}
+
 pub(super) fn resolve_attr_qname(
     raw: &str,
     el: NodeId,
@@ -5592,14 +5760,13 @@ pub(super) fn resolve_attr_qname(
     let (prefix, local) =
         crate::xpath::eval::split_qname(raw).ok_or_else(invalid)?;
     if let Some(prefix) = prefix {
-        let uri =
-            view.document().search_ns(el, Some(prefix)).ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Xtse0280,
-                    format!("unbound namespace prefix '{prefix}'"),
-                )
-            })?;
-        Ok(OwnedName::new(uri, local).with_prefix(prefix))
+        let uri = static_prefix(prefix, el, view).ok_or_else(|| {
+            Error::new(
+                ErrorCode::Xtse0280,
+                format!("unbound namespace prefix '{prefix}'"),
+            )
+        })?;
+        Ok(OwnedName::new(&uri, local).with_prefix(prefix))
     } else {
         Ok(OwnedName::new("", local))
     }
@@ -6939,6 +7106,8 @@ fn compile_xsl_instr(
                 Vec::new()
             };
             if local == "text"
+                && doc.attribute(el, "cdata").is_none()
+                && doc.attribute(el, "disable-output-escaping").is_none()
                 && select.is_none()
                 && body.len() == 1
                 && matches!(
@@ -6949,7 +7118,20 @@ fn compile_xsl_instr(
             {
                 return Ok(body.into_iter().next());
             }
-            Instruction::ValueOf { select, body, separator, static_ctx: sc }
+            Instruction::ValueOf {
+                cdata: doc
+                    .attribute(el, "cdata")
+                    .map(|s| avt(&s, el, view, &state))
+                    .transpose()?,
+                disable_escaping: flag(
+                    doc.attribute(el, "disable-output-escaping"),
+                    false,
+                )?,
+                select,
+                body,
+                separator,
+                static_ctx: sc,
+            }
         }
         "apply-templates" => {
             let select = doc
@@ -7242,6 +7424,7 @@ fn compile_xsl_instr(
                 Vec::new()
             };
             Instruction::Attribute {
+                separator: separator()?,
                 name: avt(&raw_name, el, view, &state)?,
                 namespace,
                 select,
@@ -7811,9 +7994,13 @@ fn compile_xsl_instr(
                     "xsl:source-document missing 'href'",
                 )
             })?;
+            let body = compile_body(el, view, &state)?;
+            if flag(doc.attribute(el, "streamable"), false)? {
+                super::stream::check(&body)?;
+            }
             Instruction::SourceDocument {
                 href: avt(&href, el, view, &state)?,
-                body: compile_body(el, view, &state)?,
+                body,
                 static_ctx: sc,
             }
         }

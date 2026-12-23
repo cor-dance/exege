@@ -189,7 +189,7 @@ impl MessageListener for Messages {
 }
 
 /// Stylesheet modules and packages, by absolute URI.
-struct Modules<'g>(Vec<(String, Document<'g>)>);
+struct Modules<'g>(Vec<(String, Rc<Document<'g>>)>);
 
 impl<'g> ModuleResolver<'g> for Modules<'g> {
     fn resolve<'a>(
@@ -453,6 +453,13 @@ impl<'g> Set<'_, 'g> {
                     Some(b) => join(base, &b),
                     None => base.clone(),
                 };
+                if let Some(names) = m.attribute(el, "fixed-namespaces") {
+                    for token in names.split_ascii_whitespace() {
+                        if token.contains('/') && !token.contains('=') {
+                            found.push(join(&base, token));
+                        }
+                    }
+                }
                 for key in ["href", "parameter-document", "_href"] {
                     if let Some(href) = m.attribute(el, key) {
                         found.push(join(&base, href.trim()));
@@ -470,7 +477,7 @@ impl<'g> Set<'_, 'g> {
                     .and_then(|data| xml(pool, &data))
                 {
                     doc.set_url(&uri);
-                    modules.0.push((uri, doc));
+                    modules.0.push((uri, Rc::new(doc)));
                 }
             }
         }
@@ -653,7 +660,7 @@ impl<'g> Set<'_, 'g> {
                         principal = Some(uri.clone());
                     }
                     if !modules.0.iter().any(|(u, _)| *u == uri) {
-                        modules.0.push((uri, doc));
+                        modules.0.push((uri, Rc::new(doc)));
                     }
                 }
                 "initial-template" => {
@@ -731,6 +738,7 @@ impl<'g> Set<'_, 'g> {
                 _ => return Err(Skip(format!("setup {name}"))),
             }
         }
+        let mut embedded = None;
         if principal.is_none() {
             // The source names its stylesheet in a processing
             // instruction.
@@ -742,20 +750,43 @@ impl<'g> Set<'_, 'g> {
                         let (_, rest) = data.split_once("href=")?;
                         let quote = rest.chars().next()?;
                         let href = rest[1..].split(quote).next()?;
-                        Some(join(doc.url()?, href))
+                        Some((doc, href.to_owned()))
                     })
             });
-            let uri =
+            let (source, href) =
                 href.ok_or_else(|| Skip("no principal stylesheet".into()))?;
-            let mut doc = xml(
-                pool,
-                &load(
-                    self.base,
-                    self.dir,
-                    uri.strip_prefix("file://").unwrap_or(&uri),
-                )?,
-            )?;
-            doc.set_url(&uri);
+            let (file, fragment) = href
+                .split_once('#')
+                .map_or((href.as_str(), None), |(f, id)| (f, Some(id)));
+            let uri = join(source.url().unwrap_or_default(), file);
+            let doc = if file.is_empty() {
+                source.clone()
+            } else {
+                let mut doc = xml(
+                    pool,
+                    &load(
+                        self.base,
+                        self.dir,
+                        uri.strip_prefix("file://").unwrap_or(&uri),
+                    )?,
+                )?;
+                doc.set_url(&uri);
+                Rc::new(doc)
+            };
+            if let Some(id) = fragment {
+                let xml_id = ("http://www.w3.org/XML/1998/namespace", "id");
+                embedded = Some(
+                    TreeView::new(&doc)
+                        .descendants(doc.document_node())
+                        .into_iter()
+                        .find(|&n| {
+                            doc.attribute(n, xml_id).as_deref() == Some(id)
+                                || doc.attribute(n, "id").as_deref()
+                                    == Some(id)
+                        })
+                        .ok_or_else(|| Fail(format!("no stylesheet #{id}")))?,
+                );
+            }
             modules.0.push((uri.clone(), doc));
             principal = Some(uri);
         }
@@ -769,6 +800,9 @@ impl<'g> Set<'_, 'g> {
         let mut compile = CompileOptions::new()
             .with_base_uri(&principal)
             .with_resolver(&modules);
+        if let Some(root) = embedded {
+            compile = compile.with_stylesheet_root(root);
+        }
         for (name, value) in compile_params {
             compile = compile.with_static_param(name.clone(), value.clone());
         }

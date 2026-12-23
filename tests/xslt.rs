@@ -517,10 +517,23 @@ fn include_import_precedence_and_resolver_security() {
         "<out><hi-prio>hi</hi-prio></out>"
     );
 
-    // xsl:import after another declaration -> XTSE0200.
-    let late_imp = Document::parse_xml(
+    // Imports can follow local declarations from XSLT 3.0 onward.
+    let late = Document::parse_xml(
         &strings,
         br#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+          <xsl:template match="item"><local/></xsl:template>
+          <xsl:import href="part.xsl"/>
+        </xsl:stylesheet>"#,
+    ).unwrap();
+    let opts =
+        CompileOptions::new().with_resolver(&r_inc).with_base_uri("main.xsl");
+    let sheet = Stylesheet::compile_with(&late, &opts).unwrap();
+    assert_eq!(sheet.transform(&src).unwrap().to_xml().unwrap(), "<local/>");
+
+    // XSLT 2.0 requires imports first.
+    let late_imp = Document::parse_xml(
+        &strings,
+        br#"<xsl:stylesheet version="2.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
           <xsl:template match="/"><a/></xsl:template>
           <xsl:import href="part.xsl"/>
         </xsl:stylesheet>"#,
@@ -1937,4 +1950,191 @@ fn apply_templates_separator_follows_sort_order() {
         <xsl:sort select="." order="descending"/>
     </xsl:apply-templates>"#;
     assert_eq!(run_version("4.0", body).unwrap(), "x;r3;");
+}
+
+#[test]
+fn serialize_xhtml_and_csv() {
+    use exege::xdm::DocSet;
+    let strings = pool();
+    let docs = DocSet::new().with_strings(&strings);
+    let serialize = |options: &str, body: &str| {
+        let xml = format!(
+            r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="4.0">
+            <xsl:output {options}/>
+            <xsl:template name="go">{body}</xsl:template></xsl:stylesheet>"#
+        );
+        let doc = Document::parse_xml(&strings, xml.as_bytes()).unwrap();
+        let opts = TransformOptions::new()
+            .with_initial_template(OwnedName::new("", "go"));
+        Stylesheet::compile(&doc).unwrap().execute(&docs, None, &opts).unwrap()
+            [0]
+        .serialize(&docs)
+        .unwrap()
+    };
+    let html = serialize(
+        r#"method="xhtml" byte-order-mark="yes" omit-xml-declaration="yes""#,
+        r#"<html><head/><body><a href="café">x</a><br/></body></html>"#,
+    );
+    assert_eq!(
+        html,
+        "\u{feff}<!DOCTYPE html><html><head><meta charset=\"UTF-8\" /></head><body><a href=\"caf%C3%A9\">x</a><br /></body></html>"
+    );
+    let csv = serialize(
+        r#"method="csv" csv-separator=";""#,
+        r#"<xsl:sequence select="['a','b;c']"/>"#,
+    );
+    assert_eq!(csv.trim_end(), "a;\"b;c\"");
+}
+
+#[test]
+fn temporary_tree_inherits_variable_base_uri() {
+    let body = r#"<xsl:variable name="v" xml:base="https://example.org/main/">
+        <e xml:base="../sub/"/>
+    </xsl:variable>
+    <xsl:value-of select="base-uri($v), base-uri($v/e), empty(document-uri($v))"/>"#;
+    assert_eq!(
+        run_version("4.0", body).unwrap(),
+        "https://example.org/main/ https://example.org/sub/ true"
+    );
+}
+
+#[test]
+fn value_of_atomizes_nested_arrays_before_joining() {
+    let body = r#"<xsl:value-of select="[1, [2, (), 3]], 4" separator="|"/>"#;
+    assert_eq!(run_version("4.0", body).unwrap(), "1|2|3|4");
+}
+
+#[test]
+fn streamed_predicates_must_be_motionless() {
+    let check = |select: &str| {
+        let strings = pool();
+        let xml = format!(
+            r#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+          <xsl:template match="/">
+            <xsl:source-document streamable="yes" href="data.xml">
+              <out><xsl:value-of select="{select}"/></out>
+            </xsl:source-document>
+          </xsl:template>
+        </xsl:stylesheet>"#
+        );
+        let doc = Document::parse_xml(&strings, xml.as_bytes()).unwrap();
+        Stylesheet::compile(&doc).map(|_| ()).map_err(|e| e.code())
+    };
+    for expr in [
+        "count(a/b[last()])",
+        "sum(a[b])",
+        "sum(a[. gt 0])",
+        "count(a) + count(b)",
+    ] {
+        assert_eq!(check(expr), Err(ErrorCode::Xtse3430), "{expr}");
+    }
+    for expr in [
+        "sum(a[@price gt 0])",
+        "count(a[position() eq 2])",
+        "sum(copy-of(.)/a[b])",
+        "count((1 to 5)[last()])",
+    ] {
+        assert_eq!(check(expr), Ok(()), "{expr}");
+    }
+}
+
+#[test]
+fn swedish_sort_places_ring_and_diaeresis_after_z() {
+    let body = r#"<xsl:for-each select="'ö','a','z','ä','a&#x30a;'">
+       <xsl:sort select="." lang="sv-SE"/>
+       <xsl:value-of select="."/>
+    </xsl:for-each>"#;
+    assert_eq!(run_version("4.0", body).unwrap(), "aza\u{30a}äö");
+}
+
+#[test]
+fn merge_keys_must_be_comparable() {
+    let body = r#"<xsl:merge>
+      <xsl:merge-source select="1 to 3">
+        <xsl:merge-key select="if (. = 1) then 1 else 'a'"/>
+      </xsl:merge-source>
+      <xsl:merge-action/>
+    </xsl:merge>"#;
+    assert_eq!(template(body), Err(ErrorCode::Xtte2230));
+}
+
+#[test]
+fn serialization_preserves_adjacent_text_modes() {
+    use exege::xdm::DocSet;
+    let strings = pool();
+    let docs = DocSet::new().with_strings(&strings);
+    let xml = br#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="4.0">
+      <xsl:output omit-xml-declaration="yes"/>
+      <xsl:template name="go">
+        <r><xsl:text>&lt;</xsl:text><xsl:value-of cdata="{true()}" select="']]&gt;'"/><xsl:text disable-output-escaping="yes">&lt;b/&gt;</xsl:text></r>
+      </xsl:template>
+    </xsl:stylesheet>"#;
+    let doc = Document::parse_xml(&strings, xml).unwrap();
+    let opts = TransformOptions::new()
+        .with_initial_template(OwnedName::new("", "go"));
+    let sheet = Stylesheet::compile(&doc).unwrap();
+    for tree in [false, true] {
+        let out = sheet.execute_as(&docs, None, &opts, Some(tree)).unwrap();
+        assert_eq!(
+            out[0].serialize(&docs).unwrap(),
+            "<r>&lt;<![CDATA[]]]]><![CDATA[>]]><b/></r>"
+        );
+    }
+}
+
+#[test]
+fn simple_content_joins_after_merging_text() {
+    let body = r#"<xsl:value-of separator="|">
+        <xsl:sequence select="1 to 2"/>
+        <xsl:text>a</xsl:text><xsl:text>b</xsl:text>
+        <xsl:sequence select="3"/>
+    </xsl:value-of>"#;
+    assert_eq!(run_version("4.0", body).unwrap(), "1|2|ab|3");
+}
+
+#[test]
+fn comment_and_pi_repair_delimiters() {
+    let body = r#"<xsl:comment select="'a---b-'"/>
+        <xsl:processing-instruction name="p" select="'  a?&gt;b'"/>"#;
+    assert_eq!(template(body).unwrap(), "<!--a- - -b- --><?p a? >b?>");
+}
+
+#[test]
+fn fixed_namespaces_apply_to_names_and_expressions() {
+    let strings = pool();
+    let xml = br##"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"
+        fixed-namespaces="#standard p=urn:first p=urn:fixed">
+      <xsl:function name="p:f">
+        <xsl:param name="p:a"/><xsl:param name="p:b"/>
+        <xsl:sequence select="10 * $p:a + $p:b"/>
+      </xsl:function>
+      <xsl:template match="/">
+        <out xmlns:p="urn:local" n="{p:f(p:b := 2, p:a := 4)}"/>
+      </xsl:template>
+    </xsl:stylesheet>"##;
+    let doc = Document::parse_xml(&strings, xml).unwrap();
+    let sheet = Stylesheet::compile(&doc).unwrap();
+    let out = sheet.transform(&doc).unwrap();
+    let root = out.root().unwrap();
+    assert_eq!(out.attribute(root, "n").as_deref(), Some("42"));
+    assert_eq!(out.search_ns(root, Some("p")), Some("urn:local"));
+}
+
+#[test]
+fn select_has_local_namespace_bindings() {
+    let body =
+        r#"<xsl:select>declare namespace z = 'urn:x'; z:f()</xsl:select>"#;
+    let style = format!(
+        r#"<xsl:function name="Q{{urn:x}}f">
+       <xsl:sequence select="42"/>
+    </xsl:function><xsl:template match="/"><out>{body}</out></xsl:template>"#
+    );
+    assert_eq!(run_or_error(&style).unwrap(), "<out>42</out>");
+}
+
+#[test]
+fn namespace_node_suppresses_on_empty() {
+    let body = r#"<xsl:namespace name="n">urn:n</xsl:namespace>
+        <xsl:on-empty select="42"/>"#;
+    assert_eq!(run_version("4.0", body).unwrap(), "");
 }

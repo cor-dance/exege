@@ -41,7 +41,7 @@ use crate::xslt::XSL_NS;
 use crate::xslt::compile::{
     CatchClause, DocumentResolver, FunctionDecl, GlobalDecl, GroupSpec,
     Instruction, MergeSource, ModeName, OnNoMatch, OutputProperties,
-    ParamDecl, SortKey, SpaceRule, Stylesheet, Template, VarValue,
+    ParamDecl, SortKey, SpaceRule, Stylesheet, Template, TextMode, VarValue,
 };
 use crate::xslt::number;
 use crate::xslt::package::{Kind, Symbol, Visibility};
@@ -1186,7 +1186,8 @@ impl Stylesheet {
         // How each result is delivered: `None` returns a document of
         // its own, `Some` puts a tree or the items themselves in
         // `docs`.
-        let output = self.packages[0].outputs[0].1.clone();
+        let mut output = self.packages[0].outputs[0].1.clone();
+        output.implicit_1_0 = self.version().trim().parse::<f64>() == Ok(1.0);
         let raw =
             docs.filter(|_| !tree.unwrap_or_else(|| output.build_tree()));
 
@@ -1205,11 +1206,11 @@ impl Stylesheet {
                 has_child: false,
                 inherit: true,
             }],
-            simple_content: false,
             sequence_root: raw.is_some(),
             raw: raw.is_some().then(RawSequence::default),
             node_count: 0,
             isolated: Vec::new(),
+            text_modes: BTreeMap::new(),
             preserve: true,
             max_nodes: opts.max_output_nodes,
         };
@@ -1447,15 +1448,19 @@ impl Stylesheet {
             let (_, primary) = secondary.remove(at);
             return Ok(Outputs { primary, secondary });
         }
+        output.text_modes = core::mem::take(&mut builder.text_modes);
         let detached = builder.detached();
         let value = match (builder.raw.take(), docs) {
             (Some(parts), _) => Output::Raw(parts.finish(
+                Some(&mut output),
                 dst,
                 detached,
                 base_ctx.docs(),
+                base_ctx.static_context().base_uri(),
                 opts.max_sequence_len,
             )?),
             (None, Some(docs)) => Output::Raw(tree_result(
+                &mut output,
                 dst,
                 docs,
                 opts.base_output_uri.as_deref(),
@@ -1623,6 +1628,16 @@ fn system_property(
 }
 
 impl<'g> HostFunctions<'g> for XsltHost<'_, '_, 'g> {
+    fn parameter_names(
+        &self,
+        name: &OwnedName,
+        arity: usize,
+        sc: &StaticContext,
+    ) -> Option<Vec<OwnedName>> {
+        let f = self.sheet.function(name, arity, sc)?;
+        Some(f.params.iter().take(arity).map(|p| p.name.clone()).collect())
+    }
+
     fn variable(
         &self,
         name: &OwnedName,
@@ -1695,12 +1710,16 @@ impl<'g> HostFunctions<'g> for XsltHost<'_, '_, 'g> {
                     return Some(self.character_map(&args[0], ctx));
                 }
                 ("stream-available", 1) => {
-                    let name = OwnedName::new(FN_NS, "doc-available");
-                    if args[0].is_empty() {
-                        let no = Atomic::boolean(false);
-                        return Some(Ok(Sequence::from(no)));
-                    }
-                    return self.call(&name, args, ctx);
+                    let Some(arg) = args[0].first() else {
+                        return Some(Ok(Sequence::from(Atomic::boolean(
+                            false,
+                        ))));
+                    };
+                    return Some(ctx.item_string(arg).map(|uri| {
+                        Sequence::from(Atomic::boolean(
+                            doc_node(&uri, ctx, self).is_ok(),
+                        ))
+                    }));
                 }
                 // exi keeps no unparsed entities.
                 (
@@ -2689,12 +2708,14 @@ fn collect_key_nodes(
 // document-level attribute and namespace constraints.
 /// Stores a result tree. It may have any number of children.
 fn tree_result<'g>(
+    output: &mut OutputProperties,
     doc: Document<'g>,
     docs: &DocSet<'_, 'g>,
     uri: Option<&str>,
 ) -> Sequence {
     let root = doc.document_node();
     let id = docs.store_created(doc, true, uri);
+    output.text_doc = Some(id);
     Sequence::from(Node::dom(id, root))
 }
 
@@ -2721,9 +2742,11 @@ struct RawSequence(Vec<(Option<NodeId>, Sequence)>);
 impl RawSequence {
     fn finish<'g>(
         self,
+        output: Option<&mut OutputProperties>,
         mut doc: Document<'g>,
         detached: Detached,
         docs: &DocSet<'_, 'g>,
+        base: Option<&str>,
         limit: usize,
     ) -> Result<Sequence> {
         let root = doc.root().unwrap();
@@ -2743,7 +2766,10 @@ impl RawSequence {
             doc.unlink(id);
         }
         let doc_id = (!nodes.is_empty())
-            .then(|| docs.store_detached(doc, false, None, detached));
+            .then(|| docs.store_detached(doc, false, base, detached));
+        if let Some(output) = output {
+            output.text_doc = doc_id;
+        }
         let mut parts = self.0.into_iter().peekable();
         let mut out = Sequence::empty();
         for anchor in core::iter::once(None).chain(nodes.into_iter().map(Some))
@@ -2762,13 +2788,13 @@ impl RawSequence {
 struct ResultBuilder<'r, 'g> {
     dst: &'r mut Document<'g>,
     stack: Vec<Frame>,
-    simple_content: bool,
     sequence_root: bool,
     raw: Option<RawSequence>,
     node_count: usize,
     max_nodes: usize,
     /// Elements that do not inherit their parent's namespaces.
     isolated: Vec<NodeId>,
+    text_modes: BTreeMap<NodeId, TextMode>,
     /// Whether copied elements keep the namespaces their names do not
     /// use.
     preserve: bool,
@@ -2859,9 +2885,7 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
     }
 
     fn emit_atomic(&mut self, a: &Atomic) -> Result<()> {
-        if self.current().last_atomic
-            && !(self.simple_content && self.stack.len() == 1)
-        {
+        if self.current().last_atomic {
             self.emit_text(" ")?;
         }
         self.emit_text(&a.to_xpath_string())?;
@@ -2933,6 +2957,7 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
                 "namespace node after child node",
             ));
         }
+        self.charge_node()?;
         if self.dst.search_ns(el, prefix) == Some(uri) {
             return Ok(());
         }
@@ -3692,6 +3717,8 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     builder.close_element();
                 }
                 Instruction::ValueOf {
+                    cdata,
+                    disable_escaping,
                     select,
                     body,
                     separator,
@@ -3719,9 +3746,36 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         };
                         join_seq(&seq, &sep, &ictx)?
                     } else {
-                        self.eval_body_text(body, &local_ctx)?
+                        let sep = match separator {
+                            Some(avt) => {
+                                avt.evaluate_with_host(&ictx, self.host)?
+                            }
+                            None => String::new(),
+                        };
+                        self.eval_body_text(body, &ictx, &sep)?
+                    };
+                    // §11.4.3: even cdata="no" takes precedence.
+                    let unescaped = *disable_escaping && cdata.is_none();
+                    let cdata = match cdata {
+                        Some(avt) => super::compile::parse_xsl_bool(
+                            &avt.evaluate_with_host(&ictx, self.host)?,
+                            "cdata",
+                        )?,
+                        None => false,
                     };
                     builder.emit_text(&text)?;
+                    if !text.is_empty() && (cdata || unescaped) {
+                        let mode = if cdata {
+                            TextMode::Cdata
+                        } else {
+                            TextMode::Unescaped
+                        };
+                        if let Some(id) =
+                            builder.dst.last_child(builder.current().id)
+                        {
+                            builder.text_modes.insert(id, mode);
+                        }
+                    }
                 }
                 Instruction::ApplyTemplates {
                     separator,
@@ -4395,6 +4449,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     builder.close_element();
                 }
                 Instruction::Attribute {
+                    separator,
                     name,
                     namespace,
                     select,
@@ -4417,14 +4472,21 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         true,
                         static_ctx,
                     )?;
+                    let sep = match separator {
+                        Some(avt) => {
+                            avt.evaluate_with_host(&ictx, self.host)?
+                        }
+                        None if select.is_some() => " ".to_string(),
+                        None => String::new(),
+                    };
                     let val = if let Some(sel) = select {
                         join_seq(
                             &sel.evaluate_with_host(&ictx, self.host)?,
-                            " ",
+                            &sep,
                             &ictx,
                         )?
                     } else {
-                        self.eval_body_text(body, &local_ctx)?
+                        self.eval_body_text(body, &ictx, &sep)?
                     };
                     builder.emit_attribute(
                         qname,
@@ -4441,9 +4503,19 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                             &ictx,
                         )?
                     } else {
-                        self.eval_body_text(body, &local_ctx)?
+                        self.eval_body_text(body, &ictx, " ")?
                     };
-                    builder.emit_comment(&text)?;
+                    let mut safe = String::with_capacity(text.len());
+                    for c in text.chars() {
+                        if c == '-' && safe.ends_with('-') {
+                            safe.push(' ');
+                        }
+                        safe.push(c);
+                    }
+                    if safe.ends_with('-') {
+                        safe.push(' ');
+                    }
+                    builder.emit_comment(&safe)?;
                 }
                 Instruction::ProcessingInstruction {
                     name,
@@ -4461,7 +4533,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                             &ictx,
                         )?
                     } else {
-                        self.eval_body_text(body, &local_ctx)?
+                        self.eval_body_text(body, &ictx, " ")?
                     };
                     let target = target.trim();
                     if !crate::xpath::eval::ncname(target)
@@ -4472,7 +4544,9 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                             "invalid processing instruction target",
                         ));
                     }
-                    builder.emit_pi(target, &data)?;
+                    let data =
+                        data.trim_start_matches([' ', '\t', '\n', '\r']);
+                    builder.emit_pi(target, &data.replace("?>", "? >"))?;
                 }
                 Instruction::SequenceBody(body) => {
                     self.exec_body(
@@ -4673,7 +4747,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                             "result-document in temporary output state",
                         ));
                     }
-                    let output = self.result_output(
+                    let mut output = self.result_output(
                         format.as_ref(),
                         params,
                         use_maps,
@@ -4731,11 +4805,11 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                             has_child: false,
                             inherit: true,
                         }],
-                        simple_content: false,
                         sequence_root: raw,
                         raw: raw.then(RawSequence::default),
                         node_count: 0,
                         isolated: Vec::new(),
+                        text_modes: BTreeMap::new(),
                         preserve: true,
                         max_nodes: rem,
                     };
@@ -4758,16 +4832,21 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     builder.node_count = builder
                         .node_count
                         .saturating_add(sec_builder.node_count);
+                    output.text_modes =
+                        core::mem::take(&mut sec_builder.text_modes);
                     let detached = sec_builder.detached();
                     let value = match sec_builder.raw.take() {
                         Some(parts) => Output::Raw(parts.finish(
+                            Some(&mut output),
                             sec_doc,
                             detached,
                             output_ctx.docs(),
+                            output_ctx.static_context().base_uri(),
                             self.host.max_sequence_len,
                         )?),
                         None if self.host.delivery.is_some() => {
                             Output::Raw(tree_result(
+                                &mut output,
                                 sec_doc,
                                 output_ctx.docs(),
                                 Some(&absolute),
@@ -5016,11 +5095,11 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                 has_child: false,
                 inherit: true,
             }],
-            simple_content: false,
             sequence_root: false,
             raw: None,
             node_count: 0,
             isolated: Vec::new(),
+            text_modes: BTreeMap::new(),
             preserve: true,
             max_nodes: builder.max_nodes.saturating_sub(builder.node_count),
         };
@@ -5028,7 +5107,12 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
         builder.node_count += temp.node_count;
         let detached = temp.detached();
         let root = doc.document_node();
-        let id = ctx.docs().store_detached(doc, true, None, detached);
+        let id = ctx.docs().store_detached(
+            doc,
+            true,
+            ctx.static_context().base_uri(),
+            detached,
+        );
         self.emit_items(
             &Sequence::from(Node::dom(id, root)),
             ctx,
@@ -5058,11 +5142,11 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                 has_child: false,
                 inherit: true,
             }],
-            simple_content: false,
             sequence_root: true,
             raw: Some(RawSequence::default()),
             node_count: 0,
             isolated: Vec::new(),
+            text_modes: BTreeMap::new(),
             preserve: true,
             max_nodes,
         };
@@ -5070,7 +5154,14 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
         let parts = tmp_builder.raw.take().unwrap();
         let detached = tmp_builder.detached();
         let limit = self.host.max_sequence_len;
-        parts.finish(tmp_doc, detached, ctx.docs(), limit)
+        parts.finish(
+            None,
+            tmp_doc,
+            detached,
+            ctx.docs(),
+            ctx.static_context().base_uri(),
+            limit,
+        )
     }
 
     fn emit_items(
@@ -5186,11 +5277,11 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     has_child: false,
                     inherit: true,
                 }],
-                simple_content: false,
                 sequence_root: false,
                 raw: None,
                 node_count: 0,
                 isolated: Vec::new(),
+                text_modes: BTreeMap::new(),
                 preserve: true,
                 max_nodes: builder
                     .max_nodes
@@ -5315,11 +5406,11 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                 has_child: false,
                 inherit: true,
             }],
-            simple_content: false,
             sequence_root: false,
             raw: None,
             node_count: 0,
             isolated: Vec::new(),
+            text_modes: BTreeMap::new(),
             preserve: true,
             max_nodes: builder.max_nodes.saturating_sub(builder.node_count),
         };
@@ -5431,37 +5522,20 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
         &mut self,
         body: &[Instruction],
         ctx: &DynamicContext<'d, 'g>,
+        sep: &str,
     ) -> Result<String> {
-        let mut tmp_doc = Document::new(self.source.strings());
-        let wrapper = tmp_doc.new_element("_exege_tmp")?;
-        tmp_doc.set_root(wrapper)?;
-        let mut tmp_builder = ResultBuilder {
-            dst: &mut tmp_doc,
-            stack: vec![Frame {
-                id: wrapper,
-                is_doc: false,
-                last_atomic: false,
-                has_child: false,
-                inherit: true,
-            }],
-            simple_content: true,
-            sequence_root: false,
-            raw: None,
-            node_count: 0,
-            isolated: Vec::new(),
-            preserve: true,
-            max_nodes: self.host.max_output_nodes,
-        };
-        let host = self.host;
-        let ambient = host.ambient.borrow().clone();
-        self.exec_body(
+        if let [Instruction::LiteralText(s)] = body {
+            return Ok(s.to_string());
+        }
+        let ambient = self.host.ambient.borrow().clone();
+        let seq = self.capture_body(
             body,
             ctx,
             &ambient.mode,
             &ambient.tunnels,
-            &mut tmp_builder,
+            self.host.max_output_nodes,
         )?;
-        Ok(tmp_doc.content(wrapper))
+        join_seq(&seq, sep, ctx)
     }
 }
 
@@ -5879,7 +5953,13 @@ fn eval_seq_body<'d, 'g>(
                 let ictx = ctx.clone().with_static(static_ctx.clone());
                 out = out.concat(select.evaluate_with_host(&ictx, host)?);
             }
-            Instruction::ValueOf { select, body, separator, static_ctx } => {
+            Instruction::ValueOf {
+                select,
+                body,
+                separator,
+                static_ctx,
+                ..
+            } => {
                 let ictx = ctx.clone().with_static(static_ctx.clone());
                 let text = if let Some(sel) = select {
                     let sep = match separator {
@@ -6076,11 +6156,11 @@ fn eval_seq_body<'d, 'g>(
                         has_child: false,
                         inherit: true,
                     }],
-                    simple_content: false,
                     sequence_root: false,
                     raw: None,
                     node_count: 0,
                     isolated: Vec::new(),
+                    text_modes: BTreeMap::new(),
                     preserve: true,
                     max_nodes: host.max_output_nodes,
                 };
@@ -6102,7 +6182,12 @@ fn eval_seq_body<'d, 'g>(
                 )?;
                 let detached = builder.detached();
                 let root = doc.document_node();
-                let id = ctx.docs().store_detached(doc, true, None, detached);
+                let id = ctx.docs().store_detached(
+                    doc,
+                    true,
+                    ctx.static_context().base_uri(),
+                    detached,
+                );
                 out.push(Item::Node(Node::dom(id, root)));
             }
             Instruction::SourceDocument { href, body, static_ctx } => {
@@ -6475,7 +6560,7 @@ fn merge_groups<'g>(
     }
     let order = |a: &[Key], b: &[Key]| -> Result<Ordering> {
         for (o, (a, b)) in orders.iter().zip(a.iter().zip(b)) {
-            match o.compare(a, b, ErrorCode::Xtde2210)? {
+            match o.compare(a, b, ErrorCode::Xtte2230)? {
                 Ordering::Equal => {}
                 other => return Ok(other),
             }
@@ -6537,7 +6622,7 @@ fn merge_groups<'g>(
             }
         }
     }
-    sort::sort(&mut entries, &orders, ErrorCode::Xtde2210)?;
+    sort::sort(&mut entries, &orders, ErrorCode::Xtte2230)?;
     let mut groups: Vec<MergeGroup> = Vec::new();
     for (keys, (item, si)) in entries {
         match groups.last_mut() {
@@ -6799,11 +6884,11 @@ fn apply_templates_call<'d, 'g>(
             has_child: false,
             inherit: true,
         }],
-        simple_content: false,
         sequence_root: true,
         raw: Some(RawSequence::default()),
         node_count: 0,
         isolated: Vec::new(),
+        text_modes: BTreeMap::new(),
         preserve: true,
         max_nodes: host.max_output_nodes,
     };
@@ -6831,7 +6916,14 @@ fn apply_templates_call<'d, 'g>(
     )?;
     let parts = builder.raw.take().unwrap_or_default();
     let detached = builder.detached();
-    parts.finish(doc, detached, ctx.docs(), host.max_sequence_len)
+    parts.finish(
+        None,
+        doc,
+        detached,
+        ctx.docs(),
+        ctx.static_context().base_uri(),
+        host.max_sequence_len,
+    )
 }
 
 /// `xsl:evaluate` (XSLT 4.0 §10.5). The expression sees the parameters
@@ -7146,11 +7238,11 @@ fn var_value<'d, 'g>(
                     has_child: false,
                     inherit: true,
                 }],
-                simple_content: false,
                 sequence_root: false,
                 raw: None,
                 node_count: 0,
                 isolated: Vec::new(),
+                text_modes: BTreeMap::new(),
                 preserve: true,
                 max_nodes: host.max_output_nodes,
             };
@@ -7174,8 +7266,12 @@ fn var_value<'d, 'g>(
             // Shared by every clone of the context, so the tree
             // outlives a function call that made it.
             let root = tmp_doc.document_node();
-            let doc_id =
-                ctx.docs().store_detached(tmp_doc, true, None, detached);
+            let doc_id = ctx.docs().store_detached(
+                tmp_doc,
+                true,
+                ctx.static_context().base_uri(),
+                detached,
+            );
             Ok(Sequence::from(Node::dom(doc_id, root)))
         }
     }
@@ -7353,11 +7449,44 @@ fn join_seq(
     ctx: &DynamicContext<'_, '_>,
 ) -> Result<String> {
     let mut out = String::new();
-    for (idx, item) in seq.iter().enumerate() {
-        if idx > 0 {
-            out.push_str(sep);
+    // §5.7.2 removes empty text nodes and merges adjacent text
+    // before atomization. An empty atomic string still counts.
+    let mut first = true;
+    let mut previous_text = false;
+    for item in seq.iter() {
+        let text = match item {
+            Item::Node(Node::Dom { doc, id }) => {
+                ctx.view(*doc)?.kind(*id) == Some(XdmNodeKind::Text)
+            }
+            _ => false,
+        };
+        if text {
+            let value = ctx.item_string(item)?;
+            if value.is_empty() {
+                continue;
+            }
+            if !first && !previous_text {
+                out.push_str(sep);
+            }
+            out.push_str(&value);
+            first = false;
+        } else {
+            let mut append = |atom: &Atomic| {
+                if !first {
+                    out.push_str(sep);
+                }
+                out.push_str(&atom.to_xpath_string());
+                first = false;
+            };
+            if let Item::Atomic(a) = item {
+                append(a);
+            } else {
+                for a in ctx.docs().atomize_item(item, ctx.atomization())? {
+                    append(&a);
+                }
+            }
         }
-        out.push_str(&ctx.item_string(item)?);
+        previous_text = text;
     }
     Ok(out)
 }

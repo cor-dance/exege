@@ -162,6 +162,7 @@ impl OrderSpec {
             }
             None if case_order.is_some() || lang.is_some() => {
                 Collation::language(
+                    lang.as_deref().unwrap_or_default(),
                     case_order.as_deref() == Some("upper-first"),
                 )
             }

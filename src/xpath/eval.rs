@@ -249,6 +249,31 @@ pub trait HostFunctions<'g> {
     fn function(&self, _name: &OwnedName, _arity: usize) -> Option<Item> {
         None
     }
+
+    /// Parameter names in declaration order for keyword arguments.
+    ///
+    /// ```
+    /// use exege::xdm::Sequence;
+    /// use exege::xpath::{DynamicContext, HostFunctions, StaticContext};
+    /// use exi::OwnedName;
+    /// struct Host;
+    /// impl HostFunctions<'_> for Host {
+    ///     fn call(&self, _: &OwnedName, _: &[Sequence],
+    ///         _: &DynamicContext<'_, '_>) -> Option<exege::Result<Sequence>> {
+    ///         None
+    ///     }
+    /// }
+    /// let name = OwnedName::new("urn:h", "test");
+    /// assert!(Host.parameter_names(&name, 1, &StaticContext::new()).is_none());
+    /// ```
+    fn parameter_names(
+        &self,
+        _name: &OwnedName,
+        _arity: usize,
+        _sc: &StaticContext,
+    ) -> Option<Vec<OwnedName>> {
+        None
+    }
 }
 
 /// Supplies text resources for `fn:unparsed-text` and `fn:json-doc`.
@@ -646,7 +671,7 @@ impl StaticContext {
 
     /// This context with the declarations before an expression applied
     /// (XPath 4.0 §4.1). An empty URI removes a prefix.
-    fn redeclare(&self, bindings: &[(Box<str>, Box<str>)]) -> Self {
+    pub(crate) fn redeclare(&self, bindings: &[(Box<str>, Box<str>)]) -> Self {
         let mut sc = self.clone();
         for (prefix, uri) in bindings {
             if prefix.is_empty() {
@@ -5260,6 +5285,47 @@ fn eval_keyword_call<'g>(
             }
             e => (None, Some(e)),
         });
+    }
+    if let Some(params) =
+        host.and_then(|h| h.parameter_names(&qn, args.len(), &ctx.static_ctx))
+    {
+        let mut ordered = vec![None; params.len()];
+        let mut places = Vec::new();
+        for (index, (key, value)) in given.into_iter().enumerate() {
+            let pos = if let Some(key) = key {
+                let key = ctx.static_ctx.resolve_attr_name(key)?;
+                let name = key.as_name();
+                params.iter().position(|p| {
+                    p.as_name().is(name.uri(), name.local_name())
+                })
+            } else {
+                Some(index)
+            };
+            let pos = pos.filter(|&p| p < params.len()).ok_or_else(|| {
+                Error::new(ErrorCode::Xpst0017, "unknown parameter")
+            })?;
+            if ordered[pos].replace(value).is_some() {
+                return Err(Error::new(
+                    ErrorCode::Xpst0017,
+                    "duplicate argument",
+                ));
+            }
+            if value.is_none() {
+                places.push(pos);
+            }
+        }
+        let mut bound = Vec::new();
+        for arg in ordered {
+            let arg = arg.ok_or_else(|| {
+                Error::new(ErrorCode::Xpst0017, "missing argument")
+            })?;
+            bound.push(arg.map(|e| eval_expr(e, ctx, host)).transpose()?);
+        }
+        if !places.is_empty() {
+            return Ok(reordered(name, &places, &params, bound, ctx));
+        }
+        let vals: Vec<_> = bound.into_iter().flatten().collect();
+        return eval_resolved_call(&qn, &vals, ctx, host);
     }
     // The placeholders of a partial call give the order of its
     // parameters, which can differ from that of the function.

@@ -32,8 +32,8 @@
 // spaces. An encoding
 // other than UTF-8 or UTF-16 writes characters beyond it as character
 // references (or `\u` escapes in JSON); the result is still a string.
-// `byte-order-mark`, `escape-uri-attributes`, `media-type`,
-// `undeclare-prefixes` is read and ignored.
+// `media-type` and
+// `undeclare-prefixes` are not fully supported.
 use super::*;
 use alloc::borrow::Cow;
 use alloc::collections::BTreeSet;
@@ -76,6 +76,10 @@ pub(crate) fn serialize_output(
     let mut p = Params::from_output(output)?;
     if output.get("method").is_none() {
         p.method = default_method(seq, ctx)?;
+        // An implicit XSLT 1.0 result defaults to XML for XHTML.
+        if output.implicit_1_0 && p.method == Method::Xhtml {
+            p.method = Method::Xml;
+        }
         if p.method == Method::Html && output.get("indent").is_none() {
             p.indent = true;
         }
@@ -94,7 +98,55 @@ pub(crate) fn serialize_output(
         p.suppress.extend(suppress);
         p.char_maps.extend(char_maps);
     }
-    serialize(seq, &p, ctx)
+    p.check(seq, ctx)?;
+    if !p.canonical {
+        if p.version == "1.0"
+            && matches!(p.method, Method::Xml | Method::Xhtml)
+            && output.get("undeclare-prefixes") == Some("yes")
+        {
+            return Err(sepm(
+                ErrorCode::Sepm0010,
+                "XML 1.0 cannot undeclare prefixes",
+            ));
+        }
+        if !matches!(
+            p.encoding.to_ascii_uppercase().as_str(),
+            "UTF-8"
+                | "UTF8"
+                | "UTF-16"
+                | "UTF-16LE"
+                | "UTF-16BE"
+                | "US-ASCII"
+                | "ASCII"
+                | "ISO-8859-1"
+                | "LATIN1"
+                | "LATIN-1"
+        ) {
+            return Err(sepm(ErrorCode::Sesu0007, "unsupported encoding"));
+        }
+        if !matches!(
+            p.normalization.as_str(),
+            "" | "NONE" | "NFC" | "NFD" | "NFKC" | "NFKD"
+        ) {
+            return Err(sepm(
+                ErrorCode::Sesu0011,
+                "unsupported normalization form",
+            ));
+        }
+        if p.method == Method::Html
+            && !matches!(p.html_version, 4.0 | 4.01 | 5.0)
+        {
+            return Err(sepm(ErrorCode::Sesu0013, "unsupported HTML version"));
+        }
+    }
+    let mut text = serialize(seq, &p, ctx)?;
+    if !p.canonical
+        && p.bom
+        && p.encoding.to_ascii_uppercase().starts_with("UTF")
+    {
+        text.insert(0, '\u{feff}');
+    }
+    Ok(text)
 }
 
 /// The method when `xsl:output` names none (XSLT 4.0 §26.2): `html` or
@@ -215,6 +267,13 @@ struct Params {
     encoding: String,
     html_version: f64,
     include_content_type: bool,
+    escape_uri: bool,
+    bom: bool,
+    #[cfg(feature = "xslt")]
+    text_doc: Option<crate::xdm::DocId>,
+    #[cfg(feature = "xslt")]
+    text_modes:
+        alloc::collections::BTreeMap<NodeId, crate::xslt::compile::TextMode>,
     canonical: bool,
     escape_solidus: bool,
     json_lines: bool,
@@ -245,6 +304,12 @@ impl Default for Params {
             encoding: "UTF-8".into(),
             html_version: 5.0,
             include_content_type: true,
+            escape_uri: true,
+            bom: false,
+            #[cfg(feature = "xslt")]
+            text_doc: None,
+            #[cfg(feature = "xslt")]
+            text_modes: Default::default(),
             canonical: false,
             escape_solidus: true,
             json_lines: false,
@@ -446,6 +511,14 @@ impl Params {
                     v => yes_no(v),
                 }),
                 Some(Kind::Str) => Val::Str(Some(value.to_string())),
+                Some(k @ (Kind::Unit | Kind::Ending | Kind::Char)) => {
+                    Val::Str(Some(special(k, value).ok_or_else(|| {
+                        sepm(
+                            ErrorCode::Sepm0016,
+                            "invalid serialization parameter",
+                        )
+                    })?))
+                }
                 Some(Kind::Decimal) => {
                     Val::Num(value.trim().parse().unwrap_or(5.0))
                 }
@@ -477,6 +550,8 @@ impl Params {
             let q = q.as_name();
             (q.uri().to_string(), q.local_name().to_string())
         };
+        p.text_doc = output.text_doc;
+        p.text_modes.clone_from(&output.text_modes);
         p.cdata = output.cdata.iter().map(names).collect();
         p.suppress = output.suppress.iter().map(names).collect();
         p.char_maps =
@@ -566,7 +641,7 @@ impl Params {
 
     /// Rejects parameters that contradict each other or the result
     /// (Serialization 4.0 §5).
-    #[cfg(feature = "xquery")]
+    #[cfg(any(feature = "xquery", feature = "xslt"))]
     fn check(
         &self,
         seq: &Sequence,
@@ -689,6 +764,10 @@ impl Params {
             }
             ("include-content-type", Val::Bool(Some(b))) => {
                 self.include_content_type = b
+            }
+            ("byte-order-mark", Val::Bool(Some(b))) => self.bom = b,
+            ("escape-uri-attributes", Val::Bool(Some(b))) => {
+                self.escape_uri = b
             }
             ("canonical", Val::Bool(Some(b))) => self.canonical = b,
             ("escape-solidus", Val::Bool(Some(b))) => self.escape_solidus = b,
@@ -1339,11 +1418,17 @@ impl Writer<'_, '_, '_, '_> {
             }
             Some(XdmNodeKind::Text) => {
                 let raw = self.raw_text(view, id);
+                let cdata = !text && self.in_cdata(view, id);
+                #[cfg(feature = "xslt")]
+                if !text
+                    && !self.p.text_modes.is_empty()
+                    && self.p.text_doc == Some(view.doc_id())
+                {
+                    return self.marked_text(view, id, cdata, raw);
+                }
                 let s = view.string_value(id);
-                if !text && self.in_cdata(view, id) {
-                    self.out.push_str("<![CDATA[");
-                    self.out.push_str(&s.replace("]]>", "]]]]><![CDATA[>"));
-                    self.out.push_str("]]>");
+                if cdata {
+                    self.cdata(&s);
                 } else {
                     self.text(&s, false, raw);
                 }
@@ -1382,11 +1467,94 @@ impl Writer<'_, '_, '_, '_> {
                 let q = qualified(name.prefix(), name.local_name());
                 self.out.push_str(&q);
                 self.out.push_str("=\"");
-                self.text(&view.string_value(id), true, false);
+                let value = view.string_value(id);
+                let escape = self.p.escape_uri
+                    && matches!(self.p.method, Method::Html | Method::Xhtml)
+                    && name.uri().is_empty()
+                    && view
+                        .parent(id)
+                        .and_then(|n| view.node_name(n))
+                        .is_some_and(|el| {
+                            (el.uri().is_empty() || el.uri() == XHTML_NS)
+                                && uri_attribute(
+                                    el.local_name(),
+                                    name.local_name(),
+                                )
+                        });
+                if escape {
+                    use unicode_normalization::UnicodeNormalization;
+                    for c in value.nfc() {
+                        if (' '..='~').contains(&c) {
+                            self.char(c, true, false);
+                        } else {
+                            for b in c.encode_utf8(&mut [0; 4]).bytes() {
+                                self.out.push_str(&format!("%{b:02X}"));
+                            }
+                        }
+                    }
+                } else {
+                    self.text(&value, true, false);
+                }
                 self.out.push('"');
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    fn cdata(&mut self, s: &str) {
+        let max = self.p.max_char();
+        let mut start = 0;
+        let section = |out: &mut String, part: &str| {
+            if !part.is_empty() {
+                out.push_str("<![CDATA[");
+                out.push_str(&part.replace("]]>", "]]]]><![CDATA[>"));
+                out.push_str("]]>");
+            }
+        };
+        for (at, c) in s.char_indices() {
+            if c as u32 > max {
+                section(&mut self.out, &s[start..at]);
+                self.out.push_str(&format!("&#x{:X};", c as u32));
+                start = at + c.len_utf8();
+            }
+        }
+        section(&mut self.out, &s[start..]);
+    }
+
+    // XDM coalesces adjacent text. The output instructions can still
+    // request different escaping for parts of that one text node.
+    #[cfg(feature = "xslt")]
+    fn marked_text(
+        &mut self,
+        view: &TreeView<'_, '_>,
+        id: NodeId,
+        cdata: bool,
+        raw: bool,
+    ) -> Result<()> {
+        use crate::xslt::compile::TextMode;
+        let doc = view.document();
+        let mut next = Some(id);
+        let mut section = String::new();
+        while let Some(n) = next {
+            if doc.kind(n) != exi::dom::NodeKind::Text {
+                break;
+            }
+            next = doc.next_sibling(n);
+            let mode = self.p.text_modes.get(&n).copied();
+            let value = doc.content(n);
+            if mode == Some(TextMode::Cdata) || (mode.is_none() && cdata) {
+                section.push_str(&value);
+                continue;
+            }
+            self.cdata(&section);
+            section.clear();
+            match mode {
+                Some(TextMode::Unescaped) => self.out.push_str(&value),
+                _ => self.text(&value, false, raw),
+            }
+        }
+        self.cdata(&section);
         Ok(())
     }
 
@@ -1429,12 +1597,17 @@ impl Writer<'_, '_, '_, '_> {
         let html = self.p.method == Method::Html
             && (uri.is_empty() || uri == XHTML_NS);
         let lname = local.to_ascii_lowercase();
-        if self.p.method == Method::Html
+        let xhtml = self.p.method == Method::Xhtml
+            && (uri == XHTML_NS
+                || (uri.is_empty() && self.p.html_version >= 5.0));
+        if (self.p.method == Method::Html || (xhtml && lname == "html"))
             && !self.doctype_done
             && self.p.html_version >= 5.0
             && self.p.doctype_system.is_none()
         {
-            self.out.push_str("<!DOCTYPE html>");
+            self.out.push_str("<!DOCTYPE ");
+            self.out.push_str(if xhtml { local } else { "html" });
+            self.out.push('>');
             self.doctype_done = true;
         } else if !self.doctype_done {
             if let Some(sys) = self.p.doctype_system.clone() {
@@ -1526,7 +1699,8 @@ impl Writer<'_, '_, '_, '_> {
             self.node(view, a, &scope, depth, false)?;
         }
         let kids = view.children(id);
-        let head_meta = html && lname == "head" && self.p.include_content_type;
+        let head_meta =
+            (html || xhtml) && lname == "head" && self.p.include_content_type;
         if kids.is_empty() && !head_meta {
             match self.p.method {
                 Method::Html if html && VOID.contains(&lname.as_str()) => {
@@ -1537,10 +1711,10 @@ impl Writer<'_, '_, '_, '_> {
                     self.out.push_str(&qname);
                     self.out.push('>');
                 }
-                Method::Xhtml if uri == XHTML_NS && VOID.contains(&local) => {
+                Method::Xhtml if xhtml && VOID.contains(&lname.as_str()) => {
                     self.out.push_str(" />");
                 }
-                Method::Xhtml => {
+                Method::Xhtml if xhtml => {
                     self.out.push_str("></");
                     self.out.push_str(&qname);
                     self.out.push('>');
@@ -1566,14 +1740,15 @@ impl Writer<'_, '_, '_, '_> {
             if indent_here {
                 self.newline(depth + 1);
             }
+            let close = if xhtml { " />" } else { ">" };
             if self.p.html_version >= 5.0 {
                 self.out.push_str(&format!(
-                    "<meta charset=\"{}\">",
+                    "<meta charset=\"{}\"{close}",
                     self.p.encoding
                 ));
             } else {
                 self.out.push_str(&format!(
-                    "<meta http-equiv=\"Content-Type\" content=\"text/html; charset={}\">",
+                    "<meta http-equiv=\"Content-Type\" content=\"text/html; charset={}\"{close}",
                     self.p.encoding
                 ));
             }
@@ -1962,6 +2137,44 @@ impl Writer<'_, '_, '_, '_> {
         }
         Ok(())
     }
+}
+
+// Serialization 4.0, Appendix D.
+fn uri_attribute(element: &str, attr: &str) -> bool {
+    matches!(
+        (
+            element.to_ascii_lowercase().as_str(),
+            attr.to_ascii_lowercase().as_str()
+        ),
+        ("a" | "area" | "base" | "link", "href")
+            | (
+                "audio"
+                    | "embed"
+                    | "frame"
+                    | "iframe"
+                    | "img"
+                    | "input"
+                    | "script"
+                    | "source"
+                    | "track"
+                    | "video",
+                "src"
+            )
+            | ("blockquote" | "del" | "ins" | "q", "cite")
+            | ("form", "action")
+            | ("button" | "input", "formaction")
+            | (
+                "object",
+                "classid" | "data" | "codebase" | "archive" | "usemap"
+            )
+            | ("applet", "codebase" | "archive")
+            | ("video", "poster")
+            | ("frame" | "iframe" | "img", "longdesc")
+            | ("img" | "input", "usemap")
+            | ("head", "profile")
+            | ("body", "background")
+            | ("script", "for")
+    )
 }
 
 fn qualified(prefix: Option<&str>, local: &str) -> String {

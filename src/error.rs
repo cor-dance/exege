@@ -182,6 +182,14 @@ pub enum ErrorCode {
     Sepm0004,
     /// `err:SEPM0009`: an XML declaration that is needed and omitted.
     Sepm0009,
+    /// `err:SESU0013`: unsupported output version.
+    Sesu0013,
+    /// `err:SESU0011`: unsupported normalization form.
+    Sesu0011,
+    /// `err:SESU0007`: unsupported encoding.
+    Sesu0007,
+    /// `err:SEPM0010`: undeclaring prefixes in XML 1.0.
+    Sepm0010,
     /// `err:SEPM0016`: invalid serialization parameter value.
     Sepm0016,
     /// `err:SEPM0017`: invalid serialization parameters element.
@@ -1181,6 +1189,10 @@ impl ErrorCode {
             "XQST0098" => ErrorCode::Xqst0098,
             "SEPM0004" => ErrorCode::Sepm0004,
             "SEPM0009" => ErrorCode::Sepm0009,
+            "SESU0013" => ErrorCode::Sesu0013,
+            "SESU0011" => ErrorCode::Sesu0011,
+            "SESU0007" => ErrorCode::Sesu0007,
+            "SEPM0010" => ErrorCode::Sepm0010,
             "SEPM0016" => ErrorCode::Sepm0016,
             "SEPM0017" => ErrorCode::Sepm0017,
             "SEPM0018" => ErrorCode::Sepm0018,
@@ -1660,6 +1672,10 @@ impl ErrorCode {
             ErrorCode::Xqst0098 => "XQST0098",
             ErrorCode::Sepm0004 => "SEPM0004",
             ErrorCode::Sepm0009 => "SEPM0009",
+            ErrorCode::Sesu0013 => "SESU0013",
+            ErrorCode::Sesu0011 => "SESU0011",
+            ErrorCode::Sesu0007 => "SESU0007",
+            ErrorCode::Sepm0010 => "SEPM0010",
             ErrorCode::Sepm0016 => "SEPM0016",
             ErrorCode::Sepm0017 => "SEPM0017",
             ErrorCode::Sepm0018 => "SEPM0018",
