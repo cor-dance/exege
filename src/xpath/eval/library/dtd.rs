@@ -59,10 +59,18 @@ pub(super) fn read(
     let Some(start) = doctype(xml) else { return Ok(None) };
     let end = || malformed("a DOCTYPE without an end");
     let head = &xml[start + "<!DOCTYPE".len()..];
+    if !head.starts_with(is_space) {
+        return Err(malformed("no space after <!DOCTYPE"));
+    }
     let open = unquoted(head, &['[', '>']).ok_or_else(end)?;
     let mut words = head[..open].trim().splitn(2, is_space);
     let root = words.next().unwrap_or_default().to_string();
-    let external = words.next().unwrap_or_default();
+    let external = words.next().unwrap_or_default().trim_start();
+    let external = match system(external) {
+        Some((uri, "")) => Some(uri),
+        None if external.is_empty() => None,
+        _ => return Err(malformed("text after the name in a DOCTYPE")),
+    };
     let mut r = Reader {
         fetch,
         parameters: BTreeMap::new(),
@@ -77,7 +85,7 @@ pub(super) fn read(
         rest = subset[used..].strip_prefix(']').ok_or_else(end)?.trim_start();
     }
     let rest = rest.strip_prefix('>').ok_or_else(end)?;
-    if let Some(uri) = system(external) {
+    if let Some(uri) = external {
         let (text, uri) = r
             .file(uri, base)
             .ok_or_else(|| invalid(format!("cannot read the DTD {uri}")))?;
@@ -136,20 +144,21 @@ fn unquoted(s: &str, ends: &[char]) -> Option<usize> {
     None
 }
 
-/// The first quoted string of `s`, and what follows it.
+/// The quoted string that `s` starts with, and what follows it.
 fn literal(s: &str) -> Option<(&str, &str)> {
-    let start = s.find(['"', '\''])?;
-    let quote = s[start..].chars().next()?;
-    s[start + 1..].split_once(quote)
+    let s = s.trim_start();
+    let quote = s.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    s[1..].split_once(quote)
 }
 
-/// The system identifier in `SYSTEM "uri"` or `PUBLIC "id" "uri"`.
-fn system(id: &str) -> Option<&str> {
+/// The system identifier in `SYSTEM "uri"` or `PUBLIC "id" "uri"`, and
+/// what follows it.
+fn system(id: &str) -> Option<(&str, &str)> {
     let id = id.trim_start();
     if let Some(id) = id.strip_prefix("PUBLIC") {
-        return literal(literal(id)?.1).map(|(uri, _)| uri);
+        return literal(literal(id)?.1);
     }
-    literal(id.strip_prefix("SYSTEM")?).map(|(uri, _)| uri)
+    literal(id.strip_prefix("SYSTEM")?)
 }
 
 /// Replaces character references, as in the value of an entity.
@@ -366,18 +375,30 @@ impl Reader<'_> {
             return Ok(());
         };
         let bad = || malformed("an entity without a value");
+        let spaced = entity.starts_with(is_space);
         let entity = entity.trim_start();
-        let parameter = entity.strip_prefix('%').map(str::trim_start);
+        let parameter = entity.strip_prefix('%');
+        if !spaced || parameter.is_some_and(|p| !p.starts_with(is_space)) {
+            return Err(malformed("no space before the name of an entity"));
+        }
+        let parameter = parameter.map(str::trim_start);
         let (name, value) = parameter
             .unwrap_or(entity)
             .split_once(is_space)
             .ok_or_else(bad)?;
-        let value = value.trim_start();
+        let value = value.trim().trim_end_matches('>').trim_end();
         let file = system(value);
+        let after = file.or_else(|| literal(value)).ok_or_else(bad)?.1;
+        let unparsed = after.trim_start().starts_with("NDATA")
+            && file.is_some()
+            && parameter.is_none();
+        if !after.is_empty() && !unparsed {
+            return Err(malformed("text after the value of an entity"));
+        }
         if parameter.is_some() {
             if !self.parameters.contains_key(name) {
                 let value = match file {
-                    Some(uri) => {
+                    Some((uri, _)) => {
                         Parameter::File(uri::resolve_ref(uri, base).ok())
                     }
                     None => Parameter::Text(characters(
@@ -392,10 +413,9 @@ impl Reader<'_> {
             return Ok(());
         }
         // One that can't be read is an error where it is used.
-        let unparsed = value.contains("NDATA") && file.is_some();
         let inline = file
             .filter(|_| !unparsed)
-            .and_then(|uri| self.file(uri, base))
+            .and_then(|(uri, _)| self.file(uri, base))
             .map(|(text, _)| {
                 let text = text
                     .replace("&#", "&#38;#")
@@ -429,49 +449,82 @@ enum ModelKind {
     Choice(Vec<Model>),
 }
 
-impl Model {
-    /// The positions in `names` where a match that starts at one of
-    /// `from` can end.
-    fn ends(
-        &self,
-        names: &[String],
-        from: &BTreeSet<usize>,
-    ) -> BTreeSet<usize> {
-        let mut all = match self.repeat {
-            Some('?' | '*') => from.clone(),
-            _ => BTreeSet::new(),
-        };
-        let mut from = from.clone();
-        loop {
-            let found = self.once(names, &from);
-            let new: BTreeSet<usize> =
-                found.difference(&all).copied().collect();
-            all.extend(&new);
-            if new.is_empty() || !matches!(self.repeat, Some('*' | '+')) {
-                return all;
-            }
-            from = new;
+/// A content model as a machine. The states it can be in are few,
+/// however its parts nest and repeat, so the time to match is at most
+/// their number times that of the children.
+struct Machine<'a>(Vec<State<'a>>);
+
+enum State<'a> {
+    Name(&'a str, usize),
+    /// Goes on from each of these.
+    Any(Vec<usize>),
+    End,
+}
+
+impl<'a> Machine<'a> {
+    /// Adds the states of `model`, which goes on at `next`, and returns
+    /// the first of them.
+    fn add(&mut self, model: &'a Model, next: usize) -> usize {
+        let Some(repeat) = model.repeat else { return self.once(model, next) };
+        // The state after one match, from where another may start.
+        let after = self.push(State::Any(Vec::from([next])));
+        let first = self.once(model, after);
+        if repeat != '?' {
+            self.0[after] = State::Any(Vec::from([next, first]));
+        }
+        match repeat {
+            '+' => first,
+            _ => self.push(State::Any(Vec::from([next, first]))),
         }
     }
 
-    fn once(
-        &self,
-        names: &[String],
-        from: &BTreeSet<usize>,
-    ) -> BTreeSet<usize> {
-        match &self.kind {
-            ModelKind::Name(n) => from
-                .iter()
-                .filter(|i| names.get(**i) == Some(n))
-                .map(|i| i + 1)
-                .collect(),
+    fn once(&mut self, model: &'a Model, next: usize) -> usize {
+        match &model.kind {
+            ModelKind::Name(name) => self.push(State::Name(name, next)),
             ModelKind::Sequence(parts) => parts
                 .iter()
-                .fold(from.clone(), |from, part| part.ends(names, &from)),
+                .rev()
+                .fold(next, |next, part| self.add(part, next)),
             ModelKind::Choice(parts) => {
-                parts.iter().flat_map(|part| part.ends(names, from)).collect()
+                let firsts = parts.iter().map(|p| self.add(p, next)).collect();
+                self.push(State::Any(firsts))
             }
         }
+    }
+
+    fn push(&mut self, state: State<'a>) -> usize {
+        self.0.push(state);
+        self.0.len() - 1
+    }
+}
+
+impl Model {
+    /// Whether the children `names` are what this model says.
+    fn fits(&self, names: &[String]) -> bool {
+        let mut machine = Machine(Vec::from([State::End]));
+        let mut from = Vec::from([machine.add(self, 0)]);
+        let states = &machine.0;
+        for i in 0..=names.len() {
+            let mut seen = Vec::from_iter(states.iter().map(|_| false));
+            let mut next = Vec::new();
+            while let Some(at) = from.pop() {
+                if core::mem::replace(&mut seen[at], true) {
+                    continue;
+                }
+                match &states[at] {
+                    State::Any(others) => from.extend(others),
+                    State::Name(name, after) => {
+                        if names.get(i).is_some_and(|n| n == name) {
+                            next.push(*after);
+                        }
+                    }
+                    State::End if i == names.len() => return true,
+                    State::End => {}
+                }
+            }
+            from = next;
+        }
+        false
     }
 }
 
@@ -756,9 +809,7 @@ impl Dtd {
                 Content::Mixed(allowed) => {
                     names.iter().all(|n| allowed.contains(n))
                 }
-                Content::Children(model) => model
-                    .ends(&names, &BTreeSet::from([0]))
-                    .contains(&names.len()),
+                Content::Children(model) => model.fits(&names),
             };
             if !fits {
                 return Err(wrong());

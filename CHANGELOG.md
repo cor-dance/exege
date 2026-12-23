@@ -63,6 +63,10 @@ All notable changes to `exege` are documented in this file.
 
 ### Fixed
 
+- Validating a document against a DTD takes little time however deeply a
+  content model nests `+`. A model of 150 bytes could hang it.
+- `dtd-validation` refuses text after the name in a DOCTYPE or after the
+  value of an entity.
 - `fn:format-number` wrote the smallest double as `5.0e-324`. The closest
   two digits are `4.9e-324`.
 - `xsl:result-document` without `href` lost its result, and `exege xslt`

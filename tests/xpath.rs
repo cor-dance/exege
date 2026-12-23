@@ -2320,3 +2320,86 @@ fn sorts_are_stable_for_every_kind_of_key() {
     let e = evaluate("sort((1, 'a', 2))", &doc).unwrap_err();
     assert_eq!(e.code(), ErrorCode::Xpty0004);
 }
+
+#[cfg(feature = "xml")]
+#[test]
+fn dtd_content_models_match_in_little_time() {
+    let strings = pool();
+    let doc = Document::new(&strings);
+    let valid = |model: &str, children: &str| {
+        let children: String =
+            children.chars().map(|c| format!("<{c}/>")).collect();
+        let expr = format!(
+            "parse-xml('<!DOCTYPE r [<!ELEMENT r {model}><!ELEMENT a EMPTY>\
+             <!ELEMENT b EMPTY><!ELEMENT c EMPTY>]><r>{children}</r>', \
+             {{ 'dtd-validation': true() }})"
+        );
+        match evaluate(&expr, &doc) {
+            Ok(_) => true,
+            Err(e) => {
+                assert_eq!(e.code(), ErrorCode::Fodc0007, "{e}");
+                false
+            }
+        }
+    };
+    for (model, yes, no) in [
+        ("(a)", "a", "|aa|b"),
+        ("(a?)", "|a", "aa|b"),
+        ("(a*)", "|a|aaa", "b|ab"),
+        ("(a+)", "a|aaa", "|ba"),
+        ("(a,b?,c)", "ac|abc", "|ab|abbc|cab"),
+        ("(a|b)*", "|abba", "c|abc"),
+        ("(a|b)+", "a|bab", "|c"),
+        ("((a,b)+|c?)", "|ab|abab|c", "a|aba|cc|abc"),
+        ("((a*,b?)+,c)", "c|abc|baabc", "|ab|cc"),
+        ("((a?,b?)*,(b,c)+)", "bc|bbc|abbcbc", "|b|bcb|c"),
+    ] {
+        for children in yes.split('|') {
+            assert!(valid(model, children), "{model} {children}");
+        }
+        for children in no.split('|') {
+            assert!(!valid(model, children), "{model} {children}");
+        }
+    }
+    // Each level used to double the time.
+    let model = format!("{}a{}", "(".repeat(30), ")+".repeat(30));
+    assert!(valid(&model, &"a".repeat(60)));
+    assert!(!valid(&model, &format!("{}b", "a".repeat(60))));
+}
+
+#[cfg(feature = "xml")]
+#[test]
+fn a_malformed_dtd_is_refused_while_validating() {
+    let strings = pool();
+    let doc = Document::new(&strings);
+    let parse = |head: &str, subset: &str| {
+        let xml = format!("<!DOCTYPE r{head} [{subset}<!ELEMENT r ANY>]><r/>")
+            .replace('\'', "''");
+        let o = "{ 'dtd-validation': true(), 'trust-external': true() }";
+        evaluate(&format!("parse-xml('{xml}', {o})"), &doc)
+    };
+    for (head, subset) in
+        [("", ""), (" ", "<!ENTITY % p 'x' ><!ENTITY e \"y\">")]
+    {
+        parse(head, subset).unwrap();
+    }
+    for (head, subset) in [
+        (" junk", ""),
+        (" SYSTEM 'a' junk", ""),
+        (" SYSTEM junk 'a'", ""),
+        ("", "<!ENTITY % p 'x' junk>"),
+        ("", "<!ENTITY e junk 'x'>"),
+        ("", "<!ENTITY e SYSTEM 'x' junk>"),
+        ("", "<!ENTITYe 'x'>"),
+        ("", "<!ENTITY %p 'x'>"),
+    ] {
+        let e = parse(head, subset).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::Fodc0006, "{head} {subset}: {e}");
+    }
+    let e = evaluate(
+        "parse-xml('<!DOCTYPEr [<!ELEMENT r ANY>]><r/>', \
+         { 'dtd-validation': true() })",
+        &doc,
+    );
+    assert_eq!(e.unwrap_err().code(), ErrorCode::Fodc0006);
+}
