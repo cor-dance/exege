@@ -11,6 +11,10 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 exege = { path = "..", features = ["xslt", "xquery"] }
+exi = { version = "0.3.0", default-features = false, features = ["dom", "xml"] }
+# Another JSON parser, to compare with.
+serde = "1"
+serde_json = { version = "1", features = ["float_roundtrip", "unbounded_depth"] }
 
 # Its own workspace, so the crate's builds never see it.
 [workspace]
@@ -43,6 +47,34 @@ bench = false
 [[bin]]
 name = "xquery"
 path = "fuzz_targets/xquery.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json"
+path = "fuzz_targets/json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "csv"
+path = "fuzz_targets/csv.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ixml"
+path = "fuzz_targets/ixml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dtd"
+path = "fuzz_targets/dtd.rs"
 test = false
 doc = false
 bench = false
