@@ -1326,6 +1326,7 @@ impl Stylesheet {
             temporary: Cell::new(false),
             secondary: RefCell::default(),
             delivery: docs.map(|_| tree),
+            fragment,
         };
         // Variables wait for their first use. Parameters are checked
         // even when nothing refers to them.
@@ -1425,6 +1426,26 @@ impl Stylesheet {
                 &mut builder,
             )?;
         }
+        // §25.2: a result at the base output URI, as one without href,
+        // is the principal result. Two results cannot share a URI.
+        let mut secondary = host.secondary.take();
+        let resolve = |uri: &str| {
+            crate::xpath::eval::resolve_ref(uri, host.output_base)
+                .unwrap_or_else(|_| uri.to_string())
+        };
+        let base_uri = resolve("");
+        if let Some(at) =
+            secondary.iter().position(|(uri, _)| resolve(uri) == base_uri)
+        {
+            if !builder.is_empty() {
+                return Err(Error::new(
+                    ErrorCode::Xtde1490,
+                    "duplicate result URI",
+                ));
+            }
+            let (_, primary) = secondary.remove(at);
+            return Ok(Outputs { primary, secondary });
+        }
         let detached = builder.detached();
         let value = match (builder.raw.take(), docs) {
             (Some(parts), _) => Output::Raw(parts.finish(
@@ -1441,7 +1462,7 @@ impl Stylesheet {
             (None, None) => Output::Document(dst),
         };
         let primary = ResultValue { value, output };
-        Ok(Outputs { primary, secondary: host.secondary.take() })
+        Ok(Outputs { primary, secondary })
     }
 }
 
@@ -1525,6 +1546,8 @@ struct XsltHost<'s, 'd, 'g> {
     /// Set when results go to the caller's documents, with the
     /// caller's choice of tree or items.
     delivery: Option<Option<bool>>,
+    /// Whether the principal result may have any children.
+    fragment: bool,
 }
 
 /// The current template rule, mode and tunnel parameters.
@@ -3000,6 +3023,16 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
             .declare(view, id, el, isolate)?;
         }
         Ok(el)
+    }
+
+    /// Whether nothing has been written.
+    fn is_empty(&self) -> bool {
+        let root = self.stack[0].id;
+        self.dst.first_child(root).is_none()
+            && self.dst.attributes(root).next().is_none()
+            && self.raw.as_ref().is_none_or(|parts| {
+                parts.0.iter().all(|(_, items)| items.is_empty())
+            })
     }
 
     /// The tree's elements that inherit no namespaces, for the document
@@ -4646,7 +4679,10 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     let raw = self.host.delivery.is_some_and(|tree| {
                         !tree.unwrap_or_else(|| output.build_tree())
                     });
-                    let doc_node = if self.host.delivery.is_some() {
+                    let principal =
+                        self.host.fragment && absolute == resolve("");
+                    let doc_node = if self.host.delivery.is_some() || principal
+                    {
                         fragment_root(&mut sec_doc)?
                     } else {
                         sec_doc.document_node()

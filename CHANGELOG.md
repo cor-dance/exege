@@ -53,6 +53,9 @@ All notable changes to `exege` are documented in this file.
 
 ### Fixed
 
+- `xsl:result-document` without `href` lost its result, and `exege xslt`
+  refused to write it. It is the principal result now. Writing a main
+  result as well is `XTDE1490`.
 - `xsl:sort` was refused after `xsl:with-param` in
   `xsl:apply-templates`.
 - Attributes of extension elements that are not XPath were compile

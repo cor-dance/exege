@@ -214,6 +214,19 @@ fn result_documents_stay_in_the_output_directory() {
     assert!(!d.0.join("y.xml").exists());
 }
 
+#[test]
+fn result_document_without_href_is_the_main_result() {
+    let d = Dir::new("no-href");
+    let style = sheet(
+        "<xsl:template name='xsl:initial-template'>\
+         <xsl:result-document><o/></xsl:result-document></xsl:template>",
+    );
+    d.put("a.xsl", style);
+    assert_eq!(d.ok(&["xslt", "a.xsl"]), "<o/>\n");
+    d.ok(&["xslt", "-o", "out.xml", "a.xsl"]);
+    assert_eq!(d.get("out.xml"), "<o/>");
+}
+
 #[cfg(unix)]
 #[test]
 fn result_documents_do_not_follow_links_out() {

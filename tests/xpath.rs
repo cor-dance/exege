@@ -1566,6 +1566,21 @@ fn transform_result_documents_and_parameters() {
 
 #[cfg(all(feature = "xml", feature = "xslt"))]
 #[test]
+fn transform_result_document_without_href() {
+    let strings = pool();
+    let doc = Document::parse_xml(&strings, b"<r/>").unwrap();
+    let expr = r#"let $r := transform(map {
+        'stylesheet-text':'<xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+            <xsl:template match="/">
+                <xsl:result-document><out>main</out></xsl:result-document>
+            </xsl:template>
+        </xsl:stylesheet>',
+        'source-node':/}) return (map:keys($r), string($r?output))"#;
+    assert_eq!(eval_str(expr, &doc), "output,main");
+}
+
+#[cfg(all(feature = "xml", feature = "xslt"))]
+#[test]
 fn transform_fragment_keeps_source_tree() {
     let strings = pool();
     let doc = Document::parse_xml(&strings, b"<r/>").unwrap();

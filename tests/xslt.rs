@@ -1428,6 +1428,70 @@ fn output_uris_and_computed_names() {
 
 #[cfg(feature = "xml")]
 #[test]
+fn result_document_at_the_base_uri_is_the_principal_result() {
+    use exege::xdm::{DocSet, Node};
+    let strings = pool();
+    let src = Document::parse_xml(&strings, b"<r/>").unwrap();
+    let style = |body: &str| {
+        let xsl = format!(
+            r#"<xsl:stylesheet version="4.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+            <xsl:template match="/">{body}</xsl:template></xsl:stylesheet>"#
+        );
+        let xsl = Document::parse_xml(&strings, xsl.as_bytes()).unwrap();
+        Stylesheet::compile(&xsl).unwrap()
+    };
+    let none = TransformOptions::new();
+    let based =
+        TransformOptions::new().with_base_output_uri("file:///tmp/main.xml");
+    let doc = |attrs: &str, body: &str| {
+        format!("<xsl:result-document {attrs}>{body}</xsl:result-document>")
+    };
+    let other = doc("href='b.xml'", "<b/>");
+    for (href, opts) in [
+        ("", &none),
+        ("", &based),
+        ("href=''", &based),
+        ("href='main.xml'", &based),
+        ("href='file:///tmp/main.xml'", &based),
+    ] {
+        let sheet = style(&format!("{other}{}", doc(href, "<a/>")));
+        let out = sheet.transform_full(&src, opts).unwrap();
+        assert_eq!(out.primary.to_xml().unwrap(), "<a/>", "{href}");
+        assert_eq!(out.secondary.len(), 1, "{href}");
+        assert_eq!(out.secondary[0].0.as_ref(), "b.xml");
+    }
+
+    // Its own output definition applies.
+    let sheet =
+        style(&format!("{}{other}", doc("method='json' build-tree='no'", "")));
+    let mut docs = DocSet::new().with_strings(&strings);
+    let id = docs.add(&src);
+    let node = Node::dom(id, src.document_node());
+    let out = sheet.execute(&docs, Some(&node), &based).unwrap();
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0].uri.as_deref(), Some("file:///tmp/main.xml"));
+    assert_eq!(out[0].output.method(), "json");
+
+    // A fragment may have any children.
+    let sheet = style(&doc("", "text<a/><b/>"));
+    let out = sheet.transform_fragment(&src, &based, None).unwrap();
+    let test = exege::xpath::parse("count(/*) = 2 and /text() = 'text'");
+    let found = test.unwrap().evaluate(&out.primary).unwrap();
+    assert!(found.effective_boolean_value().unwrap());
+
+    // Two results cannot have one URI.
+    let a = doc("", "<a/>");
+    for body in [format!("<x/>{a}"), format!("{a}<x/>"), a.repeat(2)] {
+        let sheet = style(&body);
+        for opts in [&none, &based] {
+            let e = sheet.transform_full(&src, opts).err().unwrap();
+            assert_eq!(e.code().as_str(), "XTDE1490", "{body}");
+        }
+    }
+}
+
+#[cfg(feature = "xml")]
+#[test]
 fn key_body_indexes_only_the_requested_subtree() {
     let strings = pool();
     let src = Document::parse_xml(&strings, b"<r><x id='z'/></r>").unwrap();
