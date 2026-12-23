@@ -2423,6 +2423,9 @@ fn a_malformed_dtd_is_refused_while_validating() {
         ("", "<!ENTITY e SYSTEM 'x' junk>"),
         ("", "<!ENTITYe 'x'>"),
         ("", "<!ENTITY %p 'x'>"),
+        ("", "\u{a0}<!ENTITY p 'x'>"),
+        ("\u{a0}SYSTEM 'a'", ""),
+        ("", "<!-- a -- b -->"),
     ] {
         let e = parse(head, subset).unwrap_err();
         assert_eq!(e.code(), ErrorCode::Fodc0006, "{head} {subset}: {e}");

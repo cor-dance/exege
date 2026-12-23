@@ -473,6 +473,10 @@ fn document(
     let trusted = trusted && is_external(text);
     let dtd = if validate || trusted {
         let fetch = |uri: &str| decode(&bytes(uri, c).ok()?, None);
+        if !trusted {
+            // Below, exi reads only what `dtd::read` makes of this.
+            nodefn::parse(text, c.ctx, false)?;
+        }
         dtd::read(text, base.as_deref(), &fetch)?
     } else {
         None

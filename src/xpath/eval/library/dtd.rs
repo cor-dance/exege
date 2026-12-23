@@ -63,9 +63,10 @@ pub(super) fn read(
         return Err(malformed("no space after <!DOCTYPE"));
     }
     let open = unquoted(head, &['[', '>']).ok_or_else(end)?;
-    let mut words = head[..open].trim().splitn(2, is_space);
+    let mut words = head[..open].trim_matches(is_space).splitn(2, is_space);
     let root = words.next().unwrap_or_default().to_string();
-    let external = words.next().unwrap_or_default().trim_start();
+    let external =
+        words.next().unwrap_or_default().trim_start_matches(is_space);
     let external = match system(external) {
         Some((uri, "")) => Some(uri),
         None if external.is_empty() => None,
@@ -82,7 +83,10 @@ pub(super) fn read(
     let mut rest = &head[open..];
     if let Some(subset) = rest.strip_prefix('[') {
         let used = r.subset(subset, base, false, 0)?;
-        rest = subset[used..].strip_prefix(']').ok_or_else(end)?.trim_start();
+        rest = subset[used..]
+            .strip_prefix(']')
+            .ok_or_else(end)?
+            .trim_start_matches(is_space);
     }
     let rest = rest.strip_prefix('>').ok_or_else(end)?;
     if let Some(uri) = external {
@@ -109,8 +113,9 @@ pub(super) fn read(
 fn doctype(xml: &str) -> Option<usize> {
     let mut at = 0;
     loop {
-        let rest =
-            xml[at..].trim_start_matches(['\u{feff}', ' ', '\t']).trim_start();
+        let rest = xml[at..]
+            .trim_start_matches(['\u{feff}', ' ', '\t'])
+            .trim_start_matches(is_space);
         at = xml.len() - rest.len();
         if rest.starts_with("<!DOCTYPE") {
             return Some(at);
@@ -146,7 +151,7 @@ fn unquoted(s: &str, ends: &[char]) -> Option<usize> {
 
 /// The quoted string that `s` starts with, and what follows it.
 fn literal(s: &str) -> Option<(&str, &str)> {
-    let s = s.trim_start();
+    let s = s.trim_start_matches(is_space);
     let quote = s.chars().next().filter(|c| matches!(c, '"' | '\''))?;
     s[1..].split_once(quote)
 }
@@ -154,7 +159,7 @@ fn literal(s: &str) -> Option<(&str, &str)> {
 /// The system identifier in `SYSTEM "uri"` or `PUBLIC "id" "uri"`, and
 /// what follows it.
 fn system(id: &str) -> Option<(&str, &str)> {
-    let id = id.trim_start();
+    let id = id.trim_start_matches(is_space);
     if let Some(id) = id.strip_prefix("PUBLIC") {
         return literal(literal(id)?.1);
     }
@@ -218,7 +223,7 @@ impl Reader<'_> {
         }
         let mut at = 0;
         loop {
-            at = s.len() - s[at..].trim_start().len();
+            at = s.len() - s[at..].trim_start_matches(is_space).len();
             let rest = &s[at..];
             if rest.is_empty() || rest.starts_with(']') {
                 return Ok(at);
@@ -283,10 +288,14 @@ impl Reader<'_> {
     ) -> Result<usize> {
         let end = || malformed("a conditional section without an end");
         let open = s[3..].find('[').ok_or_else(end)? + 3;
-        let mut word = s[3..open].trim().to_string();
+        let mut word = s[3..open].trim_matches(is_space).to_string();
         if let Some(name) = word.strip_prefix('%') {
             let name = name.trim_end_matches(';').to_string();
-            word = self.parameter(&name, base)?.0.trim().to_string();
+            word = self
+                .parameter(&name, base)?
+                .0
+                .trim_matches(is_space)
+                .to_string();
         }
         let mut level = 1;
         let mut at = open + 1;
@@ -376,20 +385,23 @@ impl Reader<'_> {
         };
         let bad = || malformed("an entity without a value");
         let spaced = entity.starts_with(is_space);
-        let entity = entity.trim_start();
+        let entity = entity.trim_start_matches(is_space);
         let parameter = entity.strip_prefix('%');
         if !spaced || parameter.is_some_and(|p| !p.starts_with(is_space)) {
             return Err(malformed("no space before the name of an entity"));
         }
-        let parameter = parameter.map(str::trim_start);
+        let parameter = parameter.map(|s| s.trim_start_matches(is_space));
         let (name, value) = parameter
             .unwrap_or(entity)
             .split_once(is_space)
             .ok_or_else(bad)?;
-        let value = value.trim().trim_end_matches('>').trim_end();
+        let value = value
+            .trim_matches(is_space)
+            .trim_end_matches('>')
+            .trim_end_matches(is_space);
         let file = system(value);
         let after = file.or_else(|| literal(value)).ok_or_else(bad)?.1;
-        let unparsed = after.trim_start().starts_with("NDATA")
+        let unparsed = after.trim_start_matches(is_space).starts_with("NDATA")
             && file.is_some()
             && parameter.is_none();
         if !after.is_empty() && !unparsed {
@@ -533,13 +545,13 @@ fn model(s: &mut &str, depth: usize) -> Option<Model> {
     if depth > MAX_DEPTH {
         return None;
     }
-    *s = s.trim_start();
+    *s = s.trim_start_matches(is_space);
     let kind = if let Some(rest) = s.strip_prefix('(') {
         *s = rest;
         let mut parts = Vec::from([model(s, depth + 1)?]);
         let mut sign = None;
         loop {
-            *s = s.trim_start();
+            *s = s.trim_start_matches(is_space);
             let c = s.chars().next()?;
             *s = &s[c.len_utf8()..];
             match c {
@@ -567,22 +579,25 @@ fn model(s: &mut &str, depth: usize) -> Option<Model> {
 }
 
 fn content(s: &str) -> Option<Content> {
-    let s = s.trim();
+    let s = s.trim_matches(is_space);
     match s {
         "EMPTY" => return Some(Content::Empty),
         "ANY" => return Some(Content::Any),
         _ => {}
     }
-    let inner = s.strip_prefix('(')?.trim_start();
+    let inner = s.strip_prefix('(')?.trim_start_matches(is_space);
     if let Some(rest) = inner.strip_prefix("#PCDATA") {
-        let names = rest.trim_end_matches('*').trim_end().strip_suffix(')')?;
-        let names = names.split('|').map(str::trim);
+        let names = rest
+            .trim_end_matches('*')
+            .trim_end_matches(is_space)
+            .strip_suffix(')')?;
+        let names = names.split('|').map(|s| s.trim_matches(is_space));
         let names = names.filter(|n| !n.is_empty()).map(Into::into);
         return Some(Content::Mixed(names.collect()));
     }
     let mut rest = s;
     let model = model(&mut rest, 0)?;
-    rest.trim().is_empty().then_some(Content::Children(model))
+    rest.trim_matches(is_space).is_empty().then_some(Content::Children(model))
 }
 
 struct Attribute {
@@ -597,29 +612,32 @@ struct Attribute {
 /// Reads the attributes of an `ATTLIST` declaration.
 fn attributes(mut s: &str) -> Option<Vec<Attribute>> {
     fn word<'a>(s: &mut &'a str) -> Option<&'a str> {
-        *s = s.trim_start();
+        *s = s.trim_start_matches(is_space);
         let end = s.find(|c| is_space(c) || c == '(').unwrap_or(s.len());
         let (word, rest) = s.split_at(end);
         *s = rest;
         (!word.is_empty()).then_some(word)
     }
     let mut out = Vec::new();
-    while !s.trim_start().is_empty() {
+    while !s.trim_start_matches(is_space).is_empty() {
         let name = word(&mut s)?.to_string();
-        s = s.trim_start();
+        s = s.trim_start_matches(is_space);
         let mut kind = String::new();
         if !s.starts_with('(') {
             kind = word(&mut s)?.into();
         }
         let mut values = Vec::new();
-        s = s.trim_start();
+        s = s.trim_start_matches(is_space);
         if let Some((list, rest)) = s
             .strip_prefix('(')
             .filter(|_| kind.is_empty() || kind == "NOTATION")
             .and_then(|s| s.split_once(')'))
         {
-            values = list.split('|').map(|v| v.trim().to_string()).collect();
-            s = rest.trim_start();
+            values = list
+                .split('|')
+                .map(|v| v.trim_matches(is_space).to_string())
+                .collect();
+            s = rest.trim_start_matches(is_space);
         }
         let mut fixed = None;
         let mut required = false;
@@ -696,7 +714,7 @@ pub(in crate::xpath::eval) fn ids(subset: &str) -> Option<IdTypes> {
     let mut out = BTreeMap::new();
     for d in &r.declarations {
         let Some(s) = d.strip_prefix("<!ATTLIST") else { continue };
-        let s = s.strip_suffix('>')?.trim_start();
+        let s = s.strip_suffix('>')?.trim_start_matches(is_space);
         let (element, rest) = s.split_once(is_space)?;
         for a in attributes(rest)? {
             let is_ref = match a.kind.as_str() {
@@ -733,7 +751,7 @@ impl Dtd {
             let bad = || malformed(format!("bad declaration {d}"));
             let body = d.strip_suffix('>').unwrap_or(d);
             let split = |s: &'_ str| -> Option<(usize, usize)> {
-                let start = s.len() - s.trim_start().len();
+                let start = s.len() - s.trim_start_matches(is_space).len();
                 let len = s[start..].find(|c| is_space(c) || c == '(');
                 Some((start, start + len.unwrap_or(s.len() - start)))
             };

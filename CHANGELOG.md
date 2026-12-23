@@ -70,8 +70,8 @@ All notable changes to `exege` are documented in this file.
 - JSON strings that hold U+FFFE or U+FFFF without an escape give them to
   `fallback`, as those with an escape do.
 - Names in the grammars of `fn:invisible-xml` may end with a full stop.
-- `dtd-validation` refuses text after the name in a DOCTYPE or after the
-  value of an entity.
+- `dtd-validation` refuses what is not well-formed in a DTD, such as text
+  after the name in a DOCTYPE or after the value of an entity.
 - `fn:xml-to-json` takes keys that are different halves of a surrogate
   pair as different, and no longer compares every key with every other.
 - `fn:format-number` wrote the smallest double as `5.0e-324`. The closest
