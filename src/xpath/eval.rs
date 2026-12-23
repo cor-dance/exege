@@ -1651,6 +1651,13 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
     }
 
     pub(crate) fn enter_call(&self) -> Result<Self> {
+        let call_depth = self.deeper()?;
+        let mut c = self.clone();
+        c.call_depth = call_depth;
+        Ok(c)
+    }
+
+    fn deeper(&self) -> Result<usize> {
         let next = self.call_depth.saturating_add(1);
         if next > self.max_call_depth {
             return Err(Error::new(
@@ -1658,9 +1665,49 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
                 format!("maximum call depth {} exceeded", self.max_call_depth),
             ));
         }
-        let mut c = self.clone();
-        c.call_depth = next;
-        Ok(c)
+        Ok(next)
+    }
+
+    /// The context of a function's body: no focus, and the variables
+    /// and static context where the function was written. It copies
+    /// only what the body can see, since folds and sorts call often.
+    fn enter_body(
+        &self,
+        static_ctx: &StaticContext,
+        vars: &scope::Vars,
+    ) -> Result<Self> {
+        Ok(DynamicContext {
+            #[cfg(feature = "xslt")]
+            transform_depth: self.transform_depth,
+            #[cfg(feature = "xslt")]
+            output_uri: self.output_uri.clone(),
+            #[cfg(all(feature = "std", not(target_os = "unknown")))]
+            now: self.now,
+            docs: self.docs.clone(),
+            context_item: None,
+            context_value: None,
+            library: self.library.clone(),
+            current_item: self.current_item.clone(),
+            current_group: self.current_group.clone(),
+            current_grouping_key: self.current_grouping_key.clone(),
+            position: 0,
+            size: 0,
+            vars: vars.clone(),
+            static_ctx: static_ctx.clone(),
+            atomization: self.atomization,
+            call_depth: self.deeper()?,
+            max_call_depth: self.max_call_depth,
+            max_sequence_len: self.max_sequence_len,
+            regex_groups: self.regex_groups.clone(),
+            environment: self.environment.clone(),
+            text: self.text.clone(),
+            sandboxed: self.sandboxed,
+            collections: self.collections.clone(),
+            #[cfg(any(feature = "xquery", feature = "xslt"))]
+            error_value: self.error_value.clone(),
+            #[cfg(feature = "xquery")]
+            modules: self.modules.clone(),
+        })
     }
 
     #[cfg(feature = "xslt")]
@@ -1713,7 +1760,7 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
 
     #[cfg(feature = "xquery")]
     pub(crate) fn var(&self, name: &OwnedName) -> Option<Sequence> {
-        self.vars.get(name).cloned()
+        self.vars.get(name.as_name()).cloned()
     }
 
     #[cfg(feature = "xquery")]
@@ -1731,7 +1778,7 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
     }
 
     fn lookup_var(&self, name: &OwnedName) -> Result<Sequence> {
-        self.vars.get(name).cloned().ok_or_else(|| {
+        self.vars.get(name.as_name()).cloned().ok_or_else(|| {
             Error::new(
                 ErrorCode::Xpst0008,
                 format!(
@@ -1979,10 +2026,11 @@ pub(crate) fn eval_expr<'g>(
             Ok(Sequence::from(root))
         }
         Expr::VarRef(q) => {
-            let name = ctx.static_ctx.resolve_var_name(q)?;
-            if let Some(value) = ctx.vars.get(&name) {
+            let name = ctx.static_ctx.expanded_name(q, "")?;
+            if let Some(value) = ctx.vars.get(name) {
                 return Ok(value.clone());
             }
+            let name = name.to_owned();
             match host.and_then(|h| h.variable(&name, ctx)) {
                 Some(value) => value,
                 None => ctx.lookup_var(&name),
@@ -2392,6 +2440,34 @@ pub(crate) fn eval_call_item<'g>(
     ctx: &DynamicContext<'_, 'g>,
     host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
+    if let Item::Function(f) = callee {
+        if let Some(Callable::Inline {
+            params,
+            ret,
+            body,
+            closure_vars,
+            static_ctx,
+        }) = f.downcast_ref::<Callable>()
+        {
+            let mut inner = ctx.enter_body(static_ctx, closure_vars)?;
+            if args.len() != params.len() {
+                return Err(Error::new(
+                    ErrorCode::Xpty0004,
+                    format!(
+                        "expected {} arguments, got {}",
+                        params.len(),
+                        args.len()
+                    ),
+                ));
+            }
+            for ((name, ty), arg) in params.iter().zip(args) {
+                let value = function_conversion(arg, ty.as_ref(), &inner)?;
+                inner.bind_var(name.clone(), value);
+            }
+            let res = eval_expr(body, &inner, host)?;
+            return function_conversion(&res, ret.as_ref(), &inner);
+        }
+    }
     let call_ctx = ctx.enter_call()?;
     match callee {
         Item::Map(m) => {
@@ -2429,34 +2505,7 @@ pub(crate) fn eval_call_item<'g>(
                 ));
             };
             match callable {
-                Callable::Inline {
-                    params,
-                    ret,
-                    body,
-                    closure_vars,
-                    static_ctx,
-                } => {
-                    if args.len() != params.len() {
-                        return Err(Error::new(
-                            ErrorCode::Xpty0004,
-                            format!(
-                                "expected {} arguments, got {}",
-                                params.len(),
-                                args.len()
-                            ),
-                        ));
-                    }
-                    let mut inner = call_ctx.without_focus();
-                    inner.static_ctx = static_ctx.clone();
-                    inner.vars = closure_vars.clone();
-                    for ((pname, pty), arg) in params.iter().zip(args.iter()) {
-                        let value =
-                            function_conversion(arg, pty.as_ref(), &inner)?;
-                        inner.bind_var(pname.clone(), value);
-                    }
-                    let res = eval_expr(body, &inner, host)?;
-                    function_conversion(&res, ret.as_ref(), &inner)
-                }
+                Callable::Inline { .. } => unreachable!("called above"),
                 Callable::Named { name, arity, static_ctx, focus } => {
                     if args.len() != *arity {
                         return Err(Error::new(
@@ -3549,8 +3598,9 @@ fn eval_for<'g>(
     let (name, seq_expr) = &bindings[0];
     let qn = ctx.static_ctx.resolve_var_name(name)?;
     let mut out = Sequence::empty();
+    let mut inner = ctx.clone();
     ranges::each(seq_expr, false, ctx, host, &mut |item| {
-        let mut inner = ctx.clone();
+        inner.vars = ctx.vars.clone();
         inner.bind_var(qn.clone(), item);
         let value = eval_for(&bindings[1..], body, &inner, host)?;
         out = core::mem::take(&mut out).concat(value);
@@ -3572,8 +3622,9 @@ fn eval_quantified<'g>(
     let (name, seq_expr) = &bindings[0];
     let qn = ctx.static_ctx.resolve_var_name(name)?;
     let mut answer = every;
+    let mut inner = ctx.clone();
     ranges::each(seq_expr, true, ctx, host, &mut |item| {
-        let mut inner = ctx.clone();
+        inner.vars = ctx.vars.clone();
         inner.bind_var(qn.clone(), item);
         answer =
             eval_quantified(every, &bindings[1..], satisfies, &inner, host)?;
@@ -4997,6 +5048,9 @@ pub(crate) fn single_atomic(
     seq: &Sequence,
     ctx: &DynamicContext<'_, '_>,
 ) -> Result<Atomic> {
+    if let (1, Some(Item::Atomic(a))) = (seq.len(), seq.first()) {
+        return Ok(a.clone());
+    }
     let atoms = ctx.docs.atomize_sequence(seq, ctx.atomization)?;
     if atoms.len() != 1 {
         return Err(Error::new(

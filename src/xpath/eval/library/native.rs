@@ -924,23 +924,33 @@ fn sort(
     keys: &[SortKey],
     c: &Call<'_, '_, '_>,
 ) -> Result<Vec<Sequence>> {
+    let value = |k: &SortKey, it: &Sequence| match &k.key {
+        Some(f) => eval_call_item(f, core::slice::from_ref(it), c.ctx, c.host),
+        None => Ok(it.clone()),
+    };
+    let atoms =
+        |v: &Sequence| c.ctx.docs.atomize_sequence(v, c.ctx.atomization);
     let mut keyed = Vec::with_capacity(items.len());
-    for it in items {
-        let mut values = Vec::with_capacity(keys.len());
-        for k in keys {
-            let value = match &k.key {
-                Some(f) => eval_call_item(
-                    f,
-                    core::slice::from_ref(&it),
-                    c.ctx,
-                    c.host,
-                )?,
-                None => it.clone(),
-            };
-            values
-                .push(c.ctx.docs.atomize_sequence(&value, c.ctx.atomization)?);
+    if let [k] = keys {
+        let mut values = Vec::with_capacity(items.len());
+        for it in &items {
+            values.push(value(k, it)?);
         }
-        keyed.push((values, it));
+        let items = match sort_plain(&values, items, k) {
+            Ok(sorted) => return Ok(sorted),
+            Err(items) => items,
+        };
+        for (v, it) in values.iter().zip(items) {
+            keyed.push((vec![atoms(v)?], it));
+        }
+    } else {
+        for it in items {
+            let mut values = Vec::with_capacity(keys.len());
+            for k in keys {
+                values.push(atoms(&value(k, &it)?)?);
+            }
+            keyed.push((values, it));
+        }
     }
     let sorted = merge_sort(keyed, &mut |(a, _), (b, _)| {
         for ((x, y), k) in a.iter().zip(b).zip(keys) {
@@ -976,25 +986,86 @@ fn sort_with(
     })
 }
 
-/// A stable sort whose comparison may fail.
+/// Sorts by keys that are all small integers, or all strings compared
+/// by codepoint. These have a total order that cannot fail, which
+/// `sort_by` needs. Other keys give the items back.
+fn sort_plain(
+    values: &[Sequence],
+    items: Vec<Sequence>,
+    key: &SortKey,
+) -> core::result::Result<Vec<Sequence>, Vec<Sequence>> {
+    fn by<K: Ord>(
+        keys: Vec<K>,
+        items: Vec<Sequence>,
+        descending: bool,
+    ) -> Vec<Sequence> {
+        let mut keyed: Vec<_> = keys.into_iter().zip(items).collect();
+        keyed.sort_by(
+            |(a, _), (b, _)| {
+                if descending { b.cmp(a) } else { a.cmp(b) }
+            },
+        );
+        keyed.into_iter().map(|(_, it)| it).collect()
+    }
+    fn one(v: &Sequence) -> Option<&Atomic> {
+        v.first().filter(|_| v.len() == 1)?.as_atomic()
+    }
+    let ints: Option<Vec<i64>> = values
+        .iter()
+        .map(|v| match one(v)? {
+            Atomic::Integer(n) => n.as_i64(),
+            _ => None,
+        })
+        .collect();
+    if let Some(ints) = ints {
+        return Ok(by(ints, items, key.descending));
+    }
+    if !matches!(key.collation, collation::Collation::Codepoint) {
+        return Err(items);
+    }
+    let texts: Option<Vec<&str>> = values
+        .iter()
+        .map(|v| match one(v)? {
+            Atomic::String(s) | Atomic::UntypedAtomic(s) => Some(&**s),
+            _ => None,
+        })
+        .collect();
+    match texts {
+        Some(texts) => Ok(by(texts, items, key.descending)),
+        None => Err(items),
+    }
+}
+
+/// A stable sort whose comparison may fail, or be no total order.
 pub(super) fn merge_sort<T>(
-    mut items: Vec<T>,
+    items: Vec<T>,
     compare: &mut dyn FnMut(&T, &T) -> Result<Ordering>,
 ) -> Result<Vec<T>> {
-    if items.len() < 2 {
-        return Ok(items);
+    let n = items.len();
+    let mut from: Vec<usize> = (0..n).collect();
+    let mut to = Vec::with_capacity(n);
+    let mut width = 1;
+    while width < n {
+        to.clear();
+        for run in from.chunks(2 * width) {
+            let (mut a, mut b) = run.split_at(width.min(run.len()));
+            while let ([x, left @ ..], [y, right @ ..]) = (a, b) {
+                if compare(&items[*x], &items[*y])? == Ordering::Greater {
+                    to.push(*y);
+                    b = right;
+                } else {
+                    to.push(*x);
+                    a = left;
+                }
+            }
+            to.extend_from_slice(a);
+            to.extend_from_slice(b);
+        }
+        core::mem::swap(&mut from, &mut to);
+        width *= 2;
     }
-    let right = items.split_off(items.len() / 2);
-    let mut left = merge_sort(items, compare)?.into_iter().peekable();
-    let mut right = merge_sort(right, compare)?.into_iter().peekable();
-    let mut out = Vec::new();
-    while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
-        let from_right = compare(a, b)? == Ordering::Greater;
-        out.extend(if from_right { right.next() } else { left.next() });
-    }
-    out.extend(left);
-    out.extend(right);
-    Ok(out)
+    let mut items: Vec<Option<T>> = items.into_iter().map(Some).collect();
+    Ok(from.into_iter().filter_map(|i| items[i].take()).collect())
 }
 
 fn map(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {

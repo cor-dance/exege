@@ -12,7 +12,7 @@
 // constant time however many variables are in scope.
 use alloc::rc::Rc;
 
-use exi::OwnedName;
+use exi::{Name, OwnedName};
 
 use crate::xdm::Sequence;
 
@@ -43,10 +43,10 @@ impl Vars {
         self.0 = Some(Rc::new(Binding { name, value, next }));
     }
 
-    pub(crate) fn get(&self, name: &OwnedName) -> Option<&Sequence> {
+    pub(crate) fn get(&self, name: Name<'_>) -> Option<&Sequence> {
         let mut cur = self.0.as_deref();
         while let Some(binding) = cur {
-            if binding.name.as_name() == name.as_name() {
+            if binding.name.as_name() == name {
                 return Some(&binding.value);
             }
             cur = binding.next.as_deref();

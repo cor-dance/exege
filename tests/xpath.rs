@@ -2284,3 +2284,39 @@ fn format_number_near_zero() {
         assert_eq!(eval_str(expr, &doc), want, "{expr}");
     }
 }
+
+#[test]
+fn sorts_are_stable_for_every_kind_of_key() {
+    let strings = pool();
+    let doc = Document::new(&strings);
+    for (expr, want) in [
+        ("sort((3, 1, 2))", "1,2,3"),
+        ("sort((3, 1.5, 2e0, 1))", "1,1.5,2,3"),
+        ("sort((9223372036854775808, 1, -5))", "-5,1,9223372036854775808"),
+        ("sort(('b', 'a', 'B', ''))", ",B,a,b"),
+        ("sort((25, 11, 32, 21, 13), (), fn { . mod 10 })", "11,21,32,13,25"),
+        (
+            "sort-by((25, 11, 32, 21, 13), { 'key': fn { . mod 10 }, \
+             'order': 'descending' })",
+            "25,13,32,11,21",
+        ),
+        (
+            "sort-by(('bb', 'a', 'cc', 'd'), ({ 'key': string-length#1, \
+             'order': 'descending' }, { 'order': 'descending' }))",
+            "cc,bb,d,a",
+        ),
+        (
+            "sort((1, 2, 3, 4, 5), (), fn { if (. < 3) then () else 1 })",
+            "1,2,3,4,5",
+        ),
+        ("sort-with((5, 3, 4, 1, 2), fn($a, $b) { $a - $b })", "1,2,3,4,5"),
+        // No order at all: any result, but no failure.
+        ("count(sort-with(1 to 100, fn($a, $b) { 1 }))", "100"),
+        ("array:sort([3, 1, 2]) ? *", "1,2,3"),
+        ("count(sort(()))", "0"),
+    ] {
+        assert_eq!(eval_str(expr, &doc), want, "{expr}");
+    }
+    let e = evaluate("sort((1, 'a', 2))", &doc).unwrap_err();
+    assert_eq!(e.code(), ErrorCode::Xpty0004);
+}

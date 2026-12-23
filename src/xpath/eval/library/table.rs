@@ -9,7 +9,7 @@
 // communicating that changes are made under these same conditions.
 
 // From the function catalogue of F&O 4.0. Rows are sorted by prefix
-// and name, for a binary search.
+// and name.
 use super::How::{Body, Engine, Native};
 use super::Row;
 

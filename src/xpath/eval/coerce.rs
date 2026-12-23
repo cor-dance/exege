@@ -25,7 +25,8 @@ pub(super) fn sequence(
         };
     };
     let mut out = Sequence::empty();
-    if matches!(ty, ItemType::AnyItem) {
+    if matches!(ty, ItemType::AnyItem) || value.iter().all(|i| is_plain(i, ty))
+    {
         out = value.clone();
     } else {
         for it in value.iter() {
@@ -44,6 +45,24 @@ pub(super) fn sequence(
     } else {
         Err(mismatch(format!("expected {}, got {n} items", describe(ty))))
     }
+}
+
+/// Whether an item needs no conversion, for the types that most
+/// arguments have. `false` leaves the answer to `item`.
+fn is_plain(it: &Item, ty: &ItemType) -> bool {
+    let (Item::Atomic(a), ItemType::Atomic(QNameRef::Braced { uri, local })) =
+        (it, ty)
+    else {
+        return false;
+    };
+    let same = match a {
+        Atomic::String(_) => &**local == "string",
+        Atomic::Integer(_) => matches!(&**local, "integer" | "numeric"),
+        Atomic::Double(_) => matches!(&**local, "double" | "numeric"),
+        Atomic::Boolean(_) => &**local == "boolean",
+        _ => false,
+    };
+    (same || &**local == "anyAtomicType") && &**uri == XS_NS
 }
 
 /// Names a type for an error message.

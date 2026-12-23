@@ -395,11 +395,13 @@ pub(super) fn equivalent(
                 };
                 let same = match (place(p, &a), place(q, &b)) {
                     (Some(i), Some(j)) => i == j,
-                    (None, None) => match (v.get(&a), w.get(&b)) {
-                        (Some(x), Some(y)) => equal(x, y)?,
-                        (None, None) => m == n,
-                        _ => false,
-                    },
+                    (None, None) => {
+                        match (v.get(a.as_name()), w.get(b.as_name())) {
+                            (Some(x), Some(y)) => equal(x, y)?,
+                            (None, None) => m == n,
+                            _ => false,
+                        }
+                    }
                     _ => false,
                 };
                 if !same {
@@ -426,7 +428,7 @@ fn same_values(
     equal: &dyn Fn(&Sequence, &Sequence) -> Result<bool>,
 ) -> Result<bool> {
     for name in a.names() {
-        match (a.get(name), b.get(name)) {
+        match (a.get(name.as_name()), b.get(name.as_name())) {
             (Some(x), Some(y)) if equal(x, y)? => {}
             _ => return Ok(false),
         }

@@ -119,9 +119,44 @@ fn prefix(uri: &str) -> Option<&'static str> {
 
 fn row(uri: &str, local: &str) -> Option<usize> {
     let prefix = prefix(uri)?;
-    table::ROWS
-        .binary_search_by(|r| (r.prefix, r.name).cmp(&(prefix, local)))
-        .ok()
+    let mut at = slot(prefix, local);
+    loop {
+        // An index from 1, so that 0 is a free slot.
+        let i = usize::from(INDEX[at]).checked_sub(1)?;
+        let row = &table::ROWS[i];
+        if row.name == local && row.prefix == prefix {
+            return Some(i);
+        }
+        at = (at + 1) % INDEX.len();
+    }
+}
+
+/// The rows by name, because every call looks one up. A row is in the
+/// first free slot from the one its name gives.
+static INDEX: [u16; 1024] = {
+    let mut index = [0; 1024];
+    let mut i = 0;
+    while i < table::ROWS.len() {
+        let mut at = slot(table::ROWS[i].prefix, table::ROWS[i].name);
+        while index[at] != 0 {
+            at = (at + 1) % index.len();
+        }
+        i += 1;
+        index[at] = i as u16;
+    }
+    index
+};
+
+/// The hash of a name (FNV-1a), as a place in `INDEX`.
+const fn slot(prefix: &str, local: &str) -> usize {
+    let mut hash = 0x811c_9dc5 ^ prefix.len() as u32;
+    let local = local.as_bytes();
+    let mut i = 0;
+    while i < local.len() {
+        hash = (hash ^ local[i] as u32).wrapping_mul(0x0100_0193);
+        i += 1;
+    }
+    ((hash ^ (hash >> 15)) % 1024) as usize
 }
 
 /// Whether XPath 4.0 has the function with this many arguments.

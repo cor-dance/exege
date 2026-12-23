@@ -132,6 +132,10 @@ pub(super) fn resolve_arg(
     ctx: &DynamicContext<'_, '_>,
 ) -> Result<Collation> {
     let name = string_arg(arg, ctx)?;
+    // The default of most calls, and absolute already.
+    if name == CODEPOINT {
+        return Ok(Collation::Codepoint);
+    }
     let absolute = uri::resolve_ref(&name, ctx.static_ctx.base_uri())
         .map_err(|_| unsupported(&name))?;
     Collation::resolve(&absolute)
