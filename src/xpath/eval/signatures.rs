@@ -39,6 +39,17 @@ pub(super) fn atomic_subtype(a: &str, b: &str) -> bool {
     atomic_subtype(parent, b)
 }
 
+/// Whether a parameter type fits the one of a function type. XPath 4.0
+/// wants the same type (§3.3.2.6).
+fn fits(
+    wanted: &SequenceType,
+    actual: &SequenceType,
+    ctx: &DynamicContext<'_, '_>,
+) -> bool {
+    subtype(wanted, actual)
+        && (ctx.static_ctx.xpath31 || subtype(actual, wanted))
+}
+
 fn subtype(a: &SequenceType, b: &SequenceType) -> bool {
     let SequenceType::Items { item: x, occurrence: p } = a else {
         return allows_empty(b);
@@ -148,9 +159,23 @@ pub(super) fn matches(
     if item_function_arity(it).ok() != Some(params.len()) {
         return Ok(false);
     }
+    let expanded;
+    let (params, ret) = if ctx.static_ctx.xpath31 {
+        (params, ret)
+    } else {
+        // The function library has its own prefixes.
+        let expand = |t| ctx.static_ctx.expand_sequence_type(t);
+        let all: Result<Vec<_>> = params.iter().map(expand).collect();
+        expanded = (all?, expand(ret)?);
+        (&expanded.0[..], &expanded.1)
+    };
     match it {
         Item::Map(m) => {
-            if !map_param(params) || !allows_empty(ret) {
+            let any = atomic("anyAtomicType", One);
+            if !map_param(params)
+                || !allows_empty(ret)
+                || !fits(&params[0], &any, ctx)
+            {
                 return Ok(false);
             }
             for (_, v) in m.entries() {
@@ -160,7 +185,7 @@ pub(super) fn matches(
             }
         }
         Item::Array(a) => {
-            if !subtype(&params[0], &atomic("integer", One)) {
+            if !fits(&params[0], &atomic("integer", One), ctx) {
                 return Ok(false);
             }
             for v in a.members() {
@@ -180,7 +205,7 @@ pub(super) fn matches(
             let default = any();
             let (actual, r) = f.signature();
             return Ok(actual.iter().zip(params).all(|((_, a), b)| {
-                subtype(b, a.as_ref().unwrap_or(&default))
+                fits(b, a.as_ref().unwrap_or(&default), ctx)
             }) && subtype(r.unwrap_or(&default), ret));
         }
         Item::Function(f) => match f.downcast_ref::<Callable>() {
@@ -188,14 +213,64 @@ pub(super) fn matches(
                 return Ok(actual
                     .iter()
                     .zip(params)
-                    .all(|(a, b)| subtype(b, a))
+                    .all(|(a, b)| fits(b, a, ctx))
                     && subtype(r, ret));
             }
             Some(Callable::Inline { params: actual, ret: r, .. }) => {
                 let default = any();
                 return Ok(actual.iter().zip(params).all(|((_, a), b)| {
-                    subtype(b, a.as_ref().unwrap_or(&default))
+                    fits(b, a.as_ref().unwrap_or(&default), ctx)
                 }) && subtype(r.as_ref().unwrap_or(&default), ret));
+            }
+            Some(Callable::Partial { target, bound }) => {
+                let Item::Function(f) = target else { return Ok(true) };
+                let Some(Callable::Named { name, .. }) = f.downcast_ref()
+                else {
+                    return Ok(true);
+                };
+                let q = name.as_name();
+                if q.uri() == rng::INTERNAL_NS {
+                    let (input, output) = match q.local_name() {
+                        "rng-take" => ("xs:nonNegativeInteger", "xs:double*"),
+                        "rng-permute" => ("item()*", "item()*"),
+                        _ => return Ok(true),
+                    };
+                    let input = library::sequence_type_of(input)?;
+                    let output = library::sequence_type_of(output)?;
+                    return Ok(params.iter().all(|p| fits(p, &input, ctx))
+                        && subtype(&output, ret));
+                }
+                if ctx.static_ctx.xpath31 {
+                    return Ok(true);
+                }
+                let Some(f) = library::find(q.uri(), q.local_name(), ctx)?
+                else {
+                    return Ok(true);
+                };
+                let open = (0..bound.len()).filter(|&i| bound[i].is_none());
+                return Ok(open.zip(params).all(|(i, p)| {
+                    f.param(i).is_none_or(|a| fits(p, a, ctx))
+                }) && subtype(&f.signature.ret, ret));
+            }
+            Some(Callable::Named { name, .. }) if !ctx.static_ctx.xpath31 => {
+                let q = name.as_name();
+                // These have no result, so any type fits.
+                let never = q.local_name() == "error";
+                if q.uri() == XS_NS {
+                    let local = q.local_name();
+                    let result = atomic(local, ZeroOrOne);
+                    let any = atomic("anyAtomicType", ZeroOrOne);
+                    let list =
+                        matches!(local, "NMTOKENS" | "IDREFS" | "ENTITIES");
+                    return Ok(params.iter().all(|p| fits(p, &any, ctx))
+                        && (list || never || subtype(&result, ret)));
+                }
+                if let Some(f) = library::find(q.uri(), q.local_name(), ctx)? {
+                    return Ok(params.iter().enumerate().all(|(i, p)| {
+                        f.param(i).is_none_or(|a| fits(p, a, ctx))
+                    }) && (never
+                        || subtype(&f.signature.ret, ret)));
+                }
             }
             Some(Callable::Named { name, .. })
                 if params.len() == 1 && name.as_name().uri() == FN_NS =>

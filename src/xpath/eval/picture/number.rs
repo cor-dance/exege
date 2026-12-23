@@ -351,9 +351,14 @@ fn format_for<'c>(
     let name =
         options.get(&Atomic::string("format-name")).filter(|v| !v.is_empty());
     let mut df = match name {
-        Some(v) => {
-            named(&single_atomic(v, ctx)?.to_xpath_string(), ctx)?.clone()
-        }
+        Some(v) => match single_atomic(v, ctx)? {
+            Atomic::QName(q) => {
+                let q = q.as_name();
+                let name = format!("Q{{{}}}{}", q.uri(), q.local_name());
+                named(&name, ctx)?.clone()
+            }
+            name => named(&name.to_xpath_string(), ctx)?.clone(),
+        },
         None => default().into_owned(),
     };
     for (key, value) in options.entries() {

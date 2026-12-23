@@ -1810,7 +1810,7 @@ fn version_1_uses_xpath_1_compatibility_mode() {
         let body = format!(r#"<xsl:value-of select="{expr}"/>"#);
         assert_eq!(run_version("1.0", &body).unwrap(), value, "{expr}");
     }
-    for expr in ["0 != '0'", "'2' * '3'", "concat(//a, '-')"] {
+    for expr in ["0 != '0'", "'2' * '3'", "substring(//a, 1)"] {
         let body = format!(r#"<xsl:value-of select="{expr}"/>"#);
         let e = run_version("3.0", &body).unwrap_err();
         assert_eq!(e.code(), ErrorCode::Xpty0004, "{expr}");

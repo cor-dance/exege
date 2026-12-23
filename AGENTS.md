@@ -93,6 +93,7 @@ Default: `std`, `xml`, `xslt`.
 | `std` | Enables `exi/std`, standard library conveniences, and `math:*` |
 | `xml` | Enables `exi/xml` for `fn:parse-xml` |
 | `xslt` | Enables the XSLT 4.0 compiler and transformer (`src/xslt/`) |
+| `html` | `fn:parse-html` and `fn:html-doc`; `html5ever` finds parse errors |
 | `xquery` | Enables XQuery 3.1 with XPath 4.0 expressions (`src/xquery/`) |
 | `cli` | The `exege` command (`src/cli/`), with every feature above |
 
@@ -113,6 +114,13 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 The W3C catalogs are not in the repo. README.md says how to fetch and
 run them. They count failures, so compare totals with the last run.
+
+`src/xpath/eval/library/` holds the F&O functions as `table.rs`, one row
+each with the signature the spec gives, and one file per group.
+`tools/unicode_tables.py UCD-DIR graphemes` writes `graphemes/tables.rs`.
+`StaticContext::xpath31` marks what 4.0 changed. A sandboxed
+`DynamicContext` has no resolvers: untrusted modules and stylesheets run
+in one.
 
 Feature-gated items can't be doc links from code that is always built.
 Check `cargo doc` with features off when you add feature-gated items.

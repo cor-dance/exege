@@ -18,6 +18,7 @@ include = [
 crate-type = ["rlib"]
 
 [dependencies]
+html5ever = { version = "0.40", optional = true }
 unicode-normalization = { version = "0.1.26", default-features = false }
 exi = { version = "0.3.0", default-features = false, features = ["dom"] }
 
@@ -30,12 +31,15 @@ std = ["exi/std"]
 xml = ["exi/xml"]
 xslt = []
 xquery = []
+# fn:parse-html and fn:html-doc.
+html = ["xml", "exi/html5ever", "dep:html5ever"]
 # The exege command, which reads XML and EXI and runs all three languages.
 cli = [
     "std",
     "xml",
     "xslt",
     "xquery",
+    "html",
     "exi/bit-packed",
     "exi/compression",
     "exi/header-options",

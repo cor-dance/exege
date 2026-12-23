@@ -33,11 +33,11 @@ pub(super) fn map_call<'g>(
 ) -> Option<Result<Sequence>> {
     Some(match (local, vals) {
         ("entry", [k, v]) => single_atomic(k, ctx).map(|key| {
-            let mut map = XdmMap::new();
+            let mut map = new_map(ctx);
             map.insert(key, v.clone());
             Sequence::from(Item::from(map))
         }),
-        ("merge", [maps] | [maps, _]) => merge(maps, vals.get(1)),
+        ("merge", [maps] | [maps, _]) => merge(maps, vals.get(1), ctx),
         ("find", [input, k]) => single_atomic(k, ctx).map(|key| {
             let mut found = Vec::new();
             find(input, &key, &mut found);
@@ -47,7 +47,11 @@ pub(super) fn map_call<'g>(
     })
 }
 
-fn merge(maps: &Sequence, options: Option<&Sequence>) -> Result<Sequence> {
+fn merge(
+    maps: &Sequence,
+    options: Option<&Sequence>,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Sequence> {
     let mut rule = "use-first".to_string();
     if let Some(opts) = options {
         if let Some(v) = single_map(opts)?.get(&Atomic::string("duplicates")) {
@@ -75,7 +79,7 @@ fn merge(maps: &Sequence, options: Option<&Sequence>) -> Result<Sequence> {
             format!("unknown duplicates option '{rule}'"),
         ));
     }
-    let mut out = XdmMap::new();
+    let mut out = new_map(ctx);
     for item in maps.iter() {
         let map = item.as_map().ok_or_else(|| {
             Error::new(ErrorCode::Xpty0004, "map:merge expects maps")
@@ -145,6 +149,12 @@ pub(super) fn array_call<'g>(
                 let members = single_array(a)?.members();
                 let size = members.len() as i64;
                 let start = integer(start, ctx)?;
+                if !ctx.static_ctx.xpath31 && (start < 1 || start > size + 1) {
+                    return Err(Error::new(
+                        ErrorCode::Foay0001,
+                        "array position out of bounds",
+                    ));
+                }
                 let len = match vals.get(2) {
                     Some(l) => integer(l, ctx)?,
                     None => size - start + 1,

@@ -4,7 +4,7 @@
 // `fn:match` and `fn:non-match` elements in input order. Inside a
 // match, each capturing group that took part is an `fn:group` element
 // with its number in `nr`, nested as the groups nest in the regex.
-// A regex that matches the empty string raises FORX0003.
+// In XPath 3.1 a regex that matches the empty string raises FORX0003.
 use exi::dom::Document;
 
 use super::*;
@@ -41,10 +41,29 @@ fn group(
     chars: &[char],
 ) -> Result<()> {
     let Some((a, b)) = spans[g] else { return Ok(()) };
+    // A repeated group can end up outside the group around it. It then
+    // goes in the next one out that holds it.
+    let holder = |n: usize, (from, to): (usize, usize)| {
+        let mut g = re.group_parent(n);
+        while g != 0 && !spans[g].is_some_and(|(a, b)| a <= from && to <= b) {
+            g = re.group_parent(g);
+        }
+        g
+    };
+    let mut inner: Vec<(usize, usize, usize)> = spans
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter_map(|(n, span)| {
+            let (from, to) = (*span)?;
+            (n != g && !re.group_ahead(n) && holder(n, (from, to)) == g)
+                .then_some((from, n, to))
+        })
+        .collect();
+    inner.sort_unstable();
     let mut pos = a;
-    for (n, span) in spans.iter().enumerate().skip(g + 1) {
-        let Some((ca, cb)) = *span else { continue };
-        if re.group_parent(n) != g || ca < pos || cb > b {
+    for (ca, n, cb) in inner {
+        if ca < pos || cb > b {
             continue;
         }
         text(doc, parent, &chars[pos..ca])?;
@@ -71,7 +90,7 @@ fn analyze(
         None => String::new(),
     };
     let re = Regex::compile_with(&pattern, &flags, ctx.static_ctx.xpath31)?;
-    if re.is_match("") {
+    if re.is_xpath31() && re.is_match("") {
         return Err(Error::new(
             ErrorCode::Forx0003,
             "regex in fn:analyze-string matches a zero-length string",
@@ -95,6 +114,21 @@ fn analyze(
         let el = doc.new_element((FN_NS, "match"))?;
         doc.append_child(root, el)?;
         group(&mut doc, el, &re, &spans, 0, &chars)?;
+        for (n, span) in spans.iter().enumerate().skip(1) {
+            let Some((a, b)) = *span else { continue };
+            if !re.group_ahead(n) {
+                continue;
+            }
+            let ahead = doc.new_element((FN_NS, "lookahead-group"))?;
+            doc.set_attribute(ahead, "nr", &n.to_string())?;
+            if let Some(name) = re.group_name(n) {
+                doc.set_attribute(ahead, "name", name)?;
+            }
+            let value: String = chars[a..b].iter().collect();
+            doc.set_attribute(ahead, "value", &value)?;
+            doc.set_attribute(ahead, "position", &(a + 1).to_string())?;
+            doc.append_child(el, ahead)?;
+        }
         cursor = end;
     }
     if cursor < chars.len() {

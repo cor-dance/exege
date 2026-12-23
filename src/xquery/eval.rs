@@ -21,16 +21,15 @@ use alloc::string::String;
 use exi::OwnedName;
 
 use super::ast::*;
+use super::flwor;
 use super::parser::error;
-use super::{build, flwor};
-use crate::xdm::{Atomic, Item, Sequence};
+use crate::xdm::{Atomic, Sequence};
+use crate::xpath::eval::build::{self, Host, joined, optional_atomic};
 use crate::xpath::eval::{
     Collated, equal_values, eval_expr, function_conversion,
     matches_sequence_type,
 };
-use crate::xpath::{
-    DynamicContext, Expr, HostFunctions, NameTest, SequenceType,
-};
+use crate::xpath::{DynamicContext, Expr, NameTest, SequenceType};
 use crate::{ErrorCode, Result};
 
 pub(super) const ERR_NS: &str = "http://www.w3.org/2005/xqt-errors";
@@ -45,8 +44,6 @@ pub(super) const CATCH_VARS: [&str; 7] = [
     "column-number",
     "additional",
 ];
-
-pub(super) type Host<'a, 'g> = Option<&'a dyn HostFunctions<'g>>;
 
 /// Applies the declared type of a binding.
 pub(super) fn check_type(
@@ -66,38 +63,7 @@ pub(super) fn check_type(
     ))
 }
 
-/// Atomizes a value that may hold one item.
-pub(super) fn optional_atomic(
-    seq: &Sequence,
-    ctx: &DynamicContext<'_, '_>,
-) -> Result<Option<Atomic>> {
-    let mut atoms = ctx.docs().atomize_sequence(seq, ctx.atomization())?;
-    if atoms.len() > 1 {
-        return Err(error(
-            ErrorCode::Xpty0004,
-            "expected at most one atomic value",
-        ));
-    }
-    Ok(atoms.pop())
-}
-
-/// The atomized items of `seq`, separated by spaces.
-pub(super) fn joined(
-    seq: &Sequence,
-    ctx: &DynamicContext<'_, '_>,
-) -> Result<String> {
-    let mut out = String::new();
-    let atoms = ctx.docs().atomize_sequence(seq, ctx.atomization())?;
-    for (i, atom) in atoms.iter().enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
-        out.push_str(&atom.to_xpath_string());
-    }
-    Ok(out)
-}
-
-pub(super) fn parts<'g>(
+pub(crate) fn parts<'g>(
     parts: &[Part],
     ctx: &DynamicContext<'_, 'g>,
     host: Host<'_, 'g>,
@@ -232,20 +198,4 @@ fn try_catch<'g>(
         inner.bind_var(OwnedName::new(ERR_NS, var), value);
     }
     eval_expr(handler, &inner, host)
-}
-
-/// Calls `f` on every item, with arrays replaced by their members.
-pub(super) fn flatten(
-    seq: &Sequence,
-    f: &mut dyn FnMut(&Item) -> Result<()>,
-) -> Result<()> {
-    for item in seq.iter() {
-        match item {
-            Item::Array(a) => {
-                a.members().iter().try_for_each(|m| flatten(m, f))?
-            }
-            item => f(item)?,
-        }
-    }
-    Ok(())
 }

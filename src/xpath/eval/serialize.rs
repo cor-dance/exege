@@ -22,16 +22,24 @@
 // | `json` | JSON; nodes are written with `json-node-output-method` |
 // | `adaptive` | XPath-like text for any item |
 //
+// | `csv` | Comma-separated values (4.0) |
+//
+// `canonical` follows Canonical XML 1.1 for the markup methods and
+// RFC 8785 for `json`. Newlines become the `line-ending` last of all.
+//
 // `omit-xml-declaration` defaults to true here, as F&O specifies.
-// `indent` indents element-only content by two spaces. An encoding
+// `indent` indents element-only content by the `indent-unit`, or two
+// spaces. An encoding
 // other than UTF-8 or UTF-16 writes characters beyond it as character
 // references (or `\u` escapes in JSON); the result is still a string.
 // `byte-order-mark`, `escape-uri-attributes`, `media-type`,
 // `undeclare-prefixes` is read and ignored.
 use super::*;
 use alloc::borrow::Cow;
+use alloc::collections::BTreeSet;
 
-const OUTPUT_NS: &str = "http://www.w3.org/2010/xslt-xquery-serialization";
+pub(super) const OUTPUT_NS: &str =
+    "http://www.w3.org/2010/xslt-xquery-serialization";
 const XHTML_NS: &str = "http://www.w3.org/1999/xhtml";
 
 /// True if `fn:{local}#{n}` is defined here.
@@ -49,6 +57,9 @@ pub(super) fn call(
             Some(p) => Params::from_arg(p, ctx)?,
             None => Params::default(),
         };
+        if !ctx.static_ctx.xpath31 {
+            params.needs_declaration()?;
+        }
         let text = serialize(&vals[0], &params, ctx)?;
         Ok(Sequence::from(Atomic::string(&text)))
     })
@@ -78,7 +89,7 @@ pub(crate) fn serialize_output(
             core::mem::take(&mut p.suppress),
             core::mem::take(&mut p.char_maps),
         );
-        p.apply_map(single_map(params)?)?;
+        p.apply_map(single_map(params)?, ctx)?;
         p.cdata.extend(cdata);
         p.suppress.extend(suppress);
         p.char_maps.extend(char_maps);
@@ -180,6 +191,7 @@ enum Method {
     Text,
     Json,
     Adaptive,
+    Csv,
 }
 
 type QName = (String, String);
@@ -203,6 +215,14 @@ struct Params {
     encoding: String,
     html_version: f64,
     include_content_type: bool,
+    canonical: bool,
+    escape_solidus: bool,
+    json_lines: bool,
+    indent_unit: String,
+    line_ending: Option<String>,
+    csv_separator: char,
+    csv_quote: char,
+    csv_header: bool,
 }
 
 impl Default for Params {
@@ -225,6 +245,14 @@ impl Default for Params {
             encoding: "UTF-8".into(),
             html_version: 5.0,
             include_content_type: true,
+            canonical: false,
+            escape_solidus: true,
+            json_lines: false,
+            indent_unit: "  ".into(),
+            line_ending: None,
+            csv_separator: ',',
+            csv_quote: '"',
+            csv_header: false,
         }
     }
 }
@@ -311,15 +339,26 @@ enum Kind {
     Method,
     Decimal,
     CharMap,
+    /// `indent-unit`: spaces or tabs.
+    Unit,
+    /// `line-ending`.
+    Ending,
+    /// One character other than a line end.
+    Char,
 }
 
 fn kind(name: &str) -> Option<Kind> {
     Some(match name {
         "allow-duplicate-names"
         | "byte-order-mark"
+        | "canonical"
+        | "csv-header"
+        | "escape-solidus"
         | "escape-uri-attributes"
         | "include-content-type"
         | "indent"
+        | "indent-attributes"
+        | "json-lines"
         | "omit-xml-declaration"
         | "undeclare-prefixes" => Kind::Bool,
         "standalone" => Kind::OptBool,
@@ -328,6 +367,9 @@ fn kind(name: &str) -> Option<Kind> {
         | "version" => Kind::Str,
         "cdata-section-elements" | "suppress-indentation" => Kind::Names,
         "method" | "json-node-output-method" => Kind::Method,
+        "indent-unit" => Kind::Unit,
+        "line-ending" => Kind::Ending,
+        "csv-separator" | "csv-quote-character" => Kind::Char,
         "html-version" => Kind::Decimal,
         "use-character-maps" => Kind::CharMap,
         _ => return None,
@@ -363,8 +405,23 @@ fn method(name: &str) -> Option<Method> {
         "text" => Method::Text,
         "json" => Method::Json,
         "adaptive" => Method::Adaptive,
+        "csv" => Method::Csv,
         _ => return None,
     })
+}
+
+/// The value of a parameter that allows few strings, with `\\t`,
+/// `\\n` and `\\r` read as the characters they stand for.
+fn special(k: Kind, s: &str) -> Option<String> {
+    let s = s.replace("\\t", "\t").replace("\\n", "\n").replace("\\r", "\r");
+    let valid = match k {
+        Kind::Unit => {
+            s.chars().all(|c| c == ' ') || s.chars().all(|c| c == '\t')
+        }
+        Kind::Ending => matches!(&*s, "\n" | "\r" | "\r\n"),
+        _ => s.chars().count() == 1 && !matches!(&*s, "\n" | "\r"),
+    };
+    valid.then_some(s)
 }
 
 fn yes_no(s: &str) -> Option<bool> {
@@ -431,7 +488,11 @@ impl Params {
         match arg.len() {
             0 => Ok(Params::default()),
             1 => match arg.first().unwrap() {
-                Item::Map(m) => Params::from_map(m),
+                Item::Map(m) => {
+                    let mut p = Params::default();
+                    p.apply_map(m, ctx)?;
+                    Ok(p)
+                }
                 Item::Node(Node::Dom { doc, id }) => {
                     Params::from_element(&ctx.view(*doc)?, *id)
                 }
@@ -441,26 +502,66 @@ impl Params {
         }
     }
 
-    fn from_map(map: &XdmMap) -> Result<Self> {
-        let mut p = Params::default();
-        p.apply_map(map)?;
-        Ok(p)
-    }
-    fn apply_map(&mut self, map: &XdmMap) -> Result<()> {
+    fn apply_map(
+        &mut self,
+        map: &XdmMap,
+        ctx: &DynamicContext<'_, '_>,
+    ) -> Result<()> {
         for (key, value) in map.entries() {
             let (Atomic::String(name) | Atomic::DerivedString(name, _)) = key
             else {
+                // A parameter of an implementation has a namespace.
+                if let Atomic::QName(q) = key {
+                    if q.as_name().uri().is_empty() && !ctx.static_ctx.xpath31
+                    {
+                        return Err(type_error(q.as_name().local_name()));
+                    }
+                }
                 continue;
             };
             let Some(k) = kind(name) else { continue };
-            let val = map_value(name, k, value)?;
+            let strings = match k {
+                Kind::CharMap if !ctx.static_ctx.xpath31 => {
+                    let ty = library::map_of_strings();
+                    Some(function_conversion(value, Some(&ty), ctx)?)
+                }
+                _ => None,
+            };
+            let val = map_value(name, k, strings.as_ref().unwrap_or(value))?;
             self.apply(name, val);
         }
-        Ok(())
+        self.csv_characters()
     }
 
     fn from_element(view: &TreeView<'_, '_>, id: NodeId) -> Result<Self> {
         Self::from_element_over(Params::default(), view, id)
+    }
+
+    fn csv_characters(&self) -> Result<()> {
+        if self.csv_separator == self.csv_quote {
+            return Err(sepm(
+                ErrorCode::Sepm0016,
+                "the CSV separator and quote are the same",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Rejects parameters that contradict an omitted XML declaration
+    /// (Serialization 4.0 §5.1.9).
+    fn needs_declaration(&self) -> Result<()> {
+        if matches!(self.method, Method::Xml | Method::Xhtml)
+            && !self.canonical
+            && self.omit_declaration
+            && (self.standalone.is_some()
+                || (self.version != "1.0" && self.doctype_system.is_some()))
+        {
+            return Err(sepm(
+                ErrorCode::Sepm0009,
+                "the parameters need an XML declaration",
+            ));
+        }
+        Ok(())
     }
 
     /// Rejects parameters that contradict each other or the result
@@ -474,16 +575,8 @@ impl Params {
         if !matches!(self.method, Method::Xml | Method::Xhtml) {
             return Ok(());
         }
+        self.needs_declaration()?;
         let doctype = self.doctype_system.is_some();
-        if self.omit_declaration
-            && (self.standalone.is_some()
-                || (self.version != "1.0" && doctype))
-        {
-            return Err(sepm(
-                ErrorCode::Sepm0009,
-                "the parameters need an XML declaration",
-            ));
-        }
         if !doctype && self.standalone.is_none() {
             return Ok(());
         }
@@ -579,6 +672,7 @@ impl Params {
             };
             p.apply(&q.1, val);
         }
+        p.csv_characters()?;
         Ok(p)
     }
 
@@ -595,6 +689,18 @@ impl Params {
             }
             ("include-content-type", Val::Bool(Some(b))) => {
                 self.include_content_type = b
+            }
+            ("canonical", Val::Bool(Some(b))) => self.canonical = b,
+            ("escape-solidus", Val::Bool(Some(b))) => self.escape_solidus = b,
+            ("json-lines", Val::Bool(Some(b))) => self.json_lines = b,
+            ("csv-header", Val::Bool(Some(b))) => self.csv_header = b,
+            ("indent-unit", Val::Str(Some(s))) => self.indent_unit = s,
+            ("line-ending", Val::Str(s)) => self.line_ending = s,
+            ("csv-separator", Val::Str(Some(s))) => {
+                self.csv_separator = s.chars().next().unwrap_or(',');
+            }
+            ("csv-quote-character", Val::Str(Some(s))) => {
+                self.csv_quote = s.chars().next().unwrap_or('"');
             }
             ("standalone", Val::Bool(b)) => self.standalone = b,
             ("item-separator", Val::Str(s)) => self.item_separator = s,
@@ -657,6 +763,13 @@ fn map_value(name: &str, k: Kind, value: &Sequence) -> Result<Val> {
             Some(_) => return Err(wrong()),
         }),
         Kind::Str => Val::Str(single()?.map(text).transpose()?),
+        Kind::Unit | Kind::Ending | Kind::Char => {
+            let s = single()?.map(text).transpose()?;
+            let bad = || {
+                sepm(ErrorCode::Sepm0016, &format!("invalid value for {name}"))
+            };
+            Val::Str(s.map(|s| special(k, &s).ok_or_else(bad)).transpose()?)
+        }
         Kind::Names => Val::Names(
             value
                 .iter()
@@ -751,6 +864,9 @@ fn text_value(
             other => Some(yes_no(other)?),
         }),
         Kind::Str => Val::Str(Some(v.to_string())),
+        Kind::Unit | Kind::Ending | Kind::Char => {
+            Val::Str(Some(special(k, v)?))
+        }
         Kind::Method => Val::Method(method(v)?),
         Kind::Decimal => Val::Num(v.trim().parse().ok()?),
         Kind::Names => {
@@ -819,8 +935,57 @@ fn serialize(
     p: &Params,
     ctx: &DynamicContext<'_, '_>,
 ) -> Result<String> {
-    let mut w = Writer { p, ctx, out: String::new(), doctype_done: false };
+    let canonical;
+    let p = if p.canonical {
+        // Only these parameters count (§5.1.1, §9.3.1).
+        canonical = Params {
+            method: match p.method {
+                Method::Xhtml => Method::Xml,
+                m => m,
+            },
+            normalization: p.normalization.clone(),
+            json_nodes: p.json_nodes,
+            json_lines: p.json_lines,
+            canonical: true,
+            csv_separator: p.csv_separator,
+            csv_quote: p.csv_quote,
+            csv_header: p.csv_header,
+            line_ending: p.line_ending.clone().filter(|_| {
+                !matches!(p.method, Method::Xml | Method::Xhtml | Method::Json)
+            }),
+            ..Params::default()
+        };
+        &canonical
+    } else {
+        p
+    };
+    let mut w = Writer {
+        p,
+        ctx,
+        out: String::new(),
+        doctype_done: false,
+        error: None,
+    };
     match p.method {
+        Method::Csv => w.csv(seq)?,
+        Method::Json if p.json_lines => {
+            // An item takes one line.
+            let one = Params { indent: false, ..p.clone() };
+            for (i, item) in seq.iter().enumerate() {
+                let mut line = Writer {
+                    p: &one,
+                    ctx,
+                    out: String::new(),
+                    doctype_done: true,
+                    error: None,
+                };
+                line.json(item, 0)?;
+                if i > 0 {
+                    w.out.push('\n');
+                }
+                w.out.push_str(&line.out);
+            }
+        }
         Method::Json => {
             let mut items = seq.iter();
             match (items.next(), items.next()) {
@@ -829,6 +994,7 @@ fn serialize(
                 _ => return Err(sere0023()),
             }
         }
+        Method::Xml if p.canonical => w.canonical(seq)?,
         Method::Adaptive => {
             let sep = p.item_separator.as_deref().unwrap_or("\n");
             for (i, item) in seq.iter().enumerate() {
@@ -859,7 +1025,46 @@ fn serialize(
             w.markup_sequence(seq)?;
         }
     }
-    Ok(w.out)
+    if let Some(e) = w.error {
+        return Err(e);
+    }
+    Ok(match &p.line_ending {
+        Some(end) if end != "\n" => w.out.replace('\n', end),
+        _ => w.out,
+    })
+}
+
+/// A number as ECMAScript writes it, which RFC 8785 asks for.
+fn canonical_number(v: f64) -> String {
+    if v == 0.0 {
+        return "0".into();
+    }
+    let mut text = format!("{:e}", v.abs());
+    // Of two equally short and close numbers, take the even one.
+    let places = text.find('e').unwrap_or(0).saturating_sub(2);
+    let even = format!("{:.places$e}", v.abs());
+    if even.parse() == Ok(v.abs()) {
+        text = even;
+    }
+    let (digits, exp) = text.split_once('e').unwrap_or((&text, "0"));
+    let digits = digits.replace('.', "");
+    let point = exp.parse::<i32>().unwrap_or(0) + 1;
+    let len = digits.len() as i32;
+    let zeros = |n: i32| "0".repeat(n as usize);
+    let number = match point {
+        p if len <= p && p <= 21 => format!("{digits}{}", zeros(p - len)),
+        p if 0 < p && p <= 21 => {
+            let (whole, rest) = digits.split_at(p as usize);
+            format!("{whole}.{rest}")
+        }
+        p if -6 < p && p <= 0 => format!("0.{}{digits}", zeros(-p)),
+        p => {
+            let (first, rest) = digits.split_at(1);
+            let dot = if rest.is_empty() { "" } else { "." };
+            format!("{first}{dot}{rest}e{:+}", p - 1)
+        }
+    };
+    if v < 0.0 { format!("-{number}") } else { number }
 }
 
 fn sere0023() -> Error {
@@ -874,6 +1079,8 @@ struct Writer<'p, 'c, 'd, 'g> {
     ctx: &'c DynamicContext<'d, 'g>,
     out: String,
     doctype_done: bool,
+    /// The first character that cannot be written.
+    error: Option<Error>,
 }
 
 /// In-scope namespace bindings: prefix (empty for the default) and URI.
@@ -901,8 +1108,24 @@ impl Writer<'_, '_, '_, '_> {
             '>' if !attr => self.out.push_str("&gt;"),
             '"' if attr => self.out.push_str("&quot;"),
             '\r' => self.out.push_str("&#xD;"),
+            c if self.p.canonical => match c {
+                '\n' if attr => self.out.push_str("&#xA;"),
+                '\t' if attr => self.out.push_str("&#x9;"),
+                c => self.out.push(c),
+            },
             '\n' if attr => self.out.push_str("&#xA;"),
             '\t' if attr => self.out.push_str("&#x9;"),
+            '\u{1}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' => {
+                if self.p.method != Method::Html && self.p.version == "1.0" {
+                    self.error.get_or_insert_with(|| {
+                        Error::new(
+                            ErrorCode::Sere0006,
+                            format!("XML 1.0 has no character {}", c as u32),
+                        )
+                    });
+                }
+                self.out.push_str(&format!("&#x{:X};", c as u32));
+            }
             // Line ends of XML 1.1, and controls a reader would lose.
             '\u{7f}'..='\u{9f}' | '\u{2028}' => {
                 self.out.push_str(&format!("&#x{:X};", c as u32));
@@ -924,8 +1147,112 @@ impl Writer<'_, '_, '_, '_> {
     fn newline(&mut self, depth: usize) {
         self.out.push('\n');
         for _ in 0..depth {
-            self.out.push_str("  ");
+            self.out.push_str(&self.p.indent_unit);
         }
+    }
+
+    /// Canonical XML 1.1, with comments.
+    fn canonical(&mut self, seq: &Sequence) -> Result<()> {
+        let bad = |why| Error::new(ErrorCode::Sere0024, why);
+        let mut roots = 0;
+        for item in seq.iter() {
+            let Item::Node(Node::Dom { doc, id }) = item else {
+                return Err(bad("canonical XML needs a document"));
+            };
+            let view = self.ctx.view(*doc)?;
+            let nodes = match view.kind(*id) {
+                Some(XdmNodeKind::Document) => view.children(*id),
+                _ => vec![*id],
+            };
+            for n in nodes {
+                if !self.out.is_empty() {
+                    self.out.push('\n');
+                }
+                match view.kind(n) {
+                    Some(XdmNodeKind::Element) => roots += 1,
+                    Some(
+                        XdmNodeKind::Comment
+                        | XdmNodeKind::ProcessingInstruction,
+                    ) => {}
+                    _ => return Err(bad("text outside of an element")),
+                }
+                self.node(&view, n, &Vec::new(), 0, false)?;
+            }
+        }
+        if roots != 1 {
+            return Err(bad("canonical XML needs one document element"));
+        }
+        Ok(())
+    }
+
+    /// The CSV method (Serialization 4.0 §10).
+    fn csv(&mut self, seq: &Sequence) -> Result<()> {
+        let bad = || {
+            Error::new(ErrorCode::Sere0025, "CSV output needs rows of values")
+        };
+        let seq: Sequence = seq.iter().flat_map(jvalues).collect();
+        let rows = match seq.first() {
+            Some(Item::Map(m)) if seq.len() == 1 => {
+                let field = |name| {
+                    m.get(&Atomic::string(name)).cloned().unwrap_or_default()
+                };
+                if self.p.csv_header {
+                    let columns = field("columns");
+                    if !columns.is_empty() {
+                        self.csv_row(&columns)?;
+                    }
+                }
+                field("rows")
+            }
+            _ => seq,
+        };
+        for row in rows.iter().flat_map(jvalues) {
+            let Item::Array(row) = &row else { return Err(bad()) };
+            let mut cells = Sequence::empty();
+            for m in row.members() {
+                cells = cells.concat(m.clone());
+            }
+            self.csv_row(&cells)?;
+        }
+        Ok(())
+    }
+
+    fn csv_row(&mut self, cells: &Sequence) -> Result<()> {
+        let bad =
+            |_| Error::new(ErrorCode::Sere0025, "a CSV field needs a value");
+        let (separator, quote) = (self.p.csv_separator, self.p.csv_quote);
+        let cells = self
+            .ctx
+            .docs
+            .atomize_sequence(cells, self.ctx.atomization)
+            .map_err(bad)?;
+        for (i, cell) in cells.iter().enumerate() {
+            if i > 0 {
+                self.out.push(separator);
+            }
+            let mut text = String::new();
+            for c in self.normalized(&cell.to_xpath_string()).chars() {
+                match self.p.char_maps.iter().find(|(d, _)| *d == c) {
+                    Some((_, to)) => text.push_str(to),
+                    None => text.push(c),
+                }
+            }
+            let special = [separator, quote, '\n', '\r'];
+            if text.contains(special) {
+                let doubled = format!("{quote}{quote}");
+                let text = text
+                    .replace(quote, &doubled)
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n");
+                self.out.push(quote);
+                self.out.push_str(&text);
+                self.out.push(quote);
+            } else {
+                self.out.push_str(&text);
+            }
+        }
+        self.out.push('\n');
+        Ok(())
     }
 
     /// Sequence normalization (Serialization 3.1 §2), then markup.
@@ -939,6 +1266,9 @@ impl Writer<'_, '_, '_, '_> {
                             flatten(i, out);
                         }
                     }
+                }
+                Item::JNode(j) => {
+                    j.value().iter().for_each(|i| flatten(i, out));
                 }
                 other => out.push(other.clone()),
             }
@@ -1147,13 +1477,34 @@ impl Writer<'_, '_, '_, '_> {
             bind(&mut scope, &mut decls, p, ns.uri());
         }
         bind(&mut scope, &mut decls, &prefix, uri);
-        let attrs = view.attributes(id);
+        let mut attrs = view.attributes(id);
+        if self.p.canonical {
+            attrs.sort_by_key(|a| {
+                view.node_name(*a)
+                    .map(|n| (n.uri().to_string(), n.local_name().to_string()))
+            });
+        }
         for &a in &attrs {
             let an = view.node_name(a).unwrap();
             if let Some(p) =
                 an.prefix().filter(|p| !p.is_empty() && *p != "xml")
             {
                 bind(&mut scope, &mut decls, p, an.uri());
+            }
+        }
+        if self.p.canonical {
+            decls.sort();
+            let relative = |u: &str| {
+                !u.is_empty()
+                    && !u.split_once(':').is_some_and(|(s, _)| {
+                        s.starts_with(|c: char| c.is_ascii_alphabetic())
+                    })
+            };
+            if decls.iter().any(|(_, u)| relative(u)) {
+                return Err(Error::new(
+                    ErrorCode::Sere0024,
+                    "a namespace URI is relative",
+                ));
             }
         }
         self.out.push('<');
@@ -1190,6 +1541,11 @@ impl Writer<'_, '_, '_, '_> {
                     self.out.push_str(" />");
                 }
                 Method::Xhtml => {
+                    self.out.push_str("></");
+                    self.out.push_str(&qname);
+                    self.out.push('>');
+                }
+                _ if self.p.canonical => {
                     self.out.push_str("></");
                     self.out.push_str(&qname);
                     self.out.push('>');
@@ -1259,6 +1615,7 @@ impl Writer<'_, '_, '_, '_> {
             ctx: self.ctx,
             out: String::new(),
             doctype_done: true,
+            error: None,
         };
         match node {
             Node::Dom { doc, id } => {
@@ -1303,6 +1660,7 @@ impl Writer<'_, '_, '_, '_> {
     fn json_string(&mut self, s: &str) {
         self.out.push('"');
         let s = &*self.normalized(s);
+        let canonical = self.p.canonical;
         for c in s.chars() {
             if let Some((_, to)) =
                 self.p.char_maps.iter().find(|(d, _)| *d == c)
@@ -1313,12 +1671,18 @@ impl Writer<'_, '_, '_, '_> {
             match c {
                 '"' => self.out.push_str("\\\""),
                 '\\' => self.out.push_str("\\\\"),
-                '/' => self.out.push_str("\\/"),
+                '/' if self.p.escape_solidus && !canonical => {
+                    self.out.push_str("\\/");
+                }
                 '\n' => self.out.push_str("\\n"),
                 '\r' => self.out.push_str("\\r"),
                 '\t' => self.out.push_str("\\t"),
                 '\u{8}' => self.out.push_str("\\b"),
                 '\u{c}' => self.out.push_str("\\f"),
+                c if canonical && c as u32 >= 0x20 => self.out.push(c),
+                c if canonical => {
+                    self.out.push_str(&format!("\\u{:04x}", c as u32));
+                }
                 c if (c as u32) < 0x20
                     || (0x7F..=0x9F).contains(&(c as u32))
                     || (c as u32) > self.p.max_char() =>
@@ -1351,16 +1715,27 @@ impl Writer<'_, '_, '_, '_> {
         match item {
             Item::Map(m) => {
                 self.out.push('{');
-                let mut keys: Vec<String> = Vec::new();
-                for (i, (k, v)) in m.entries().iter().enumerate() {
+                let mut keys: BTreeSet<String> = BTreeSet::new();
+                let mut entries: Vec<_> = m
+                    .entries()
+                    .iter()
+                    // A record leaves out fields without a value.
+                    .filter(|(_, v)| m.label().is_none() || !v.is_empty())
+                    .collect();
+                if self.p.canonical {
+                    entries.sort_by_cached_key(|(k, _)| {
+                        let k = k.to_xpath_string();
+                        k.encode_utf16().collect::<Vec<_>>()
+                    });
+                }
+                for (i, (k, v)) in entries.into_iter().enumerate() {
                     let key = k.to_xpath_string();
-                    if !self.p.allow_duplicates && keys.contains(&key) {
+                    if !self.p.allow_duplicates && !keys.insert(key.clone()) {
                         return Err(Error::new(
                             ErrorCode::Sere0022,
                             format!("duplicate JSON key {key:?}"),
                         ));
                     }
-                    keys.push(key.clone());
                     if i > 0 {
                         self.out.push(',');
                     }
@@ -1399,11 +1774,35 @@ impl Writer<'_, '_, '_, '_> {
                 Atomic::Boolean(b) => {
                     self.out.push_str(if *b { "true" } else { "false" })
                 }
+                a if a.atomic_type().is_numeric() && self.p.canonical => {
+                    let v = a.to_f64()?;
+                    if !v.is_finite() {
+                        return Err(Error::new(
+                            ErrorCode::Sere0020,
+                            "NaN or infinity in canonical JSON",
+                        ));
+                    }
+                    self.out.push_str(&canonical_number(v));
+                }
+                Atomic::QName(q)
+                    if q.as_name().is(FN_NS, "null")
+                        && !self.ctx.static_ctx.xpath31 =>
+                {
+                    self.out.push_str("null");
+                }
                 Atomic::Integer(_) | Atomic::Decimal(_) => {
                     self.out.push_str(&a.to_xpath_string())
                 }
                 Atomic::Double(_) | Atomic::Float(_) => {
                     let v = a.to_f64()?;
+                    if !v.is_finite() && !self.ctx.static_ctx.xpath31 {
+                        self.out.push_str(match v {
+                            v if v.is_nan() => "null",
+                            v if v > 0.0 => "1e9999",
+                            _ => "-1e9999",
+                        });
+                        return Ok(());
+                    }
                     if !v.is_finite() {
                         return Err(Error::new(
                             ErrorCode::Sere0020,
@@ -1428,6 +1827,7 @@ impl Writer<'_, '_, '_, '_> {
                 let text = self.node_markup(n, self.p.json_nodes)?;
                 self.json_string(&text);
             }
+            Item::JNode(n) => self.json_seq(n.value(), depth)?,
             Item::Function(_) => {
                 return Err(Error::new(
                     ErrorCode::Sere0021,
@@ -1504,7 +1904,11 @@ impl Writer<'_, '_, '_, '_> {
                 }
             },
             Item::Map(m) => {
-                self.out.push_str("map{");
+                self.out.push_str(if self.ctx.static_ctx.xpath31 {
+                    "map{"
+                } else {
+                    "{"
+                });
                 for (i, (k, v)) in m.entries().iter().enumerate() {
                     if i > 0 {
                         self.out.push(',');
@@ -1524,6 +1928,18 @@ impl Writer<'_, '_, '_, '_> {
                     self.adaptive_seq(m)?;
                 }
                 self.out.push(']');
+            }
+            Item::JNode(n) => {
+                match n.key() {
+                    Some(key) => {
+                        self.out.push_str("jnode(");
+                        self.adaptive(&key.clone().into(), false)?;
+                        self.out.push(':');
+                    }
+                    None => self.out.push_str("jtree("),
+                }
+                self.adaptive_seq(n.value())?;
+                self.out.push(')');
             }
             Item::Function(f) => match f.name() {
                 Some(n) => {

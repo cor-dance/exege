@@ -1439,7 +1439,8 @@ impl Atomic {
     ///
     /// Strings, `xs:untypedAtomic`, and `xs:anyURI` share a value
     /// space. Numeric types compare numerically with `NaN == NaN` and
-    /// `-0.0 == 0.0`.
+    /// `-0.0 == 0.0`. The two binary types share a value space too, as
+    /// in XPath 4.0; the maps of XPath 3.1 keep them apart.
     ///
     /// ```
     /// use exege::xdm::Atomic;
@@ -1517,8 +1518,10 @@ impl Atomic {
                     && a.tz_minutes.is_some() == b.tz_minutes.is_some()
                     && datetime_to_utc_nanos(a) == datetime_to_utc_nanos(b)
             }
-            (Atomic::Base64Binary(a), Atomic::Base64Binary(b)) => a == b,
-            (Atomic::HexBinary(a), Atomic::HexBinary(b)) => a == b,
+            (
+                Atomic::Base64Binary(a) | Atomic::HexBinary(a),
+                Atomic::Base64Binary(b) | Atomic::HexBinary(b),
+            ) => a == b,
             (Atomic::QName(a), Atomic::QName(b)) => {
                 a.as_name().is(b.as_name().uri(), b.as_name().local_name())
             }
@@ -1871,7 +1874,7 @@ fn is_leap_year(year: i64) -> bool {
     (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
-fn days_in_month(year: i64, month: u8) -> u8 {
+pub(crate) fn days_in_month(year: i64, month: u8) -> u8 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,

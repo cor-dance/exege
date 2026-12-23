@@ -56,7 +56,7 @@ pub use atomic::{
     f64_to_exi_float, parse_date_time,
 };
 pub use item::{
-    DocId, Item, NamespaceNode, Node, Sequence, SequenceIter, XdmArray,
+    DocId, Item, JNode, NamespaceNode, Node, Sequence, SequenceIter, XdmArray,
     XdmFunction, XdmMap,
 };
 #[cfg(feature = "xslt")]

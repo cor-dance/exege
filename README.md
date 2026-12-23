@@ -12,7 +12,10 @@ XSLT 4.0 drafts, built on [`exi`](https://github.com/arcriley/exi).
   documents) that handles unmerged text nodes and offers both default
   untyped atomization (with a zero-parse `fast_f64` fast path) and
   opt-in typed mode.
-- **XPath 4.0 (`xpath`)**: Lexer (with nested comments, NCName hyphens,
+- **XPath 4.0 (`xpath`)**: The whole language and function library,
+  except schema types (see [XPath 4.0 tests](#xpath-40-tests)). JNodes,
+  records, `fn:update`, Invisible XML, DTD validation, and
+  `parse_xpath31` for the rules of 3.1. Lexer (with nested comments, NCName hyphens,
   and `Q{uri}local`), AST for all 13 axes, recursive-descent parser,
   maps, arrays, `?` lookup, inline functions and closures, named
   function references (`name#arity`), partial function application,
@@ -91,6 +94,7 @@ Default features: `std`, `xslt`.
 | `std` | Enables `exi/std`, `DirResolver`, and standard library conveniences |
 | `xslt` | Enables the XSLT 4.0 compiler and transformer (`src/xslt/`) |
 | `xquery` | Enables the XQuery compiler and evaluator (`src/xquery/`) |
+| `html` | `fn:parse-html` and `fn:html-doc`, through html5ever |
 | `cli` | The `exege` command, with all of the above |
 
 ## Command line
@@ -191,6 +195,30 @@ runner lists them by reason. Two cases that change a large map once per
 key count as failures without being run, because each change copies the
 map.
 
+## XPath 4.0 tests
+
+`tests/w3c_xpath.rs` also runs the QT4CG catalogue, with
+
+```sh
+git clone --depth 1 https://github.com/qt4cg/qt4tests target/qt4/tests
+W3C_TESTS=target/qt4/tests W3C_XPATH_VERSION=4.0 \
+  cargo test --release --all-features --test w3c_xpath -- --ignored --nocapture
+```
+
+Set `W3C_SHARD` to `0/8` up to `7/8` to run it in parts.
+
+At revision `9758615`, 32,370 cases pass and 31 fail. The runner skips
+cases for XQuery only, for schema types, for XML 1.1 and for the EXPath
+file and binary modules. What fails:
+
+| Cases | Reason |
+|---|---|
+| 9 | Ranges of 10^8 items and more: sequences are not lazy, and have a limit |
+| 1 | `map-to-element` with an `xml:` element name, which `exi` refuses |
+| 12 | The case has character references that only XQuery expands, extra white space in the expected XML, or a missing file |
+| 7 | The case expects something else than the current drafts or HTML say |
+| 2 | The runner lacks an external entity, or the case wants an XSLT 2.0 processor |
+
 ## XSLT 4.0 tests
 
 The opt-in runner reads the QT4CG XSLT 4.0 catalog, including earlier
@@ -214,7 +242,7 @@ compatibility with this subset and depend on the catalog revision.
 
 ## Status
 
-Early development. XDM 4.0, XPath 4.0 core, XSLT 4.0 core and XQuery
+Early development. XDM 4.0, XPath 4.0, XSLT 4.0 core and XQuery
 3.1 are in place with doctests and integration tests. The syntax that
 XQuery 4.0 adds outside XPath is next on the roadmap.
 

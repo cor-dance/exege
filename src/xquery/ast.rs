@@ -16,21 +16,14 @@
 //! namespaces in scope.
 
 use alloc::boxed::Box;
-use alloc::rc::Rc;
 use alloc::vec::Vec;
 
 use exi::OwnedName;
 
-use crate::xpath::{Expr, NameTest, SequenceType, StaticContext};
-
-/// Namespace bindings as prefix (empty for the default) and URI.
-///
-/// ```
-/// use exege::xquery::Query;
-/// let q = "<a xmlns='urn:a' xmlns:b='urn:b'/>";
-/// assert!(Query::compile(q).is_ok());
-/// ```
-pub type Bindings = Vec<(Box<str>, Box<str>)>;
+pub use crate::xpath::eval::build::types::{
+    Bindings, Constructor, ConstructorName, NodeConstructor, Scope,
+};
+use crate::xpath::{Expr, NameTest, SequenceType};
 
 /// An expression that only XQuery has.
 ///
@@ -225,86 +218,4 @@ pub struct DirElement {
     pub attributes: Vec<(OwnedName, Vec<Part>)>,
     pub content: Vec<DirContent>,
     pub scope: Scope,
-}
-
-/// Any other node constructor.
-///
-/// ```
-/// use exege::xquery::Query;
-/// let q = "element {'a'} { attribute b { 1 }, text { 'c' } }";
-/// assert!(Query::compile(q).is_ok());
-/// ```
-#[derive(Clone, Debug, PartialEq)]
-pub struct NodeConstructor {
-    pub kind: Constructor,
-    /// `None` for the kinds without a name.
-    pub name: Option<ConstructorName>,
-    pub content: Option<Expr>,
-    pub scope: Scope,
-}
-
-/// What a [`NodeConstructor`] makes.
-///
-/// ```
-/// use exege::xquery::Query;
-/// let q = "(comment { 'a' }, processing-instruction b { 'c' })";
-/// assert!(Query::compile(q).is_ok());
-/// ```
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum Constructor {
-    Document,
-    Element,
-    Attribute,
-    Text,
-    Comment,
-    ProcessingInstruction,
-    Namespace,
-}
-
-/// A constructor's name: written out, or computed.
-///
-/// ```
-/// use exege::xquery::Query;
-/// let q = "(element a {}, element { 'a' } {})";
-/// assert!(Query::compile(q).is_ok());
-/// ```
-#[derive(Clone, Debug, PartialEq)]
-pub enum ConstructorName {
-    Fixed(OwnedName),
-    Computed(Expr),
-}
-
-/// What a constructor takes from its place in the query.
-///
-/// ```
-/// use exege::xquery::Query;
-/// let q = "declare copy-namespaces no-preserve, inherit; <a>{<b/>}</a>";
-/// assert!(Query::compile(q).is_ok());
-/// ```
-#[derive(Clone)]
-pub struct Scope {
-    pub(crate) statics: Rc<StaticContext>,
-    /// Namespaces declared by the enclosing direct constructors.
-    pub(crate) outer: Rc<Bindings>,
-    pub(crate) preserve: bool,
-    pub(crate) inherit: bool,
-}
-
-impl PartialEq for Scope {
-    fn eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.statics, &other.statics)
-            && self.outer == other.outer
-            && self.preserve == other.preserve
-            && self.inherit == other.inherit
-    }
-}
-
-impl core::fmt::Debug for Scope {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Scope")
-            .field("outer", &self.outer)
-            .field("preserve", &self.preserve)
-            .field("inherit", &self.inherit)
-            .finish()
-    }
 }

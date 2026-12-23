@@ -21,13 +21,13 @@ use alloc::vec::Vec;
 
 use crate::xdm::{Atomic, DecimalValue, Integer};
 use crate::xpath::ast::{
-    Axis, BinaryOp, Expr, ForEachKind, ItemType, LookupKey, NameTest,
-    NodeTest, Occurrence, QNameRef, RecordField, SequenceType, SingleType,
-    Step, UnaryOp,
+    Axis, BinaryOp, Expr, ForEachKind, ItemType, JKey, LookupKey, NameTest,
+    NodeKind, NodeTest, Occurrence, QNameRef, RecordField, SequenceType,
+    SingleType, Step, UnaryOp,
 };
 #[cfg(feature = "xslt")]
 use crate::xpath::ast::{ItemPattern, SequencePattern};
-use crate::xpath::lexer::{Lexer, Token, TokenKind, tokenize};
+use crate::xpath::lexer::{Lexer, Token, TokenKind};
 use crate::{Error, ErrorCode, Result};
 
 /// Parses an XPath 4.0 expression string into an [`Expr`].
@@ -40,10 +40,42 @@ use crate::{Error, ErrorCode, Result};
 /// assert!(parse("1 +").is_err());
 /// ```
 pub fn parse(input: &str) -> Result<Expr> {
+    whole(Parser::new(input)?)
+}
+
+/// Parses an XPath 3.1 expression. Most of what XPath 4.0 added to the
+/// grammar is an error here.
+///
+/// For the 3.1 function library as well, evaluate it with
+/// [`StaticContext::set_xpath31_compatibility`].
+///
+/// ```
+/// use exege::xpath::{parse, parse_xpath31};
+/// assert!(parse("0xFF").is_ok());
+/// assert!(parse_xpath31("0xFF").is_err());
+/// assert!(parse_xpath31("map { 'a': 1 }?a").is_ok());
+/// ```
+///
+/// [`StaticContext::set_xpath31_compatibility`]:
+/// crate::xpath::StaticContext::set_xpath31_compatibility
+pub fn parse_xpath31(input: &str) -> Result<Expr> {
+    whole(Parser::with(input, |lex| lex.xpath31 = true)?)
+}
+
+/// Parses an expression in a stylesheet. XSLT 4.0 allows record types
+/// that can have more fields.
+#[cfg(feature = "xslt")]
+pub(crate) fn parse_xslt(input: &str) -> Result<Expr> {
     let mut p = Parser::new(input)?;
+    p.open_records = true;
+    whole(p)
+}
+
+fn whole(mut p: Parser<'_>) -> Result<Expr> {
     if p.is_eof() {
         return Err(Error::new(ErrorCode::Xpst0003, "empty XPath expression"));
     }
+    let bindings = p.parse_namespaces()?;
     let expr = p.parse_expr()?;
     if !p.is_eof() {
         return Err(Error::new(
@@ -51,12 +83,59 @@ pub fn parse(input: &str) -> Result<Expr> {
             format!("unexpected token {:?}", p.peek_kind()),
         ));
     }
-    Ok(expr)
+    Ok(if bindings.is_empty() {
+        expr
+    } else {
+        Expr::Namespaces { bindings: Rc::new(bindings), body: Box::new(expr) }
+    })
 }
 
-#[cfg(feature = "xslt")]
+/// The parameters and result type of a built-in function, written like
+/// `(value as xs:string?, n as xs:integer := 0) as xs:string`.
+pub(crate) fn signature(input: &str) -> Result<Signature> {
+    let mut p = Parser::new(input)?;
+    p.expect(&TokenKind::LParen, "'('")?;
+    let mut params = Vec::new();
+    if !p.eat(&TokenKind::RParen) {
+        loop {
+            let Some(TokenKind::Name(name)) = p.bump().map(|t| t.kind) else {
+                return Err(p.err("expected a parameter name"));
+            };
+            let ty = p.parse_declared()?.unwrap_or(ANY);
+            let default = if p.eat(&TokenKind::ColonEq) {
+                Some(p.parse_expr_single()?)
+            } else {
+                None
+            };
+            params.push(Param { name, ty, default });
+            if !p.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        p.expect(&TokenKind::RParen, "')'")?;
+    }
+    let ret = p.parse_declared()?.unwrap_or(ANY);
+    Ok(Signature { params, ret })
+}
+
+/// One parameter of a [`Signature`].
+#[derive(Clone, Debug)]
+pub(crate) struct Param {
+    pub(crate) name: Box<str>,
+    pub(crate) ty: SequenceType,
+    pub(crate) default: Option<Expr>,
+}
+
+/// What [`signature`] reads.
+#[derive(Clone, Debug)]
+pub(crate) struct Signature {
+    pub(crate) params: Vec<Param>,
+    pub(crate) ret: SequenceType,
+}
+
 pub(crate) fn sequence_type(input: &str) -> Result<SequenceType> {
     let mut parser = Parser::new(input)?;
+    parser.open_records = true;
     let ty = parser.parse_sequence_type()?;
     if !parser.is_eof() {
         return Err(Error::new(
@@ -132,15 +211,28 @@ pub(crate) struct Parser<'a> {
     pub(crate) pos: usize,
     /// An error from lexing ahead, reported once it is reached.
     pub(crate) lex_err: Option<Error>,
+    /// Allows `record(a, *)`, which only XSLT 4.0 has.
+    pub(crate) open_records: bool,
     #[cfg(feature = "xquery")]
     pub(crate) xq: Option<Box<crate::xquery::parser::State>>,
 }
 
 impl<'a> Parser<'a> {
     fn new(input: &'a str) -> Result<Self> {
+        Self::with(input, |_| {})
+    }
+
+    fn with(input: &'a str, set: impl Fn(&mut Lexer<'a>)) -> Result<Self> {
+        let mut lex = Lexer::new(input);
+        set(&mut lex);
+        let mut tokens = Vec::new();
+        while let Some(t) = lex.next_token()? {
+            tokens.push(t);
+        }
         Ok(Parser {
-            lex: Lexer::new(input),
-            tokens: tokenize(input)?,
+            lex,
+            tokens,
+            open_records: false,
             pos: 0,
             lex_err: None,
             #[cfg(feature = "xquery")]
@@ -182,6 +274,11 @@ impl<'a> Parser<'a> {
     #[cfg(not(feature = "xquery"))]
     fn is_xquery(&self) -> bool {
         false
+    }
+
+    /// Whether the grammar is that of version 3.1.
+    fn is_31(&self) -> bool {
+        self.is_xquery() || self.lex.xpath31
     }
 
     /// Resolves `q` against the namespaces in scope here. XPath leaves
@@ -328,15 +425,9 @@ impl<'a> Parser<'a> {
         let cond = self.parse_expr()?;
         self.expect(&TokenKind::RParen, "')'")?;
         if self.peek_kind() == Some(&TokenKind::LBrace) {
-            // XPath 4.0: `if (C) {A} else if (D) {B} else {E}`.
+            // XPath 4.0: `if (C) {A}` has no `else`.
             let then_branch = self.parse_braced()?;
-            let else_branch = if !self.eat_kw("else") {
-                Expr::Sequence(Vec::new())
-            } else if self.is_kw("if") {
-                self.parse_if()?
-            } else {
-                self.parse_braced()?
-            };
+            let else_branch = Expr::Sequence(Vec::new());
             return Ok(Expr::If {
                 cond: Box::new(cond),
                 then_branch: Box::new(then_branch),
@@ -365,6 +456,64 @@ impl<'a> Parser<'a> {
     }
 
     /// Whether a `let` or `for` clause starts here.
+    /// `declare default element namespace "U";` and
+    /// `declare namespace p = "U";` before an expression (XPath 4.0
+    /// §4.1).
+    fn parse_namespaces(&mut self) -> Result<Vec<(Box<str>, Box<str>)>> {
+        let mut out: Vec<(Box<str>, Box<str>)> = Vec::new();
+        let declares = |p: &Self| {
+            p.is_kw("declare")
+                && matches!(p.peek_at(1), Some(TokenKind::Name(n))
+                    if matches!(n.as_ref(), "default" | "namespace"))
+        };
+        while declares(self) {
+            self.advance(1);
+            let prefix = if self.eat_kw("default") {
+                if !out.is_empty() {
+                    return Err(self.err("the default comes first"));
+                }
+                self.expect_kw("element")?;
+                self.expect_kw("namespace")?;
+                Box::from("")
+            } else {
+                self.advance(1);
+                let Some(TokenKind::Name(p)) = self.bump().map(|t| t.kind)
+                else {
+                    return Err(self.err("expected a prefix"));
+                };
+                self.expect(&TokenKind::Eq, "'='")?;
+                p
+            };
+            let Some(TokenKind::StringLit(uri)) = self.bump().map(|t| t.kind)
+            else {
+                return Err(self.err("expected a namespace URI"));
+            };
+            self.expect(&TokenKind::Semicolon, "';'")?;
+            let words = uri.split_ascii_whitespace().collect::<Vec<_>>();
+            let uri: Box<str> = words.join(" ").into();
+            if matches!(prefix.as_ref(), "xml" | "xmlns")
+                || matches!(
+                    uri.as_ref(),
+                    "http://www.w3.org/XML/1998/namespace"
+                        | "http://www.w3.org/2000/xmlns/"
+                )
+            {
+                return Err(Error::new(
+                    ErrorCode::Xqst0070,
+                    "a reserved namespace",
+                ));
+            }
+            if out.iter().any(|(p, _)| *p == prefix) {
+                return Err(Error::new(
+                    ErrorCode::Xqst0033,
+                    "a prefix is declared twice",
+                ));
+            }
+            out.push((prefix, uri));
+        }
+        Ok(out)
+    }
+
     fn is_clause_ahead(&self) -> bool {
         let dollar = |at| self.peek_at(at) == Some(&TokenKind::Dollar);
         ((self.is_kw("let") || self.is_kw("for")) && dollar(1))
@@ -402,6 +551,20 @@ impl<'a> Parser<'a> {
         let mut bindings = Vec::new();
         loop {
             self.expect(&TokenKind::Dollar, "'$'")?;
+            let close = match self.peek_kind() {
+                Some(TokenKind::LParen) => Some(TokenKind::RParen),
+                Some(TokenKind::LBracket) => Some(TokenKind::RBracket),
+                Some(TokenKind::LBrace) => Some(TokenKind::RBrace),
+                _ => None,
+            };
+            if let Some(close) = close {
+                self.advance(1);
+                self.parse_destructuring(close, &mut bindings)?;
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+                continue;
+            }
             let name = self.var_name()?;
             let ty = self.parse_declared()?;
             self.expect(&TokenKind::ColonEq, "':='")?;
@@ -413,6 +576,63 @@ impl<'a> Parser<'a> {
         }
         let body = self.parse_return()?;
         Ok(Expr::Let { bindings, body: Box::new(body) })
+    }
+
+    /// `$($a, $b) := E`, `$[$a, $b] := E` and `${$a, $b} := E`, after
+    /// the opening bracket (XPath 4.0 §4.14.2). Each is a binding of
+    /// `E` to a hidden variable and one binding per part.
+    fn parse_destructuring(
+        &mut self,
+        close: TokenKind,
+        bindings: &mut Vec<(QNameRef, Expr)>,
+    ) -> Result<()> {
+        let mut vars = Vec::new();
+        loop {
+            self.expect(&TokenKind::Dollar, "'$'")?;
+            let name = self.var_name()?;
+            vars.push((name, self.parse_declared()?));
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&close, "a closing bracket")?;
+        let one =
+            |item| SequenceType::Items { item, occurrence: Occurrence::One };
+        let default = match close {
+            TokenKind::RParen => None,
+            TokenKind::RBracket => Some(one(ItemType::AnyArray)),
+            _ => Some(one(ItemType::AnyMap)),
+        };
+        let ty = self.parse_declared()?;
+        self.expect(&TokenKind::ColonEq, "':='")?;
+        let value = convert(self.parse_expr_single()?, ty);
+        // The parts see the variable by a name of its own, since a
+        // binding can hold another destructuring.
+        let whole = hidden(&format!("part{}", bindings.len()));
+        bindings.push((whole.clone(), convert(value, default)));
+        let last = vars.len();
+        for (i, (name, ty)) in vars.into_iter().enumerate() {
+            let at = Expr::Literal(Atomic::integer(i as i64 + 1));
+            let base = Expr::VarRef(whole.clone());
+            let part = match close {
+                TokenKind::RParen if i + 1 == last => {
+                    fn_call("subsequence", vec![base, at])
+                }
+                TokenKind::RParen => {
+                    Expr::Filter { base: Box::new(base), predicates: vec![at] }
+                }
+                TokenKind::RBracket => Expr::Lookup {
+                    base: Box::new(base),
+                    key: LookupKey::Integer(i as i64 + 1),
+                },
+                _ => Expr::Lookup {
+                    base: Box::new(base),
+                    key: LookupKey::Name(name.local().into()),
+                },
+            };
+            bindings.push((name, convert(part, ty)));
+        }
+        Ok(())
     }
 
     fn parse_for(&mut self) -> Result<Expr> {
@@ -432,21 +652,26 @@ impl<'a> Parser<'a> {
         let mut value = None;
         let mut position = None;
         let mut ty = None;
+        let mut name_ty = None;
+        let mut value_ty = None;
         if over == ForEachKind::Entry {
             if self.eat_kw("key") {
                 self.expect(&TokenKind::Dollar, "'$'")?;
                 name = Some(self.var_name()?);
-                self.parse_declared()?;
+                name_ty = self.parse_declared()?;
             }
             if self.eat_kw("value") {
                 self.expect(&TokenKind::Dollar, "'$'")?;
                 value = Some(self.var_name()?);
-                self.parse_declared()?;
+                value_ty = self.parse_declared()?;
             }
         } else {
             self.expect(&TokenKind::Dollar, "'$'")?;
             name = Some(self.var_name()?);
             ty = self.parse_declared()?;
+            if over == ForEachKind::Member {
+                name_ty = ty.take();
+            }
         }
         if self.eat_kw("at") {
             self.expect(&TokenKind::Dollar, "'$'")?;
@@ -467,6 +692,18 @@ impl<'a> Parser<'a> {
             self.parse_for_bindings()?
         } else {
             self.parse_return()?
+        };
+        let mut typed = Vec::new();
+        for (var, ty) in [(&name, name_ty), (&value, value_ty)] {
+            if let (Some(var), Some(ty)) = (var, ty) {
+                let value = Expr::VarRef(var.clone());
+                typed.push((var.clone(), convert(value, Some(ty))));
+            }
+        }
+        let body = if typed.is_empty() {
+            body
+        } else {
+            Expr::Let { bindings: typed, body: Box::new(body) }
         };
         match name {
             Some(name) if simple => {
@@ -682,7 +919,12 @@ impl<'a> Parser<'a> {
         loop {
             let op = match self.peek_kind() {
                 Some(TokenKind::Star) => BinaryOp::Mul,
-                Some(TokenKind::Name(n)) if n.as_ref() == "div" => {
+                Some(TokenKind::Name(n)) if n.as_ref() == "\u{d7}" => {
+                    BinaryOp::Mul
+                }
+                Some(TokenKind::Name(n))
+                    if matches!(n.as_ref(), "div" | "\u{f7}") =>
+                {
                     BinaryOp::Div
                 }
                 Some(TokenKind::Name(n)) if n.as_ref() == "idiv" => {
@@ -718,7 +960,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_intersect_except(&mut self) -> Result<Expr> {
-        let mut expr = self.parse_instance_of()?;
+        let mut expr = self.parse_but_with()?;
         loop {
             let op = if self.eat_kw("intersect") {
                 BinaryOp::Intersect
@@ -727,12 +969,25 @@ impl<'a> Parser<'a> {
             } else {
                 break;
             };
-            let right = self.parse_instance_of()?;
+            let right = self.parse_but_with()?;
             expr = Expr::Binary {
                 op,
                 left: Box::new(expr),
                 right: Box::new(right),
             };
+        }
+        Ok(expr)
+    }
+
+    fn parse_but_with(&mut self) -> Result<Expr> {
+        let mut expr = self.parse_instance_of()?;
+        while self.is_kw("but")
+            && matches!(self.peek_at(1), Some(TokenKind::Name(n))
+                if n.as_ref() == "with")
+        {
+            self.advance(2);
+            let changes = Box::new(self.parse_instance_of()?);
+            expr = Expr::ButWith { record: Box::new(expr), changes };
         }
         Ok(expr)
     }
@@ -749,7 +1004,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_treat_as(&mut self) -> Result<Expr> {
-        let expr = self.parse_castable_as()?;
+        let mut expr = self.parse_castable_as()?;
+        if self.is_kw("coerce") {
+            self.advance(1);
+            self.expect_kw("as")?;
+            let ty = self.parse_sequence_type()?;
+            expr = convert(expr, Some(ty));
+        }
         if self.eat_kw("treat") {
             self.expect_kw("as")?;
             let ty = self.parse_sequence_type()?;
@@ -771,7 +1032,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_cast_as(&mut self) -> Result<Expr> {
-        let expr = self.parse_arrow()?;
+        let mut expr = self.parse_arrow()?;
+        while self.eat(&TokenKind::Pipeline) {
+            let right = Box::new(self.parse_arrow()?);
+            expr = Expr::Pipeline { left: Box::new(expr), right };
+        }
         if self.eat_kw("cast") {
             self.expect_kw("as")?;
             let ty = self.parse_single_type()?;
@@ -788,7 +1053,14 @@ impl<'a> Parser<'a> {
                 let optional = self.eat(&TokenKind::Question);
                 return Ok(SingleType { name, item: None, optional });
             }
-            other @ (ItemType::Choice(_) | ItemType::Enum(_)) => other,
+            other @ (ItemType::Choice(_)
+            | ItemType::Enum(_)
+            | ItemType::AnyMap
+            | ItemType::Map { .. }
+            | ItemType::AnyRecord
+            | ItemType::Record { .. }
+            | ItemType::AnyArray
+            | ItemType::Array(_)) => other,
             _ => return Err(self.err("expected an atomic type to cast to")),
         };
         let optional = self.eat(&TokenKind::Question);
@@ -873,11 +1145,19 @@ impl<'a> Parser<'a> {
                 return Ok(ItemType::AnyFunction);
             }
             let mut params = Vec::new();
+            let mut names = Vec::new();
             if !self.eat(&TokenKind::RParen) {
                 loop {
                     // XPath 4.0 allows a parameter name here.
                     if self.eat(&TokenKind::Dollar) {
-                        self.parse_qname()?;
+                        let name = self.parse_qname()?;
+                        if names.contains(&name) {
+                            return Err(Error::new(
+                                ErrorCode::Xqst0039,
+                                "two parameters have the same name",
+                            ));
+                        }
+                        names.push(name);
                         self.expect_kw("as")?;
                     }
                     params.push(self.parse_sequence_type()?);
@@ -896,13 +1176,16 @@ impl<'a> Parser<'a> {
             self.advance(2);
             if self.eat(&TokenKind::Star) {
                 self.expect(&TokenKind::RParen, "')'")?;
-                return Ok(ItemType::AnyMap);
+                return Ok(ItemType::AnyRecord);
             }
             let mut fields: Vec<RecordField> = Vec::new();
             let mut extensible = false;
             if !self.eat(&TokenKind::RParen) {
                 loop {
-                    if !fields.is_empty() && self.eat(&TokenKind::Star) {
+                    if self.open_records
+                        && !fields.is_empty()
+                        && self.eat(&TokenKind::Star)
+                    {
                         extensible = true;
                         break;
                     }
@@ -1003,13 +1286,30 @@ impl<'a> Parser<'a> {
             } else if matches!(
                 self.peek_kind(),
                 Some(TokenKind::Dollar | TokenKind::LParen)
-            ) {
+            ) || self.peek_at(1) == Some(&TokenKind::Hash)
+            {
                 self.parse_primary()?
+            } else if self.peek_kind() == Some(&TokenKind::LBracket) {
+                self.parse_square_array()?
+            } else if self.is_kw("array")
+                && self.peek_at(1) == Some(&TokenKind::LBrace)
+            {
+                self.parse_curly_array()?
+            } else if self.peek_kind() == Some(&TokenKind::LBrace)
+                || (self.is_kw("map")
+                    && self.peek_at(1) == Some(&TokenKind::LBrace))
+            {
+                self.parse_map_ctor()?
             } else {
                 let name = self.parse_qname()?;
-                Self::check_function_name(&name)?;
+                self.check_function_name(&name)?;
                 let name = self.resolve(name, NameUse::Function)?;
-                let args = self.parse_opt_arg_list()?;
+                let args = self.parse_call_args()?;
+                if has_keywords(&args) {
+                    let first = core::iter::once(Some(expr));
+                    let args = first.chain(args).map(argument).collect();
+                    return Ok(Expr::FunctionCall { name, args });
+                }
                 if args.iter().all(Option::is_some) {
                     return Ok(Expr::Arrow {
                         base: Box::new(expr),
@@ -1145,6 +1445,11 @@ impl<'a> Parser<'a> {
                 return self.parse_postfix_tail(expr);
             }
         }
+        if !self.is_xquery() {
+            if let Some(expr) = self.parse_constructor()? {
+                return self.parse_postfix_tail(expr);
+            }
+        }
         let is_kind = self.is_kind_test_ahead();
         let is_axis = matches!(self.peek_kind(), Some(TokenKind::Name(_)))
             && self.peek_at(1) == Some(&TokenKind::ColonColon);
@@ -1161,7 +1466,7 @@ impl<'a> Parser<'a> {
                 )
             )
         {
-            return Ok(Expr::Step(self.parse_axis_step()?));
+            return self.parse_axis_step();
         }
 
         let is_map_ctor =
@@ -1225,7 +1530,7 @@ impl<'a> Parser<'a> {
                     let base = self.parse_primary()?;
                     self.parse_postfix_tail(base)
                 } else {
-                    Ok(Expr::Step(self.parse_axis_step()?))
+                    self.parse_axis_step()
                 }
             }
             _ => Err(self.err(&format!(
@@ -1233,6 +1538,58 @@ impl<'a> Parser<'a> {
                 self.peek_kind()
             ))),
         }
+    }
+
+    /// A computed node constructor, such as `element #a { E }` or
+    /// `text { E }` (XPath 4.0 §4.13.2).
+    fn parse_constructor(&mut self) -> Result<Option<Expr>> {
+        let Some(TokenKind::Name(word)) = self.peek_kind() else {
+            return Ok(None);
+        };
+        let brace = self.peek_at(1) == Some(&TokenKind::LBrace);
+        let named = self.peek_at(1) == Some(&TokenKind::Hash)
+            && matches!(
+                self.peek_at(2),
+                Some(
+                    TokenKind::Name(_)
+                        | TokenKind::PrefixedName { .. }
+                        | TokenKind::BracedName { .. }
+                )
+            );
+        let (kind, has_name) = match word.as_ref() {
+            "document" if brace => (NodeKind::Document, false),
+            "text" if brace => (NodeKind::Text, false),
+            "comment" if brace => (NodeKind::Comment, false),
+            "element" if brace || named => (NodeKind::Element, true),
+            "attribute" if brace || named => (NodeKind::Attribute, true),
+            "namespace" if brace || named => (NodeKind::Namespace, true),
+            "processing-instruction" if brace || named => {
+                (NodeKind::ProcessingInstruction, true)
+            }
+            _ => return Ok(None),
+        };
+        self.advance(1);
+        let name = if !has_name {
+            None
+        } else if brace {
+            if self.peek_at(1) == Some(&TokenKind::RBrace) {
+                return Err(self.err("expected a name expression"));
+            }
+            Some(Rc::new(self.parse_braced()?))
+        } else {
+            self.advance(1);
+            let name = self.parse_qname()?;
+            let plain =
+                matches!(name, QNameRef::Prefixed { prefix: None, .. });
+            if !plain
+                && !matches!(kind, NodeKind::Element | NodeKind::Attribute)
+            {
+                return Err(self.err("expected a name without a prefix"));
+            }
+            Some(Rc::new(Expr::QName(name)))
+        };
+        let content = Some(Rc::new(self.parse_braced()?));
+        Ok(Some(Expr::Construct { kind, name, content }))
     }
 
     fn parse_postfix_tail(&mut self, mut expr: Expr) -> Result<Expr> {
@@ -1254,6 +1611,17 @@ impl<'a> Parser<'a> {
             } else if self.eat(&TokenKind::Question) {
                 let key = self.parse_lookup_key()?;
                 expr = Expr::Lookup { base: Box::new(expr), key };
+            } else if self.eat(&TokenKind::MethodArrow) {
+                let Some(TokenKind::Name(name)) = self.bump().map(|t| t.kind)
+                else {
+                    return Err(self.err("expected a method name"));
+                };
+                let args = self.parse_opt_arg_list()?;
+                let args = args.into_iter().collect::<Option<Vec<_>>>();
+                let args = args.ok_or_else(|| {
+                    self.err("a method call has no placeholders")
+                })?;
+                expr = Expr::MethodCall { base: Box::new(expr), name, args };
             } else if self.peek_kind() == Some(&TokenKind::LParen) {
                 let args = self.parse_opt_arg_list()?;
                 expr = Expr::DynamicCall { callee: Box::new(expr), args };
@@ -1269,7 +1637,7 @@ impl<'a> Parser<'a> {
             self.peek_kind(),
             Some(TokenKind::DecimalLit(_) | TokenKind::DoubleLit(_))
         );
-        if number && self.is_xquery() {
+        if number && self.is_31() {
             return Err(self.err("a lookup key must be an integer"));
         }
         match self.peek_kind().cloned() {
@@ -1292,6 +1660,10 @@ impl<'a> Parser<'a> {
                 self.advance(1);
                 Ok(LookupKey::Expr(Box::new(Expr::Literal(Atomic::String(n)))))
             }
+            Some(TokenKind::Dot) => {
+                self.advance(1);
+                Ok(LookupKey::Expr(Box::new(Expr::ContextItem)))
+            }
             Some(
                 TokenKind::LParen
                 | TokenKind::Dollar
@@ -1308,6 +1680,8 @@ impl<'a> Parser<'a> {
     fn parse_map_ctor(&mut self) -> Result<Expr> {
         if self.is_kw("map") {
             self.advance(1);
+        } else if self.lex.xpath31 {
+            return Err(self.err("expected 'map'"));
         }
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut entries = Vec::new();
@@ -1316,8 +1690,13 @@ impl<'a> Parser<'a> {
         }
         loop {
             let key = self.parse_expr_single()?;
-            self.expect(&TokenKind::Colon, "':'")?;
-            let val = self.parse_expr_single()?;
+            let val = if self.eat(&TokenKind::Colon) {
+                Some(self.parse_expr_single()?)
+            } else if self.is_31() {
+                return Err(self.err("expected ':'"));
+            } else {
+                None
+            };
             entries.push((key, val));
             if !self.eat(&TokenKind::Comma) {
                 break;
@@ -1381,7 +1760,20 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Literal(Atomic::Double(v)))
             }
             Some(TokenKind::Dollar) => Ok(Expr::VarRef(self.var_name()?)),
-            Some(TokenKind::Hash) => Ok(Expr::QName(self.var_name()?)),
+            Some(TokenKind::Hash) => {
+                if let Some(TokenKind::BracedName {
+                    uri,
+                    prefix: Some(prefix),
+                    local,
+                }) = self.peek_kind()
+                {
+                    let name =
+                        exi::OwnedName::new(uri, local).with_prefix(prefix);
+                    self.advance(1);
+                    return Ok(Expr::Literal(Atomic::QName(name)));
+                }
+                Ok(Expr::QName(self.var_name()?))
+            }
             Some(TokenKind::Template(parts)) => {
                 let mut args = vec![Expr::Literal(Atomic::string(""))];
                 for (text, source) in parts {
@@ -1425,7 +1817,7 @@ impl<'a> Parser<'a> {
                     prefix: Some(prefix),
                     local,
                 }),
-            Some(TokenKind::BracedName { uri, local }) => {
+            Some(TokenKind::BracedName { uri, local, .. }) => {
                 self.parse_named_call_or_ref(QNameRef::Braced { uri, local })
             }
             other => Err(self.err(&format!(
@@ -1439,9 +1831,8 @@ impl<'a> Parser<'a> {
             self.expect_kw("function")?;
         }
         if self.peek_kind() == Some(&TokenKind::LBrace) {
-            // A focus function: its argument is the context item.
-            let body = Expr::Binary {
-                op: BinaryOp::SimpleMap,
+            // A focus function: its argument is the context value.
+            let body = Expr::Pipeline {
                 left: Box::new(Expr::VarRef(hidden("item"))),
                 right: Box::new(self.parse_braced()?),
             };
@@ -1486,13 +1877,19 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_named_call_or_ref(&mut self, name: QNameRef) -> Result<Expr> {
-        Self::check_function_name(&name)?;
+        self.check_function_name(&name)?;
         let name = self.resolve(name, NameUse::Function)?;
         if self.eat(&TokenKind::Hash) {
-            let Some(Token { kind: TokenKind::IntLit(s), .. }) = self.bump()
+            let Some(Token { kind: TokenKind::IntLit(s), start, end }) =
+                self.bump()
             else {
                 return Err(self.err("expected integer arity after '#'"));
             };
+            // Not `0x1`, which is an integer elsewhere.
+            let digits = self.lex.src[start..end].bytes();
+            if !digits.into_iter().all(|b| b == b'_' || b.is_ascii_digit()) {
+                return Err(self.err("an arity is written in digits"));
+            }
             let arity = s.parse::<usize>().map_err(|_| {
                 Error::new(
                     ErrorCode::Foar0002,
@@ -1501,7 +1898,11 @@ impl<'a> Parser<'a> {
             })?;
             return Ok(Expr::NamedFunctionRef { name, arity });
         }
-        let args = self.parse_opt_arg_list()?;
+        let args = self.parse_call_args()?;
+        if has_keywords(&args) {
+            let args = args.into_iter().map(argument).collect();
+            return Ok(Expr::FunctionCall { name, args });
+        }
         if args.iter().any(Option::is_none) {
             let arity = args.len();
             Ok(Expr::DynamicCall {
@@ -1516,24 +1917,59 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The arguments of a static call, which can end with keyword
+    /// arguments: `f(1, name := 2)` (XPath 4.0 §4.6.1.1).
+    fn parse_call_args(&mut self) -> Result<Vec<Option<Expr>>> {
+        self.parse_args(true)
+    }
+
     fn parse_opt_arg_list(&mut self) -> Result<Vec<Option<Expr>>> {
+        self.parse_args(false)
+    }
+
+    fn parse_args(&mut self, keywords: bool) -> Result<Vec<Option<Expr>>> {
         self.expect(&TokenKind::LParen, "'('")?;
         if self.eat(&TokenKind::RParen) {
             return Ok(Vec::new());
         }
-        let mut args = Vec::new();
+        let mut args: Vec<Option<Expr>> = Vec::new();
         loop {
-            if self.peek_kind() == Some(&TokenKind::Question)
+            let name =
+                if keywords && self.peek_at(1) == Some(&TokenKind::ColonEq) {
+                    let name = self.parse_qname()?;
+                    self.advance(1);
+                    let same = |a: &Option<Expr>| {
+                        matches!(a, Some(Expr::Argument { name: Some(n), .. })
+                        if *n == name)
+                    };
+                    if args.iter().any(same) {
+                        return Err(Error::new(
+                            ErrorCode::Xpst0017,
+                            "a keyword is used twice",
+                        ));
+                    }
+                    Some(name)
+                } else if has_keywords(&args) {
+                    return Err(self.err("keyword arguments come last"));
+                } else {
+                    None
+                };
+            let arg = if self.peek_kind() == Some(&TokenKind::Question)
                 && matches!(
                     self.peek_at(1),
                     Some(TokenKind::Comma | TokenKind::RParen)
-                )
-            {
+                ) {
                 self.advance(1);
-                args.push(None);
+                None
             } else {
-                args.push(Some(self.parse_expr_single()?));
-            }
+                Some(self.parse_expr_single()?)
+            };
+            args.push(match name {
+                Some(_) => {
+                    Some(Expr::Argument { name, value: arg.map(Box::new) })
+                }
+                None => arg,
+            });
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
@@ -1542,8 +1978,14 @@ impl<'a> Parser<'a> {
         Ok(args)
     }
 
-    pub(crate) fn check_function_name(name: &QNameRef) -> Result<()> {
-        if matches!(name, QNameRef::Prefixed { prefix: None, .. })
+    pub(crate) fn check_function_name(&self, name: &QNameRef) -> Result<()> {
+        let version = match name.local() {
+            "empty-sequence" => self.is_31(),
+            "enum" | "jnode" | "record" | "type" | "xnode" => !self.is_31(),
+            _ => true,
+        };
+        if version
+            && matches!(name, QNameRef::Prefixed { prefix: None, .. })
             && matches!(
                 name.local(),
                 "array"
@@ -1552,18 +1994,24 @@ impl<'a> Parser<'a> {
                     | "document-node"
                     | "element"
                     | "empty-sequence"
+                    | "enum"
+                    | "fn"
                     | "function"
                     | "if"
                     | "item"
+                    | "jnode"
                     | "map"
                     | "namespace-node"
                     | "node"
                     | "processing-instruction"
+                    | "record"
                     | "schema-attribute"
                     | "schema-element"
                     | "switch"
                     | "text"
+                    | "type"
                     | "typeswitch"
+                    | "xnode"
             )
         {
             return Err(Error::new(
@@ -1574,14 +2022,14 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn parse_axis_step(&mut self) -> Result<Step> {
+    fn parse_axis_step(&mut self) -> Result<Expr> {
         if self.eat(&TokenKind::DotDot) {
             let predicates = self.parse_predicates()?;
-            return Ok(Step {
+            return Ok(Expr::Step(Step {
                 axis: Axis::Parent,
                 test: NodeTest::AnyNode,
                 predicates,
-            });
+            }));
         }
         let axis = if self.eat(&TokenKind::At) {
             Axis::Attribute
@@ -1599,12 +2047,23 @@ impl<'a> Parser<'a> {
             && (self.is_kw("attribute") || self.is_kw("schema-attribute"))
         {
             Axis::Attribute
+        } else if !self.is_xquery()
+            && self.is_kind_test_ahead()
+            && self.is_kw("namespace-node")
+        {
+            Axis::Namespace
         } else {
             Axis::Child
         };
+        if self.peek_kind() == Some(&TokenKind::LBrace) {
+            // XPath 4.0: `child::{ E }`.
+            let keys = Box::new(self.parse_braced()?);
+            let predicates = self.parse_predicates()?;
+            return Ok(Expr::DynamicStep { axis, keys, predicates });
+        }
         let test = self.parse_node_test(axis == Axis::Attribute)?;
         let predicates = self.parse_predicates()?;
-        Ok(Step { axis, test, predicates })
+        Ok(Expr::Step(Step { axis, test, predicates }))
     }
 
     fn is_kind_test_ahead(&self) -> bool {
@@ -1617,6 +2076,8 @@ impl<'a> Parser<'a> {
                 if matches!(
                     n.as_ref(),
                     "node"
+                        | "xnode"
+                        | "jnode"
                         | "text"
                         | "comment"
                         | "processing-instruction"
@@ -1633,8 +2094,11 @@ impl<'a> Parser<'a> {
     fn parse_node_test(&mut self, attribute: bool) -> Result<NodeTest> {
         // XPath 4.0: `child::(a|b)` and `@(a|b)`.
         if self.eat(&TokenKind::LParen) {
-            let mut tests = vec![self.parse_node_test(attribute)?];
-            while self.eat(&TokenKind::Pipe) {
+            let mut tests = Vec::new();
+            while tests.is_empty() || self.eat(&TokenKind::Pipe) {
+                if self.peek_kind() == Some(&TokenKind::LParen) {
+                    return Err(self.err("expected a node test"));
+                }
                 tests.push(self.parse_node_test(attribute)?);
             }
             self.expect(&TokenKind::RParen, "')'")?;
@@ -1650,6 +2114,56 @@ impl<'a> Parser<'a> {
         Ok(NodeTest::Name(self.name_test(attribute)?))
     }
 
+    /// `jnode(K, T)` after its opening parenthesis (XPath 4.0 §3.2.12).
+    fn parse_jnode_test(&mut self) -> Result<NodeTest> {
+        if self.eat(&TokenKind::RParen) {
+            return Ok(NodeTest::JNode { key: JKey::Any, value: None });
+        }
+        let negative = self.eat(&TokenKind::Minus);
+        let key = match self.peek_kind().cloned() {
+            Some(TokenKind::Star) if !negative => {
+                self.advance(1);
+                JKey::Any
+            }
+            Some(TokenKind::LParen) if !negative => {
+                self.advance(1);
+                self.expect(&TokenKind::RParen, "')'")?;
+                JKey::Root
+            }
+            Some(TokenKind::Name(n))
+                if !negative
+                    && self.peek_at(1) == Some(&TokenKind::LParen) =>
+            {
+                self.advance(2);
+                self.expect(&TokenKind::RParen, "')'")?;
+                match n.as_ref() {
+                    "true" => JKey::Is(Atomic::boolean(true)),
+                    "false" => JKey::Is(Atomic::boolean(false)),
+                    _ => return Err(self.err("expected a constant")),
+                }
+            }
+            Some(TokenKind::Name(n)) if !negative => {
+                self.advance(1);
+                JKey::Is(Atomic::String(n))
+            }
+            _ => match self.parse_primary()? {
+                Expr::Literal(a) if negative => {
+                    JKey::Is(super::eval::numeric::negate(a)?)
+                }
+                Expr::Literal(a) => JKey::Is(a),
+                Expr::QName(q) if !negative => JKey::Name(q),
+                _ => return Err(self.err("expected a constant")),
+            },
+        };
+        let value = if self.eat(&TokenKind::Comma) {
+            Some(Box::new(self.parse_sequence_type()?))
+        } else {
+            None
+        };
+        self.expect(&TokenKind::RParen, "')'")?;
+        Ok(NodeTest::JNode { key, value })
+    }
+
     fn parse_kind_test(&mut self) -> Result<NodeTest> {
         let Some(Token { kind: TokenKind::Name(name), .. }) = self.bump()
         else {
@@ -1658,6 +2172,8 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::LParen, "'('")?;
         let test = match name.as_ref() {
             "node" => NodeTest::AnyNode,
+            "xnode" => NodeTest::XNode,
+            "jnode" => return self.parse_jnode_test(),
             "text" => NodeTest::Text,
             "comment" => NodeTest::Comment,
             "namespace-node" => NodeTest::NamespaceNode,
@@ -1695,12 +2211,25 @@ impl<'a> Parser<'a> {
                 if self.peek_kind() == Some(&TokenKind::RParen) {
                     NodeTest::Document(None)
                 } else {
-                    if !self.is_kw("element") && !self.is_kw("schema-element")
-                    {
+                    let element =
+                        self.is_kw("element") || self.is_kw("schema-element");
+                    let inner = if element && self.is_kind_test_ahead() {
+                        self.parse_kind_test()?
+                    } else if self.is_31() {
                         return Err(self
                             .err("expected element test in document-node()"));
-                    }
-                    let inner = self.parse_kind_test()?;
+                    } else {
+                        // XPath 4.0: `document-node(a|b)`.
+                        let mut tests = Vec::new();
+                        while tests.is_empty() || self.eat(&TokenKind::Pipe) {
+                            let test = match self.name_test(false)? {
+                                NameTest::Wildcard => None,
+                                test => Some(test),
+                            };
+                            tests.push(NodeTest::Element(test));
+                        }
+                        NodeTest::Choice(tests)
+                    };
                     NodeTest::Document(Some(Box::new(inner)))
                 }
             }
@@ -1764,11 +2293,13 @@ impl<'a> Parser<'a> {
             Some(TokenKind::LocalWildcard(l)) => {
                 Ok(NameTest::LocalWildcard(l))
             }
-            Some(TokenKind::BracedName { uri, local }) if local.is_empty() => {
+            Some(TokenKind::BracedName { uri, local, .. })
+                if local.is_empty() =>
+            {
                 self.expect(&TokenKind::Star, "'*'")?;
                 Ok(NameTest::UriWildcard(uri))
             }
-            Some(TokenKind::BracedName { uri, local }) => {
+            Some(TokenKind::BracedName { uri, local, .. }) => {
                 Ok(NameTest::Name(QNameRef::Braced { uri, local }))
             }
             Some(TokenKind::PrefixedName { prefix, local }) => {
@@ -1794,7 +2325,7 @@ impl<'a> Parser<'a> {
             Some(TokenKind::PrefixedName { prefix, local }) => {
                 Ok(QNameRef::Prefixed { prefix: Some(prefix), local })
             }
-            Some(TokenKind::BracedName { uri, local })
+            Some(TokenKind::BracedName { uri, local, .. })
                 if !local.is_empty() =>
             {
                 Ok(QNameRef::Braced { uri, local })
@@ -1917,6 +2448,17 @@ impl<'a> Parser<'a> {
 }
 
 /// `expr` converted to `ty`, when there is one.
+fn has_keywords(args: &[Option<Expr>]) -> bool {
+    matches!(args.last(), Some(Some(Expr::Argument { .. })))
+}
+
+fn argument(arg: Option<Expr>) -> Expr {
+    match arg {
+        Some(e @ Expr::Argument { .. }) => e,
+        value => Expr::Argument { name: None, value: value.map(Box::new) },
+    }
+}
+
 fn convert(expr: Expr, ty: Option<SequenceType>) -> Expr {
     match ty {
         Some(ty) => Expr::Convert { expr: Box::new(expr), ty },

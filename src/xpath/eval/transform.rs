@@ -58,6 +58,14 @@ pub(super) fn call<'g>(
     let mode = name("initial-mode")?;
     let selection = get("initial-match-selection");
     let source = get("source-node");
+    let place = match string("source-location")? {
+        Some(_) if source.is_some() || selection.is_some() => {
+            return Err(invalid("conflicting initial invocation options"));
+        }
+        Some(uri) => Some(Sequence::from(uri::doc(&uri, ctx)?)),
+        None => None,
+    };
+    let source = source.or(place.as_ref());
     if (source.is_some() && selection.is_some())
         || (template.is_some() && (mode.is_some() || selection.is_some()))
     {
@@ -79,7 +87,16 @@ pub(super) fn call<'g>(
             "unsupported XSLT invocation",
         ));
     }
-    if let Some(m) = mode {
+    if let Some(on) = get("enable-assertions") {
+        opts = opts.with_assertions(on.effective_boolean_value()?);
+    }
+    let xsl = |q: &OwnedName, local: &str| {
+        q.as_name().is(crate::xslt::XSL_NS, local)
+    };
+    if mode.as_ref().is_some_and(|m| xsl(m, "unnamed")) {
+        opts = opts.with_unnamed_mode();
+    } else if mode.as_ref().is_some_and(|m| xsl(m, "default")) {
+    } else if let Some(m) = mode {
         opts = opts.with_mode(m);
     }
     if let Some(t) = template {
@@ -104,7 +121,16 @@ pub(super) fn call<'g>(
         None | Some("document" | "raw") => false,
         _ => return Err(invalid("unsupported delivery format")),
     };
-    let resolver = Modules(ctx);
+    // XPath 4.0: an untrusted stylesheet reads no other resources.
+    let sandboxed;
+    let trusted = ctx.trusts(map)?;
+    let inner = if trusted {
+        ctx
+    } else {
+        sandboxed = ctx.clone().sandbox();
+        &sandboxed
+    };
+    let resolver = Modules(inner);
     let mut compile = CompileOptions::new().with_resolver(&resolver);
     for option in [
         "static-params",
@@ -117,7 +143,14 @@ pub(super) fn call<'g>(
         };
         for (key, value) in single_map(params)?.entries() {
             let Atomic::QName(q) = key else {
-                return Err(invalid("expected QName parameter key"));
+                return Err(Error::new(
+                    if ctx.static_ctx.xpath31 {
+                        ErrorCode::Foxt0002
+                    } else {
+                        ErrorCode::Xpty0004
+                    },
+                    "expected QName parameter key",
+                ));
             };
             // Node IDs belong to the caller's document set.
             if (!raw || option == "static-params")
@@ -178,7 +211,7 @@ pub(super) fn call<'g>(
         source,
         selection,
         get("global-context-item"),
-        ctx,
+        inner,
         raw,
     )?;
     let mut result = XdmMap::new();
@@ -223,7 +256,12 @@ pub(super) fn call<'g>(
         Output::Document(doc) => {
             doc.first_child(doc.document_node()).is_none()
         }
-        Output::Raw(value) => value.is_empty(),
+        Output::Raw(value) => match value.first() {
+            Some(Item::Node(Node::Dom { doc, id })) if !raw => {
+                ctx.view(*doc)?.children(*id).is_empty()
+            }
+            item => item.is_none(),
+        },
     };
     if !empty || output.secondary.is_empty() {
         deliver(base.as_deref(), output.primary)?;
@@ -343,14 +381,10 @@ fn run<'g>(
         );
         &empty
     };
-    sheet.run_transform(
-        input,
-        &opts,
-        None,
-        false,
-        raw.then_some(&ctx.docs),
-        raw.then_some(false),
-    )
+    // Before 4.0, only the documents of the caller are there to read.
+    let text = ctx.text_resolver().filter(|_| !ctx.static_ctx.xpath31);
+    let caller = (&ctx.docs, text);
+    sheet.run_within(input, &opts, None, false, Some(caller), Some(!raw))
 }
 struct Modules<'a, 'd, 'g>(&'a DynamicContext<'d, 'g>);
 

@@ -274,7 +274,18 @@ pub(crate) struct Instance {
     globals: RefCell<Vec<Global>>,
     external: Vec<(OwnedName, Sequence)>,
     context: RefCell<Global>,
+    /// Whether the code may read what its caller may.
+    trusted: bool,
     me: Weak<Instance>,
+}
+
+/// The modules an untrusted module can import: none.
+struct Untrusted;
+
+impl ModuleResolver for Untrusted {
+    fn modules(&self, uri: &str, _: &[String]) -> Result<Vec<ModuleSource>> {
+        Err(crate::xpath::eval::untrusted(uri))
+    }
 }
 
 impl Instance {
@@ -284,7 +295,16 @@ impl Instance {
         program: Rc<Program>,
         external: Vec<(OwnedName, Sequence)>,
     ) -> Rc<Self> {
+        Self::with_trust(program, external, true)
+    }
+
+    fn with_trust(
+        program: Rc<Program>,
+        external: Vec<(OwnedName, Sequence)>,
+        trusted: bool,
+    ) -> Rc<Self> {
         Rc::new_cyclic(|me| Instance {
+            trusted,
             globals: RefCell::new(
                 program.variables.iter().map(|_| Global::Pending).collect(),
             ),
@@ -321,6 +341,9 @@ impl Instance {
     ) -> Result<DynamicContext<'d, 'g>> {
         let mut out = ctx.clone().with_static_rc(&self.program.statics);
         out.clear_vars();
+        if !self.trusted {
+            out = out.sandbox();
+        }
         let supplied = ctx.context_item().cloned();
         let value = self.program.context_items.iter().find(|c| {
             c.value.is_some() && (!c.external || supplied.is_none())
@@ -441,6 +464,9 @@ impl Instance {
         };
         let mut inner = ctx.without_focus().with_static_rc(&f.statics);
         inner.clear_vars();
+        if !self.trusted {
+            inner = inner.sandbox();
+        }
         for ((name, ty), arg) in f.params.iter().zip(args) {
             let value = function_conversion(arg, ty.as_ref(), &inner)?;
             inner.bind_var(name.clone(), value);
@@ -533,12 +559,29 @@ pub(crate) fn load_module(
     if uri.is_empty() {
         return Err(error(ErrorCode::Foqm0001, "the module URI is empty"));
     }
-    let empty = XdmMap::new();
     let options = args
         .get(1)
         .and_then(Sequence::first)
         .and_then(Item::as_map)
-        .unwrap_or(&empty);
+        .cloned()
+        .unwrap_or_default();
+    let xpath31 = ctx.static_context().is_xpath31();
+    if !xpath31 {
+        crate::xpath::eval::library::checked_options(
+            &options,
+            &[
+                ("xquery-version", "xs:decimal?"),
+                ("location-hints", "xs:string*"),
+                ("context-item", "item()?"),
+                ("context-value", "item()*"),
+                ("variables", "map(xs:QName, item()*)?"),
+                ("vendor-options", "map(xs:QName, item()*)?"),
+                ("content", "xs:string?"),
+                ("trusted", "xs:boolean?"),
+            ],
+            ctx,
+        )?;
+    }
     let option = |name: &str| options.get(&Atomic::string(name));
     for name in ["variables", "vendor-options"] {
         let named = |k: &Atomic| matches!(k, Atomic::QName(_));
@@ -579,14 +622,26 @@ pub(crate) fn load_module(
         );
     }
     let resolver = ctx.module_resolver();
-    let found = match &resolver {
-        Some(r) => r.modules(&uri, &hints)?,
-        None => Vec::new(),
+    let trusted = ctx.trusts(&options)?;
+    // XPath 4.0: the text of the module itself.
+    let content = option("content").filter(|v| !v.is_empty());
+    let found = match (&resolver, content) {
+        (_, Some(text)) if !ctx.static_context().is_xpath31() => {
+            Vec::from([ModuleSource {
+                location: ctx.static_context().base_uri().map(Into::into),
+                text: single_atomic(text, ctx)?.to_xpath_string().into(),
+            }])
+        }
+        (Some(r), _) => r.modules(&uri, &hints)?,
+        _ => Vec::new(),
     };
     let Some(source) = found.first() else {
         return Err(error(ErrorCode::Foqm0002, "cannot find the module"));
     };
     let bad = |e: crate::Error| {
+        if e.code() == ErrorCode::Fodc0016 {
+            return e;
+        }
         crate::Error::new(
             ErrorCode::Foqm0003,
             alloc::format!("the module has a static error: {e}"),
@@ -598,7 +653,10 @@ pub(crate) fn load_module(
         module,
         Vec::from([source.clone()]),
         statics,
-        resolver.as_deref().map(|r| r as _),
+        match trusted {
+            true => resolver.as_deref().map(|r| r as _),
+            false => Some(&Untrusted),
+        },
     )
     .map_err(bad)?;
 
@@ -617,7 +675,7 @@ pub(crate) fn load_module(
         }
     }
     let program = Rc::new(program);
-    let instance = Instance::new(program.clone(), external);
+    let instance = Instance::with_trust(program.clone(), external, trusted);
     let start = match option("context-item").and_then(Sequence::first) {
         Some(item) => ctx.clone().with_context_item(item.clone()),
         None => ctx.without_focus(),
@@ -659,6 +717,13 @@ pub(crate) fn load_module(
     let mut out = XdmMap::new();
     for (name, map) in [("variables", variables), ("functions", functions)] {
         out.insert(Atomic::string(name), Sequence::one(Item::from(map)));
+    }
+    if !xpath31 {
+        let label = OwnedName::new(
+            crate::xpath::eval::FN_NS,
+            "load-xquery-module-record",
+        );
+        out = out.with_label(label);
     }
     Ok(Sequence::one(Item::from(out)))
 }

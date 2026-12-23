@@ -24,9 +24,10 @@ use core::cmp::Ordering;
 use exi::OwnedName;
 
 use super::ast::*;
-use super::eval::{Host, check_type, optional_atomic};
+use super::eval::check_type;
 use super::parser::error;
 use crate::xdm::{Atomic, Item, Sequence};
+use crate::xpath::eval::build::{Host, optional_atomic};
 use crate::xpath::eval::{Collated, compare_atomic, equal_values, eval_expr};
 use crate::xpath::{DynamicContext, Expr};
 use crate::{ErrorCode, Result};

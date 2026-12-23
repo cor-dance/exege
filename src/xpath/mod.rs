@@ -44,12 +44,12 @@ pub mod parser;
 pub mod regex;
 
 pub use ast::{
-    Axis, BinaryOp, Expr, ItemType, LookupKey, NameTest, NodeTest, Occurrence,
-    QNameRef, SequenceType, SingleType, Step, UnaryOp,
+    Axis, BinaryOp, Expr, ItemType, JKey, LookupKey, NameTest, NodeKind,
+    NodeTest, Occurrence, QNameRef, SequenceType, SingleType, Step, UnaryOp,
 };
 pub use decimal_format::DecimalFormat;
 pub use eval::{
     CompiledXPath, DynamicContext, HostFunctions, StaticContext, TextResolver,
     evaluate,
 };
-pub use parser::parse;
+pub use parser::{parse, parse_xpath31};

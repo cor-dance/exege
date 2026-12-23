@@ -66,7 +66,8 @@ fn prepare(expr: &mut Expr, sc: &StaticContext) {
     match expr {
         Expr::Step(step) => {
             if let NodeTest::Name(NameTest::Name(q)) = &mut step.test {
-                if step.axis != Axis::Namespace {
+                // The name of a JNode depends on how it is written.
+                if step.axis == Axis::Attribute {
                     if let Ok(n) = resolve_axis_name(sc, step.axis, q) {
                         *q = QNameRef::Braced {
                             uri: n.uri().into(),
@@ -105,7 +106,7 @@ fn prepare(expr: &mut Expr, sc: &StaticContext) {
         Expr::MapConstructor(entries) => {
             for (key, value) in entries {
                 visit(key);
-                visit(value);
+                value.iter_mut().for_each(visit);
             }
         }
         Expr::Lookup { base, key } => {
@@ -139,7 +140,10 @@ fn prepare(expr: &mut Expr, sc: &StaticContext) {
             args.iter_mut().flatten().for_each(visit);
         }
         Expr::InlineFunction { body, .. } => visit(Rc::make_mut(body)),
-        _ => {}
+        Expr::Namespaces { bindings, body } => {
+            prepare(body, &sc.redeclare(bindings));
+        }
+        _ => expr.parts_mut().into_iter().for_each(visit),
     }
 }
 

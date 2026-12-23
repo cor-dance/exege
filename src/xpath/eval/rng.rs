@@ -1,8 +1,9 @@
 // fn:random-number-generator (F&O 4.0 §5.7).
 //
 // The result is a map with `number` (an `xs:double` in [0, 1)), `next`
-// (a function returning the next such map) and `permute` (a function
-// returning its argument in a random order). The generator is
+// (a function returning the next such map), `permute` (a function
+// returning its argument in a random order) and, in XPath 4.0, `take`
+// (a function returning as many numbers as asked for). The generator is
 // SplitMix64. Its state travels in partial applications of two
 // internal functions, so `next` and `permute` are ordinary function
 // items.
@@ -67,10 +68,15 @@ fn internal(local: &str, arity: usize, state: u64) -> Item {
     ))
 }
 
+/// A number in [0, 1).
+fn fraction(value: u64) -> f64 {
+    (value >> 11) as f64 / (1u64 << 53) as f64
+}
+
 /// The map for generator `state`.
-fn generator(state: u64) -> Sequence {
+fn generator(state: u64, xpath31: bool) -> Sequence {
     let (next, value) = splitmix(state);
-    let number = (value >> 11) as f64 / (1u64 << 53) as f64;
+    let number = fraction(value);
     let mut map = XdmMap::new();
     map.insert(
         Atomic::string("number"),
@@ -84,6 +90,14 @@ fn generator(state: u64) -> Sequence {
         Atomic::string("permute"),
         Sequence::one(internal("rng-permute", 2, next)),
     );
+    if !xpath31 {
+        map.insert(
+            Atomic::string("take"),
+            Sequence::one(internal("rng-take", 2, state)),
+        );
+        let label = OwnedName::new(FN_NS, "random-number-generator-record");
+        map = map.with_label(label);
+    }
     Sequence::from(Item::from(map))
 }
 
@@ -91,10 +105,11 @@ pub(super) fn call(
     vals: &[Sequence],
     ctx: &DynamicContext<'_, '_>,
 ) -> Result<Sequence> {
-    Ok(generator(seed(vals, ctx)?))
+    Ok(generator(seed(vals, ctx)?, ctx.static_ctx.xpath31))
 }
 
-/// Runs `rng-next` or `rng-permute` with the state bound first.
+/// Runs `rng-next`, `rng-permute` or `rng-take` with the state bound
+/// first.
 pub(super) fn internal_call(
     local: &str,
     vals: &[Sequence],
@@ -110,7 +125,29 @@ pub(super) fn internal_call(
         }
     };
     match (local, vals) {
-        ("rng-next", [_]) => Ok(generator(state)),
+        ("rng-next", [_]) => Ok(generator(state, ctx.static_ctx.xpath31)),
+        ("rng-take", [_, count]) => {
+            let ty = library::sequence_type_of("xs:nonNegativeInteger")?;
+            let count = function_conversion(count, Some(&ty), ctx)?;
+            let Atomic::Integer(count) = single_atomic(&count, ctx)? else {
+                return Ok(Sequence::empty());
+            };
+            let count = count.as_i64().unwrap_or(i64::MAX) as usize;
+            if count > ctx.max_sequence_len {
+                return Err(Error::new(
+                    ErrorCode::LimitExceeded,
+                    "the sequence is too long",
+                ));
+            }
+            let mut state = state;
+            Ok((0..count)
+                .map(|_| {
+                    let (next, value) = splitmix(state);
+                    state = next;
+                    Item::from(Atomic::double(fraction(value)))
+                })
+                .collect())
+        }
         ("rng-permute", [_, seq]) => {
             // Fisher-Yates.
             let mut items: Vec<Item> = seq.iter().cloned().collect();

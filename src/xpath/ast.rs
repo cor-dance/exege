@@ -85,6 +85,8 @@ pub enum Axis {
     FollowingSiblingOrSelf,
     /// `preceding-sibling-or-self::` (XPath 4.0).
     PrecedingSiblingOrSelf,
+    /// `item::`: the items of a JNode's value (XPath 4.0).
+    Item,
 }
 
 impl Axis {
@@ -110,6 +112,7 @@ impl Axis {
             "preceding-sibling" => Some(Axis::PrecedingSibling),
             "preceding" => Some(Axis::Preceding),
             "ancestor-or-self" => Some(Axis::AncestorOrSelf),
+            "item" => Some(Axis::Item),
             "following-or-self" => Some(Axis::FollowingOrSelf),
             "preceding-or-self" => Some(Axis::PrecedingOrSelf),
             "following-sibling-or-self" => Some(Axis::FollowingSiblingOrSelf),
@@ -171,6 +174,35 @@ pub enum NameTest {
     LocalWildcard(Box<str>),
 }
 
+/// What a JNode's key must be: the first argument of `jnode()`
+/// (XPath 4.0 §3.2.12).
+///
+/// ```
+/// use exege::xdm::Atomic;
+/// use exege::xpath::{Expr, JKey, NodeTest, parse};
+/// let key = |xpath| match parse(xpath) {
+///     Ok(Expr::Step(step)) => match step.test {
+///         NodeTest::JNode { key, .. } => key,
+///         other => panic!("not a jnode test: {other:?}"),
+///     },
+///     other => panic!("not a step: {other:?}"),
+/// };
+/// assert_eq!(key("jnode()"), JKey::Any);
+/// assert_eq!(key("jnode(())"), JKey::Root);
+/// assert_eq!(key("jnode(id)"), JKey::Is(Atomic::string("id")));
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub enum JKey {
+    /// `*`: any key, or none.
+    Any,
+    /// `()`: no key, which only a root has.
+    Root,
+    /// This key.
+    Is(Atomic),
+    /// `#name`: a key that is an `xs:QName`.
+    Name(QNameRef),
+}
+
 /// An XPath node test (name test or kind test).
 ///
 /// ```
@@ -184,10 +216,19 @@ pub enum NameTest {
 /// assert_eq!(test("element(b)"), NodeTest::Element(Some(b)));
 /// assert!(matches!(test("child::(a|b)"), NodeTest::Choice(t) if t.len() == 2));
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum NodeTest {
     Name(NameTest),
     AnyNode,
+    /// `xnode()`: any node of an XML tree (XPath 4.0).
+    XNode,
+    /// `jnode(K, T)`: a node in a tree of maps and arrays (XPath 4.0).
+    JNode {
+        /// The key.
+        key: JKey,
+        /// The type of the value.
+        value: Option<Box<SequenceType>>,
+    },
     Text,
     Comment,
     ProcessingInstruction(Option<Box<str>>),
@@ -352,7 +393,7 @@ pub enum Occurrence {
 /// assert!(fields[1].optional);
 /// # Ok::<(), exege::Error>(())
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RecordField {
     /// The key, a string.
     pub name: Box<str>,
@@ -379,7 +420,7 @@ pub struct RecordField {
 ///     ItemType::Enum(vec!["a".into(), "b".into()])
 /// );
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ItemType {
     AnyItem,
     Node(NodeTest),
@@ -390,6 +431,8 @@ pub enum ItemType {
         ret: Box<SequenceType>,
     },
     AnyMap,
+    /// `record(*)`: any map labeled with a record type.
+    AnyRecord,
     Record {
         fields: Vec<RecordField>,
         /// Whether other keys are allowed: `record(a, *)`.
@@ -417,7 +460,7 @@ pub enum ItemType {
 /// };
 /// assert_ne!(ty, SequenceType::Empty);
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum SequenceType {
     Empty,
     Items { item: ItemType, occurrence: Occurrence },
@@ -435,7 +478,7 @@ pub enum SequenceType {
 /// };
 /// assert!(st.optional);
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SingleType {
     /// An item type other than a name, such as `(xs:date|xs:time)` or
     /// `enum('a')` (XPath 4.0). The name is then empty.
@@ -465,6 +508,25 @@ pub enum ForEachKind {
     Member,
     /// The entries of a map.
     Entry,
+}
+
+/// The kind of node a computed constructor makes (XPath 4.0 §4.13.2).
+///
+/// ```
+/// use exege::xpath::{Expr, NodeKind, parse};
+/// let Expr::Construct { kind, .. } = parse("text { 1 }")? else { panic!() };
+/// assert_eq!(kind, NodeKind::Text);
+/// # Ok::<(), exege::Error>(())
+/// ```
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum NodeKind {
+    Document,
+    Element,
+    Attribute,
+    Text,
+    Comment,
+    ProcessingInstruction,
+    Namespace,
 }
 
 /// An item pattern of XSLT 4.0 (§6.3.3), for `xsl:template match`.
@@ -521,7 +583,9 @@ pub enum Expr {
         base: Box<Expr>,
         predicates: Vec<Expr>,
     },
-    MapConstructor(Vec<(Expr, Expr)>),
+    /// `{ K: V, M }`: an entry without a value is a map to merge in
+    /// (XPath 4.0).
+    MapConstructor(Vec<(Expr, Option<Expr>)>),
     ArrayConstructor {
         square: bool,
         items: Vec<Expr>,
@@ -540,6 +604,66 @@ pub enum Expr {
         expr: Box<Expr>,
         /// The declared type.
         ty: SequenceType,
+    },
+    /// An argument of a call that has keyword arguments, such as
+    /// `f(a := 1)` (XPath 4.0). A `?` has no value.
+    Argument {
+        /// The parameter's name, unless given by position.
+        name: Option<QNameRef>,
+        /// The value.
+        value: Option<Box<Expr>>,
+    },
+    /// `A -> B`: `B` with the value of `A` as its context value
+    /// (XPath 4.0).
+    Pipeline {
+        /// The value.
+        left: Box<Expr>,
+        /// What uses it.
+        right: Box<Expr>,
+    },
+    /// `R but with M`: a record with other field values (XPath 4.0).
+    ButWith {
+        /// The record.
+        record: Box<Expr>,
+        /// A map of the new values.
+        changes: Box<Expr>,
+    },
+    /// `M =?> name(A)`: calls the function in a map's entry on the map
+    /// (XPath 4.0).
+    MethodCall {
+        /// The maps.
+        base: Box<Expr>,
+        /// The key of the entry.
+        name: Box<str>,
+        /// The arguments after the map.
+        args: Vec<Expr>,
+    },
+    /// `axis::{ E }`: nodes whose name or key is in `E` (XPath 4.0).
+    DynamicStep {
+        /// The axis.
+        axis: Axis,
+        /// The names or keys.
+        keys: Box<Expr>,
+        /// Predicates after the test.
+        predicates: Vec<Expr>,
+    },
+    /// `element #a { E }` and the other computed node constructors
+    /// (XPath 4.0).
+    Construct {
+        /// The kind of node.
+        kind: NodeKind,
+        /// The name, if this kind of node has one.
+        name: Option<Rc<Expr>>,
+        /// The content.
+        content: Option<Rc<Expr>>,
+    },
+    /// `declare namespace p = "U"; E` (XPath 4.0). The empty prefix is
+    /// the default namespace of elements and types.
+    Namespaces {
+        /// Prefixes and URIs.
+        bindings: Rc<Vec<(Box<str>, Box<str>)>>,
+        /// The expression in their scope.
+        body: Box<Expr>,
     },
     /// `for member $m in E`, `for key $k value $v in E` and
     /// `for $x at $p in E` (XPath 4.0).
@@ -623,4 +747,55 @@ pub enum Expr {
     /// a node constructor.
     #[cfg(feature = "xquery")]
     XQuery(Box<crate::xquery::ast::XQExpr>),
+}
+
+impl Expr {
+    /// The parts of the expressions that only XPath 4.0 has: calls with
+    /// keywords, pipelines, records, constructors and dynamic steps.
+    /// The walkers handle all of these alike.
+    pub(crate) fn parts(&self) -> Vec<&Expr> {
+        match self {
+            Expr::Argument { value, .. } => {
+                value.iter().map(|e| &**e).collect()
+            }
+            Expr::Pipeline { left, right }
+            | Expr::ButWith { record: left, changes: right } => {
+                alloc::vec![&**left, &**right]
+            }
+            Expr::MethodCall { base, args, .. }
+            | Expr::DynamicStep { keys: base, predicates: args, .. } => {
+                core::iter::once(&**base).chain(args).collect()
+            }
+            Expr::Construct { name, content, .. } => {
+                [name, content].into_iter().flatten().map(|e| &**e).collect()
+            }
+            Expr::Namespaces { body, .. } => alloc::vec![&**body],
+            _ => Vec::new(),
+        }
+    }
+
+    /// As [`parts`](Self::parts), for changes. A constructor's parts are
+    /// shared, so they are copied first.
+    pub(crate) fn parts_mut(&mut self) -> Vec<&mut Expr> {
+        match self {
+            Expr::Argument { value, .. } => {
+                value.iter_mut().map(|e| &mut **e).collect()
+            }
+            Expr::Pipeline { left, right }
+            | Expr::ButWith { record: left, changes: right } => {
+                alloc::vec![&mut **left, &mut **right]
+            }
+            Expr::MethodCall { base, args, .. }
+            | Expr::DynamicStep { keys: base, predicates: args, .. } => {
+                core::iter::once(&mut **base).chain(args).collect()
+            }
+            Expr::Construct { name, content, .. } => [name, content]
+                .into_iter()
+                .flatten()
+                .map(Rc::make_mut)
+                .collect(),
+            Expr::Namespaces { body, .. } => alloc::vec![&mut **body],
+            _ => Vec::new(),
+        }
+    }
 }

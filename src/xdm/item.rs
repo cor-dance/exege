@@ -306,9 +306,17 @@ impl Node {
 pub struct XdmMap {
     entries: Vec<(Atomic, Sequence)>,
     /// Entry positions by [`key_hash`], so lookups do not scan every
-    /// entry. [`Atomic::same_key`] still decides equality.
+    /// entry. [`Atomic::same_key`] still decides equality. A small map
+    /// has no index.
     index: BTreeMap<u64, Vec<usize>>,
+    /// The labeled record type this is an instance of.
+    label: Option<Rc<OwnedName>>,
+    /// Binary keys of different types differ, as in XPath 3.1.
+    binary_apart: bool,
 }
+
+/// Maps with fewer entries than this are searched from the start.
+const SMALL_MAP: usize = 9;
 
 /// A hash that agrees with [`Atomic::same_key`]: keys that are the
 /// same key hash alike. Numbers of every type hash by their `xs:double`
@@ -348,6 +356,7 @@ pub(crate) fn key_hash(key: &Atomic) -> u64 {
         // Every duration subtype compares by value, so they share one
         // hash, and so do the date and time types and the binaries.
         Atomic::Duration(_) => fnv(6, &[]),
+        Atomic::HexBinary(b) | Atomic::Base64Binary(b) => fnv(8, b),
         k => fnv(7, k.atomic_type().local_name().as_bytes()),
     }
 }
@@ -426,21 +435,48 @@ impl XdmMap {
         match self.position(&key) {
             Some(i) => self.entries[i] = (key, value),
             None => {
-                self.index
-                    .entry(key_hash(&key))
-                    .or_default()
-                    .push(self.entries.len());
+                let len = self.entries.len();
+                if len == 0 {
+                    // Many maps have one entry.
+                    self.entries.reserve_exact(1);
+                }
                 self.entries.push((key, value));
+                let new = match len + 1 {
+                    n if n < SMALL_MAP => n,
+                    SMALL_MAP => 0,
+                    _ => len,
+                };
+                for i in new..=len {
+                    let key = key_hash(&self.entries[i].0);
+                    self.index.entry(key).or_default().push(i);
+                }
             }
         }
     }
 
+    /// A copy with the rules of XPath 3.1 for binary keys.
+    pub(crate) fn binary_apart(mut self) -> Self {
+        self.binary_apart = true;
+        self
+    }
+
+    fn same_key(&self, a: &Atomic, b: &Atomic) -> bool {
+        let binary = |a: &Atomic| matches!(a, Atomic::HexBinary(_)) as usize;
+        a.same_key(b) && !(self.binary_apart && binary(a) != binary(b))
+    }
+
     fn position(&self, key: &Atomic) -> Option<usize> {
+        if self.entries.len() < SMALL_MAP {
+            return self
+                .entries
+                .iter()
+                .position(|(k, _)| self.same_key(k, key));
+        }
         self.index
             .get(&key_hash(key))?
             .iter()
             .copied()
-            .find(|&i| self.entries[i].0.same_key(key))
+            .find(|&i| self.same_key(&self.entries[i].0, key))
     }
 
     /// Returns a new map with `(key, value)` inserted or replaced.
@@ -454,8 +490,25 @@ impl XdmMap {
     /// ```
     pub fn put(&self, key: Atomic, value: Sequence) -> Self {
         let mut out = self.clone();
+        out.label = None;
         out.insert(key, value);
         out
+    }
+
+    /// The name of the labeled record type of this map, if it is a
+    /// record (XPath 4.0 §3.2.10.2).
+    ///
+    /// ```
+    /// use exege::xdm::XdmMap;
+    /// assert_eq!(XdmMap::new().label(), None);
+    /// ```
+    pub fn label(&self) -> Option<&OwnedName> {
+        self.label.as_deref()
+    }
+
+    pub(crate) fn with_label(mut self, label: OwnedName) -> Self {
+        self.label = Some(Rc::new(label));
+        self
     }
 
     /// Returns the stored key/value pairs in insertion order.
@@ -674,6 +727,217 @@ impl PartialEq for XdmFunction {
     }
 }
 
+/// A node in the tree of a map or array (XDM 4.0 §8.4).
+///
+/// Paths such as `$map/name/2` select these. Each holds one value of
+/// the map or array and the way there from the root.
+///
+/// ```
+/// use exege::xdm::{Atomic, Item, JNode, Sequence, XdmMap};
+/// let mut map = XdmMap::new();
+/// map.insert(Atomic::string("a"), Sequence::from(Atomic::integer(1)));
+/// let root = JNode::root(Sequence::from(Item::from(map)));
+/// assert_eq!(root.key(), None);
+/// let children = JNode::children(&root);
+/// assert_eq!(children[0].key(), Some(&Atomic::string("a")));
+/// assert_eq!(children[0].value(), &Sequence::from(Atomic::integer(1)));
+/// assert_eq!(children[0].parent(), Some(&root));
+/// ```
+pub struct JNode {
+    parent: Option<Rc<JNode>>,
+    key: Option<Atomic>,
+    /// The place among the siblings, from 1. An item that is not a
+    /// child, which only the `item` axis finds, has 0.
+    place: usize,
+    value: Sequence,
+    /// Tells a tree from others, also from one that is gone.
+    tree: usize,
+}
+
+/// A number that no other tree has.
+fn next_tree() -> usize {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+impl JNode {
+    /// The root of a new tree over a value.
+    ///
+    /// ```
+    /// use exege::xdm::{JNode, Sequence};
+    /// assert!(JNode::root(Sequence::empty()).parent().is_none());
+    /// ```
+    pub fn root(value: Sequence) -> Rc<Self> {
+        Rc::new(JNode {
+            parent: None,
+            key: None,
+            place: 0,
+            value,
+            tree: next_tree(),
+        })
+    }
+
+    /// A node with a key and no parent, as `fn:update` makes.
+    pub(crate) fn orphan(key: Option<Atomic>, value: Sequence) -> Rc<Self> {
+        Rc::new(JNode {
+            parent: None,
+            key,
+            place: 0,
+            value,
+            tree: next_tree(),
+        })
+    }
+
+    /// The node this one is part of.
+    ///
+    /// ```
+    /// use exege::xdm::{Item, JNode, Sequence, XdmArray};
+    /// let array = XdmArray::from_members(vec![Sequence::empty()]);
+    /// let root = JNode::root(Sequence::from(Item::from(array)));
+    /// assert_eq!(JNode::children(&root)[0].parent(), Some(&root));
+    /// ```
+    pub fn parent(&self) -> Option<&Rc<Self>> {
+        self.parent.as_ref()
+    }
+
+    /// The map key, or the position in an array or sequence. A root
+    /// has none.
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, Item, JNode, Sequence, XdmArray};
+    /// let array = XdmArray::from_members(vec![Sequence::empty()]);
+    /// let root = JNode::root(Sequence::from(Item::from(array)));
+    /// assert_eq!(JNode::children(&root)[0].key(), Some(&Atomic::integer(1)));
+    /// ```
+    pub fn key(&self) -> Option<&Atomic> {
+        self.key.as_ref()
+    }
+
+    /// The value at this node.
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, JNode, Sequence};
+    /// let one = Sequence::from(Atomic::integer(1));
+    /// assert_eq!(JNode::root(one.clone()).value(), &one);
+    /// ```
+    pub fn value(&self) -> &Sequence {
+        &self.value
+    }
+
+    /// The entries of a map, the members of an array, or the items of
+    /// a sequence of two or more.
+    ///
+    /// ```
+    /// use exege::xdm::{Atomic, Item, JNode, Sequence};
+    /// let two: Sequence =
+    ///     [1, 2].map(|n| Item::from(Atomic::integer(n))).into_iter().collect();
+    /// assert_eq!(JNode::children(&JNode::root(two)).len(), 2);
+    /// let one = JNode::root(Sequence::from(Atomic::integer(1)));
+    /// assert!(JNode::children(&one).is_empty());
+    /// ```
+    pub fn children(this: &Rc<Self>) -> Vec<Rc<Self>> {
+        let child = |i: usize, key: Option<Atomic>, value: Sequence| {
+            let place = i + 1;
+            let key = key.unwrap_or_else(|| Atomic::integer(place as i64));
+            let parent = Some(this.clone());
+            Rc::new(JNode {
+                parent,
+                key: Some(key),
+                place,
+                value,
+                tree: this.tree,
+            })
+        };
+        match this.value.first() {
+            Some(Item::Map(m)) if this.value.len() == 1 => m
+                .entries()
+                .iter()
+                .enumerate()
+                .map(|(i, (k, v))| child(i, Some(k.clone()), v.clone()))
+                .collect(),
+            Some(Item::Array(a)) if this.value.len() == 1 => a
+                .members()
+                .iter()
+                .enumerate()
+                .map(|(i, v)| child(i, None, v.clone()))
+                .collect(),
+            _ if this.value.len() > 1 => this
+                .value
+                .iter()
+                .enumerate()
+                .map(|(i, v)| child(i, None, Sequence::one(v.clone())))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// What the `item` axis selects (XPath 4.0 §4.7.5.1).
+    pub(crate) fn items(this: &Rc<Self>) -> Vec<Rc<Self>> {
+        match this.value.len() {
+            0 => Vec::new(),
+            1 => alloc::vec![Rc::new(JNode {
+                parent: Some(this.clone()),
+                key: Some(Atomic::integer(1)),
+                place: 0,
+                value: this.value.clone(),
+                tree: this.tree,
+            })],
+            _ => JNode::children(this),
+        }
+    }
+
+    /// Whether only the `item` axis finds this node.
+    pub(crate) fn is_item(&self) -> bool {
+        self.parent.is_some() && self.place == 0
+    }
+
+    /// The topmost node and the places from there to here.
+    fn path(&self) -> (&JNode, Vec<usize>) {
+        let (mut top, mut path) = (self, Vec::new());
+        while let Some(parent) = &top.parent {
+            path.push(top.place);
+            top = parent;
+        }
+        path.reverse();
+        (top, path)
+    }
+
+    /// Document order. Trees keep one order among themselves while
+    /// they live.
+    /// A name that this node and equal ones share.
+    pub(crate) fn id(&self) -> alloc::string::String {
+        let (top, path) = self.path();
+        let mut id = alloc::format!("j{:x}", top.tree);
+        for step in path {
+            id += &alloc::format!("x{step:x}");
+        }
+        id
+    }
+
+    pub(crate) fn order(&self, other: &Self) -> core::cmp::Ordering {
+        let ((a, x), (b, y)) = (self.path(), other.path());
+        core::ptr::from_ref(a)
+            .cmp(&core::ptr::from_ref(b))
+            .then_with(|| x.cmp(&y))
+    }
+}
+
+impl PartialEq for JNode {
+    fn eq(&self, other: &Self) -> bool {
+        self.order(other).is_eq()
+    }
+}
+
+impl fmt::Debug for JNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JNode")
+            .field("key", &self.key)
+            .field("value", &self.value)
+            .finish()
+    }
+}
+
 /// A single XDM 4.0 item.
 ///
 /// ```
@@ -689,6 +953,8 @@ pub enum Item {
     Map(Rc<XdmMap>),
     Array(Rc<XdmArray>),
     Function(XdmFunction),
+    /// A node in the tree of a map or array (XPath 4.0).
+    JNode(Rc<JNode>),
 }
 
 impl Item {
@@ -763,6 +1029,12 @@ impl Item {
             Item::Function(f) => Some(f),
             _ => None,
         }
+    }
+}
+
+impl From<Rc<JNode>> for Item {
+    fn from(n: Rc<JNode>) -> Self {
+        Item::JNode(n)
     }
 }
 
@@ -993,9 +1265,14 @@ impl Sequence {
     pub fn effective_boolean_value(&self) -> Result<bool> {
         match &self.repr {
             Repr::Empty => Ok(false),
-            Repr::One(Item::Node(_)) => Ok(true),
+            Repr::One(Item::Node(_) | Item::JNode(_)) => Ok(true),
             Repr::One(Item::Atomic(a)) => a.effective_boolean_value(),
-            Repr::Many(v) if matches!(v.first(), Some(Item::Node(_))) => {
+            Repr::Many(v)
+                if matches!(
+                    v.first(),
+                    Some(Item::Node(_) | Item::JNode(_))
+                ) =>
+            {
                 Ok(true)
             }
             _ => Err(Error::new(

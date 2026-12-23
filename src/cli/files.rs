@@ -275,6 +275,13 @@ impl TextResolver for Files {
         Ok(entities::expand(&text, Some(uri)).unwrap_or(text))
     }
 
+    fn bytes(&self, uri: &str) -> Result<Vec<u8>> {
+        let none = |e: String| Error::new(ErrorCode::Fout1170, e);
+        let path = path(uri).map_err(none)?;
+        std::fs::read(&path)
+            .map_err(|e| none(format!("{}: {e}", path.display())))
+    }
+
     /// The XML files of a directory, by name.
     fn collection(&self, uri: Option<&str>) -> Option<Vec<String>> {
         let dir = std::fs::read_dir(path(uri?).ok()?).ok()?;

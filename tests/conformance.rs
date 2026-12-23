@@ -34,6 +34,7 @@ fn eval_str(expr: &str, doc: &Document<'_>) -> String {
             exege::xdm::Item::Map(_) => "<map>".into(),
             exege::xdm::Item::Array(_) => "<array>".into(),
             exege::xdm::Item::Function(_) => "<fn>".into(),
+            exege::xdm::Item::JNode(_) => "<jnode>".into(),
         };
         parts.push(s);
     }
@@ -76,7 +77,7 @@ fn qt3_xpath_conformance_values() {
         // array:members)
         ("map:size(map { 'a': 1, 'b': 2 })", "2"),
         ("count(map:entries(map { 'a': 1, 'b': 2 }))", "2"),
-        ("array:members([10, 20])[2]?value", "20"),
+        ("string(array:members([10, 20])[2])", "20"),
         // Types & casts
         ("42 instance of xs:integer", "true"),
         ("42 instance of xs:decimal", "true"),
@@ -148,9 +149,7 @@ fn qt3_xpath_conformance_errors() {
         ("'bad' treat as xs:integer", ErrorCode::Xpdy0050),
         ("matches('a', 'a', 'z')", ErrorCode::Forx0001),
         ("matches('a', '(')", ErrorCode::Forx0002),
-        ("replace('abc', 'a*', 'x')", ErrorCode::Forx0003),
         ("replace('abc', 'a', '$')", ErrorCode::Forx0004),
-        ("tokenize('abc', 'a*')", ErrorCode::Forx0003),
         ("parse-json('{bad}')", ErrorCode::Fojs0001),
         ("zero-or-one((1, 2))", ErrorCode::Forg0003),
         ("one-or-more(())", ErrorCode::Forg0004),

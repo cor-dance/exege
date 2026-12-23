@@ -442,16 +442,28 @@ pub(super) fn parse_xml(
     if text.is_empty() {
         return Ok(Sequence::empty());
     }
-    let text = string_arg(text, ctx)?;
+    let doc = parse(&string_arg(text, ctx)?, ctx, fragment)?;
+    let node = doc.document_node();
+    let id = ctx.docs.store_created(doc, fragment, ctx.static_ctx.base_uri());
+    Ok(Sequence::from(Node::dom(id, node)))
+}
+
+/// Parses an XML document, or the content of one.
+#[cfg(feature = "xml")]
+pub(super) fn parse<'g>(
+    text: &str,
+    ctx: &DynamicContext<'_, 'g>,
+    fragment: bool,
+) -> Result<Document<'g>> {
     let text = if fragment {
-        let body = fragment_body(&text).ok_or_else(|| {
+        let body = fragment_body(text).ok_or_else(|| {
             Error::new(ErrorCode::Fodc0006, "invalid XML text declaration")
         })?;
         format!("<fragment>{body}</fragment>")
     } else {
         // fn:parse-xml receives Unicode. The bytes passed to exi are
         // UTF-8 regardless of the original declaration.
-        let mut text = text;
+        let mut text = text.to_string();
         if let Some(range) = encoding_range(&text) {
             text.replace_range(range, "UTF-8");
         }
@@ -469,9 +481,7 @@ pub(super) fn parse_xml(
             format!("undeclared entity &{name};"),
         ));
     }
-    let node = doc.document_node();
-    let id = ctx.docs.store_created(doc, fragment, ctx.static_ctx.base_uri());
-    Ok(Sequence::from(Node::dom(id, node)))
+    Ok(doc)
 }
 
 // XML 1.0 §4.3.1. An external parsed entity may have a text
@@ -592,13 +602,56 @@ fn ids(
                 ));
             }
         };
+        // `fn:idref` takes each string as one ID.
+        if local == "idref" {
+            wanted.insert(raw.trim().to_string());
+            continue;
+        }
         for key in raw.split_ascii_whitespace().filter(|s| ncname(s)) {
             wanted.insert(key.to_string());
         }
     }
-    // Untyped documents expose xml:id, but no schema IDREF annotations.
     let mut out = Sequence::empty();
-    if local == "idref" || wanted.is_empty() {
+    if wanted.is_empty() {
+        return Ok(out);
+    }
+    // Without a schema, only a DTD and `xml:id` say what is an ID.
+    #[cfg(feature = "xml")]
+    if let Some(types) =
+        view.document().doctype().and_then(|d| library::dtd::ids(d.text))
+    {
+        let mut found: Vec<NodeId> = Vec::new();
+        for id in view.descendants(root) {
+            for a in view.attributes(id) {
+                let xml_id =
+                    view.node_name(a).is_some_and(|n| n.is(XML_NS, "id"));
+                let is_ref = match types.kind(&view, id, a) {
+                    Some(is_ref) => is_ref,
+                    None if xml_id => false,
+                    None => continue,
+                };
+                if is_ref != (local == "idref") {
+                    continue;
+                }
+                let value = view.string_value(a);
+                let hit = if is_ref {
+                    value.split_ascii_whitespace().any(|v| wanted.contains(v))
+                } else {
+                    // The first element with an ID has it.
+                    wanted.remove(value.trim())
+                };
+                if hit {
+                    found.push(if is_ref { a } else { id });
+                }
+            }
+        }
+        found.dedup();
+        return Ok(found
+            .into_iter()
+            .map(|id| Item::from(Node::dom(doc, id)))
+            .collect());
+    }
+    if local == "idref" {
         return Ok(out);
     }
     for id in view.descendants(root) {

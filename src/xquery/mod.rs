@@ -47,7 +47,6 @@
 //! ```
 
 pub mod ast;
-mod build;
 mod check;
 mod construct;
 pub(crate) mod eval;

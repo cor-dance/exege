@@ -199,6 +199,56 @@ pub fn named_envs(doc: &Document<'_>, base: &Path) -> Envs {
         .collect()
 }
 
+pub const CASEBLIND: &str =
+    "http://www.w3.org/2010/09/qt-fots-catalog/collation/caseblind";
+pub const HTML_ASCII: &str = "http://www.w3.org/2005/xpath-functions/collation/html-ascii-case-insensitive";
+
+/// The modules a case supplies, by namespace and location.
+#[cfg(feature = "xquery")]
+pub struct Modules(Vec<(String, String, PathBuf)>);
+
+#[cfg(feature = "xquery")]
+impl Modules {
+    pub fn new(doc: &Document<'_>, case: NodeId, base: &Path) -> Self {
+        let modules = elements(doc, case)
+            .filter(|&id| doc.node_name(id) == "module")
+            .map(|id| {
+                let path = base.join(doc.attribute(id, "file").unwrap());
+                let location = match doc.attribute(id, "location") {
+                    Some(l) if l.contains(':') => l,
+                    Some(l) => file_url(&base.join(l)),
+                    None => file_url(&path),
+                };
+                (doc.attribute(id, "uri").unwrap(), location, path)
+            });
+        Modules(modules.collect())
+    }
+}
+
+#[cfg(feature = "xquery")]
+impl exege::xquery::ModuleResolver for Modules {
+    fn modules(
+        &self,
+        uri: &str,
+        hints: &[String],
+    ) -> exege::Result<Vec<exege::xquery::ModuleSource>> {
+        let all: Vec<_> = self.0.iter().filter(|(u, _, _)| u == uri).collect();
+        let hinted: Vec<_> = all
+            .iter()
+            .copied()
+            .filter(|(_, location, _)| hints.contains(location))
+            .collect();
+        let found = if hinted.is_empty() { all } else { hinted };
+        Ok(found
+            .into_iter()
+            .map(|(_, location, path)| exege::xquery::ModuleSource {
+                location: Some(location.as_str().into()),
+                text: fs::read_to_string(path).unwrap().into(),
+            })
+            .collect())
+    }
+}
+
 /// Catalog resources and resolved file URLs.
 pub struct Files {
     pub resources: Vec<(String, PathBuf, Option<String>)>,
@@ -210,6 +260,23 @@ impl TextResolver for Files {
         uri: &str,
         encoding: Option<&str>,
     ) -> exege::Result<String> {
+        let (bytes, declared) = self.read(uri)?;
+        decode(&bytes, encoding.or(declared.as_deref())).ok_or_else(|| {
+            let code = match encoding {
+                Some(_) => ErrorCode::Fout1190,
+                None => ErrorCode::Fout1200,
+            };
+            Error::new(code, "cannot decode")
+        })
+    }
+
+    fn bytes(&self, uri: &str) -> exege::Result<Vec<u8>> {
+        self.read(uri).map(|(bytes, _)| bytes)
+    }
+}
+
+impl Files {
+    fn read(&self, uri: &str) -> exege::Result<(Vec<u8>, Option<String>)> {
         let missing = || Error::new(ErrorCode::Fout1170, "no such resource");
         let (path, declared) =
             match self.resources.iter().find(|(u, _, _)| u == uri) {
@@ -220,13 +287,7 @@ impl TextResolver for Files {
                 None => return Err(missing()),
             };
         let bytes = fs::read(path).map_err(|_| missing())?;
-        decode(&bytes, encoding.or(declared.as_deref())).ok_or_else(|| {
-            let code = match encoding {
-                Some(_) => ErrorCode::Fout1190,
-                None => ErrorCode::Fout1200,
-            };
-            Error::new(code, "cannot decode")
-        })
+        Ok((bytes, declared))
     }
 }
 
@@ -409,6 +470,17 @@ pub fn check(
             let xml = match xml.strip_prefix("<?xml") {
                 Some(rest) => &rest[rest.find("?>").map_or(0, |i| i + 2)..],
                 None => xml,
+            };
+            // Not in the schema of the catalogue, but some tests say
+            // it.
+            let squeezed;
+            let xml = match doc.attribute(id, "normalize-space").as_deref() {
+                Some("true") => {
+                    let parts = xml.split('<').map(str::trim);
+                    squeezed = parts.collect::<Vec<_>>().join("<");
+                    &squeezed
+                }
+                _ => xml,
             };
             let want = match expected_xml(ctx, xml) {
                 Ok(want) => want,

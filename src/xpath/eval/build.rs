@@ -1,4 +1,4 @@
-// src/xquery/build.rs
+// src/xpath/eval/build.rs
 //
 // Node constructors
 // Copyright © 2026 Arc Riley
@@ -26,20 +26,80 @@
 
 use alloc::boxed::Box;
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use exi::OwnedName;
 use exi::dom::{Document, NodeId};
 
-use super::ast::*;
-use super::eval::{Host, flatten, joined, parts};
-use super::parser::error;
 use crate::xdm::tree::Detached;
 use crate::xdm::{Atomic, Item, Node, Sequence, TreeView, XdmNodeKind};
-use crate::xpath::DynamicContext;
 use crate::xpath::eval::{eval_expr, ncname};
-use crate::{ErrorCode, Result};
+use crate::xpath::{DynamicContext, Expr, HostFunctions, NodeKind, QNameRef};
+#[cfg(feature = "xquery")]
+use crate::xquery::{
+    ast::{DirContent, DirElement},
+    eval::parts,
+};
+use crate::{Error, ErrorCode, Result};
+
+pub(crate) mod types;
+use types::*;
+
+fn error(code: ErrorCode, message: &'static str) -> Error {
+    Error::new(code, message)
+}
+
+pub(crate) type Host<'a, 'g> = Option<&'a dyn HostFunctions<'g>>;
+
+/// Atomizes a value that may hold one item.
+pub(crate) fn optional_atomic(
+    seq: &Sequence,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Option<Atomic>> {
+    let mut atoms = ctx.docs().atomize_sequence(seq, ctx.atomization())?;
+    if atoms.len() > 1 {
+        return Err(error(
+            ErrorCode::Xpty0004,
+            "expected at most one atomic value",
+        ));
+    }
+    Ok(atoms.pop())
+}
+
+/// The atomized items of `seq`, separated by spaces.
+pub(crate) fn joined(
+    seq: &Sequence,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<String> {
+    let mut out = String::new();
+    let atoms = ctx.docs().atomize_sequence(seq, ctx.atomization())?;
+    for (i, atom) in atoms.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(&atom.to_xpath_string());
+    }
+    Ok(out)
+}
+
+/// Calls `f` on every item, with arrays replaced by their members.
+pub(crate) fn flatten(
+    seq: &Sequence,
+    f: &mut dyn FnMut(&Item) -> Result<()>,
+) -> Result<()> {
+    for item in seq.iter() {
+        match item {
+            Item::Array(a) => {
+                a.members().iter().try_for_each(|m| flatten(m, f))?
+            }
+            Item::JNode(n) => flatten(n.value(), f)?,
+            item => f(item)?,
+        }
+    }
+    Ok(())
+}
 
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
@@ -75,7 +135,8 @@ struct Open<'a> {
     text: String,
 }
 
-pub(super) fn element<'g>(
+#[cfg(feature = "xquery")]
+pub(crate) fn element<'g>(
     e: &DirElement,
     ctx: &DynamicContext<'_, 'g>,
     host: Host<'_, 'g>,
@@ -85,7 +146,7 @@ pub(super) fn element<'g>(
     Ok(b.finish(id, false))
 }
 
-pub(super) fn node<'g>(
+pub(crate) fn node<'g>(
     n: &NodeConstructor,
     ctx: &DynamicContext<'_, 'g>,
     host: Host<'_, 'g>,
@@ -147,6 +208,59 @@ pub(super) fn node<'g>(
     Ok(b.finish(id, false))
 }
 
+/// A computed constructor of XPath 4.0 §4.13.2.
+pub(crate) fn computed<'g>(
+    kind: NodeKind,
+    name: &Option<Rc<Expr>>,
+    content: &Option<Rc<Expr>>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Host<'_, 'g>,
+) -> Result<Sequence> {
+    let mut statics = ctx.static_context().clone();
+    if statics.default_element_namespace() == "##any" {
+        statics.set_default_element_namespace("");
+    }
+    let name = match name.as_deref() {
+        // The name of an element has the default namespace.
+        Some(Expr::QName(q)) => {
+            let full = if kind == NodeKind::Element {
+                statics.resolve_element_name(q)?
+            } else {
+                statics.resolve_attr_name(q)?
+            };
+            let prefix = match q {
+                QNameRef::Prefixed { prefix: Some(p), .. } => &**p,
+                _ => "",
+            };
+            Some(ConstructorName::Fixed(full.with_prefix(prefix)))
+        }
+        Some(e) => Some(ConstructorName::Computed(e.clone())),
+        None => None,
+    };
+    let n = NodeConstructor {
+        kind: match kind {
+            NodeKind::Document => Constructor::Document,
+            NodeKind::Element => Constructor::Element,
+            NodeKind::Attribute => Constructor::Attribute,
+            NodeKind::Text => Constructor::Text,
+            NodeKind::Comment => Constructor::Comment,
+            NodeKind::ProcessingInstruction => {
+                Constructor::ProcessingInstruction
+            }
+            NodeKind::Namespace => Constructor::Namespace,
+        },
+        name,
+        content: content.as_deref().cloned(),
+        scope: Scope {
+            statics: Rc::new(statics),
+            outer: Rc::default(),
+            preserve: true,
+            inherit: true,
+        },
+    };
+    node(&n, ctx, host)
+}
+
 fn content<'g>(
     n: &NodeConstructor,
     ctx: &DynamicContext<'_, 'g>,
@@ -184,6 +298,7 @@ fn qname<'g>(
         Atomic::String(s)
         | Atomic::DerivedString(s, _)
         | Atomic::UntypedAtomic(s) => s,
+        Atomic::AnyUri(s) if !ctx.static_context().is_xpath31() => s,
         _ => {
             return Err(error(
                 ErrorCode::Xpty0004,
@@ -267,7 +382,7 @@ fn namespace_binding<'g>(
         }
         Some(ConstructorName::Computed(e)) => {
             let value = eval_expr(e, ctx, host)?;
-            match super::eval::optional_atomic(&value, ctx)? {
+            match optional_atomic(&value, ctx)? {
                 None => String::new(),
                 Some(
                     Atomic::String(s)
@@ -746,6 +861,7 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
         self.close(open).map(drop)
     }
 
+    #[cfg(feature = "xquery")]
     fn element(
         &mut self,
         e: &DirElement,
@@ -816,6 +932,9 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
             Atomic::String(s)
             | Atomic::DerivedString(s, _)
             | Atomic::UntypedAtomic(s) => String::from(s.trim()),
+            Atomic::AnyUri(s) if !ctx.static_context().is_xpath31() => {
+                String::from(s.trim())
+            }
             _ => {
                 return Err(error(
                     ErrorCode::Xpty0004,

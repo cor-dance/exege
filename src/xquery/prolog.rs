@@ -169,6 +169,7 @@ pub(crate) fn parse(source: &str, statics: &StaticContext) -> Result<Module> {
         tokens: Vec::new(),
         pos: 0,
         lex_err: None,
+        open_records: false,
         xq: Some(Box::new(State {
             sc: sc.clone(),
             function_ns: FN_NS.into(),
@@ -634,7 +635,7 @@ impl Parser<'_> {
 
     fn function(&mut self, m: &mut Module, private: bool) -> Result<()> {
         let q = self.parse_qname()?;
-        Self::check_function_name(&q)?;
+        self.check_function_name(&q)?;
         let name = owned(&self.state().resolve(q, NameUse::Function)?);
         self.expect(&TokenKind::LParen, "'('")?;
         let mut params: Params = Vec::new();

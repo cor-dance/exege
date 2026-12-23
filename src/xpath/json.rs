@@ -105,6 +105,9 @@ pub struct JsonOptions {
     pub duplicates: Duplicates,
     /// Keep JSON escapes for special characters in strings.
     pub escape: bool,
+    /// Takes U+0001 to U+001F as characters, as XPath 4.0 does, and
+    /// not only those XML 1.0 has.
+    pub controls: bool,
 }
 
 impl Default for JsonOptions {
@@ -113,6 +116,7 @@ impl Default for JsonOptions {
             liberal: false,
             duplicates: Duplicates::UseFirst,
             escape: false,
+            controls: false,
         }
     }
 }
@@ -507,7 +511,10 @@ impl Parser<'_, '_> {
                     let c = self.escape()?;
                     if self.options.escape && is_special(c) {
                         push_escape(&mut out, c);
-                    } else if self.options.escape || is_xml_char(c) {
+                    } else if self.options.escape
+                        || is_xml_char(c)
+                        || self.options.controls && (1..0x20).contains(&c)
+                    {
                         out.push(char::from_u32(c).unwrap());
                     } else {
                         // Escapes are ASCII, so this slice is UTF-8.
@@ -672,7 +679,7 @@ pub fn xml_to_json(
     id: NodeId,
     indent: bool,
 ) -> Result<String> {
-    xml_to_json_with(view, id, indent, false)
+    xml_to_json_with(view, id, indent, false, true)
 }
 
 pub(crate) fn xml_to_json_with(
@@ -680,9 +687,10 @@ pub(crate) fn xml_to_json_with(
     id: NodeId,
     indent: bool,
     xpath31: bool,
+    solidus: bool,
 ) -> Result<String> {
-    let mut w =
-        JsonWriter { view, out: String::new(), indent, depth: 0, xpath31 };
+    let out = String::new();
+    let mut w = JsonWriter { view, out, indent, depth: 0, xpath31, solidus };
     let el = match view.kind(id) {
         Some(XdmNodeKind::Document) => {
             let mut els = w.element_children(id)?.into_iter();
@@ -711,6 +719,8 @@ enum Parent {
 
 struct JsonWriter<'v, 'd, 'g> {
     xpath31: bool,
+    /// Writes `/` as `\/`.
+    solidus: bool,
     view: &'v TreeView<'d, 'g>,
     out: String,
     indent: bool,
@@ -803,14 +813,16 @@ impl JsonWriter<'_, '_, '_> {
             (Parent::Map, None) => {
                 return Err(invalid("map entry without a key"));
             }
-            (Parent::Map, Some(k)) => Some(json_string(&k, escaped_key)?),
+            (Parent::Map, Some(k)) => {
+                Some(json_string(&k, escaped_key, self.solidus)?)
+            }
             _ => None,
         };
         match local {
             "map" => self.container(id, '{', '}', Parent::Map)?,
             "array" => self.container(id, '[', ']', Parent::Array)?,
             "string" => {
-                let s = json_string(&self.text(id)?, escaped)?;
+                let s = json_string(&self.text(id)?, escaped, self.solidus)?;
                 self.out.push_str(&s);
             }
             "number" => {
@@ -937,7 +949,7 @@ fn double(t: &str) -> Option<f64> {
 
 /// Quotes `s` as a JSON string. If `escaped`, `s` already holds JSON
 /// escapes: they are checked (FOJS0007) and copied.
-fn json_string(s: &str, escaped: bool) -> Result<String> {
+fn json_string(s: &str, escaped: bool, solidus: bool) -> Result<String> {
     let bad = |msg: &'static str| Error::new(ErrorCode::Fojs0007, msg);
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -965,7 +977,7 @@ fn json_string(s: &str, escaped: bool) -> Result<String> {
                 }
             }
             '"' => out.push_str("\\\""),
-            '/' => out.push_str("\\/"),
+            '/' if solidus => out.push_str("\\/"),
             c if is_special(c as u32) => push_escape(&mut out, c as u32),
             c => out.push(c),
         }

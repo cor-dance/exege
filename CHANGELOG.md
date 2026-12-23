@@ -6,6 +6,18 @@ All notable changes to `exege` are documented in this file.
 
 ### Added
 
+- **XPath 4.0**: the rest of the language and of the F&O 4.0 functions.
+  New are JNodes (`Item::JNode`) and paths over maps and arrays, record
+  and enumeration types, keyword arguments, pipelines, string templates,
+  `fn:update`, `fn:element-to-map`, CSV, dates as records, hashes and
+  `fn:invisible-xml` (Invisible XML 1.0).
+- `xpath::parse_xpath31` reads an expression by the rules of 3.1.
+- `fn:doc` and `fn:parse-xml` take options. `dtd-validation` checks a
+  document against its DTD, and `trust-external` reads external DTDs and
+  entities. `fn:id` and `fn:idref` use the ID types of a DTD.
+- `html` feature: `fn:parse-html` and `fn:html-doc`.
+- `fn:format-dateTime` knows time zones by name (Unix, with `std`).
+- `tests/w3c_xpath.rs` runs the QT4CG catalogue for XPath 4.0.
 - **The `exege` command (`cli` feature)**: `exege xpath`, `exege xslt`
   and `exege xquery` for XML and EXI files.
 - XPath 1.0 compatibility mode, for stylesheets and elements with
@@ -25,6 +37,15 @@ All notable changes to `exege` are documented in this file.
 
 ### Changed
 
+- `Item` has the new variant `JNode`. A `match` on `Item` needs an arm
+  for it.
+- `parse` follows XPath 4.0 where it differs from 3.1. A step on
+  something that is not a node is `XPTY0004`. Numbers compare exactly, so
+  `1.1 eq 1.1e0` is false. The parameter types of function types are
+  invariant. `fn:replace` accepts a pattern that matches nothing.
+- Modules and stylesheets that `fn:load-xquery-module` and
+  `fn:transform` load read no external resources, unless the option
+  `trusted` is true. Before 4.0 this does not apply.
 - The syntax tree in `xquery::ast` is new. `XQExpr` replaces the old
   types, and `xpath::Expr` has an `XQuery` variant with the feature on.
 - Query results may be any mix of items. Constructed nodes live in the

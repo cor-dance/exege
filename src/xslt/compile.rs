@@ -28,7 +28,7 @@ pub(super) use crate::xpath::eval::ncname;
 use crate::xpath::eval::{BareFunctions, NamedType};
 use crate::xpath::{
     BinaryOp, DecimalFormat, DynamicContext, Expr, HostFunctions, NameTest,
-    QNameRef, SequenceType, StaticContext, parse,
+    QNameRef, SequenceType, StaticContext, parse, parser::parse_xslt,
 };
 use crate::xslt::avt::ValueTemplate;
 use crate::xslt::package::{
@@ -5060,7 +5060,8 @@ fn xpath(
     view: &TreeView<'_, '_>,
     state: &CompileState,
 ) -> Result<Expr> {
-    let expr = parse(raw).map_err(|e| located(e, raw, el, view, state))?;
+    let expr =
+        parse_xslt(raw).map_err(|e| located(e, raw, el, view, state))?;
     state.check([&expr], el, view)?;
     Ok(expr)
 }

@@ -80,6 +80,13 @@ impl Walk<'_> {
         let bound = self.scope.len();
         match expr {
             Expr::Literal(_) | Expr::ContextItem | Expr::Root => {}
+            Expr::Argument { .. }
+            | Expr::Pipeline { .. }
+            | Expr::ButWith { .. }
+            | Expr::MethodCall { .. }
+            | Expr::DynamicStep { .. }
+            | Expr::Construct { .. }
+            | Expr::Namespaces { .. } => self.all(expr.parts())?,
             Expr::QName(q) => {
                 self.sc.resolve_var_name(q)?;
             }
@@ -115,7 +122,10 @@ impl Walk<'_> {
                 self.all(predicates)?;
             }
             Expr::MapConstructor(entries) => {
-                self.all(entries.iter().flat_map(|(k, v)| [k, v]))?;
+                let parts = entries
+                    .iter()
+                    .flat_map(|(k, v)| core::iter::once(k).chain(v));
+                self.all(parts)?;
             }
             Expr::Sequence(items) | Expr::ArrayConstructor { items, .. } => {
                 self.all(items)?;

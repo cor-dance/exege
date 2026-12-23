@@ -594,7 +594,6 @@ impl<'d, 'g> TreeView<'d, 'g> {
         self
     }
 
-    #[cfg(any(feature = "xquery", feature = "xslt"))]
     pub(crate) fn has_isolated(&self) -> bool {
         self.detached.is_some_and(|d| !d.isolated.is_empty())
     }
@@ -1479,6 +1478,21 @@ impl<'d, 'g> DocSet<'d, 'g> {
         self.store_created(doc, false, None)
     }
 
+    /// Adds a document that `fn:doc` read with other options than
+    /// usual. `key` finds it again, and its URL alone does not.
+    #[cfg(feature = "xml")]
+    pub(crate) fn add_variant(&self, doc: Document<'g>, key: &str) -> DocId {
+        let url: Box<str> = doc.url().unwrap_or_default().into();
+        let known = self.created.urls.borrow().contains_key(&url);
+        let id = self.add_created(doc);
+        let mut urls = self.created.urls.borrow_mut();
+        if !known {
+            urls.remove(&url);
+        }
+        urls.insert(key.into(), id);
+        id
+    }
+
     #[cfg(feature = "xslt")]
     pub(crate) fn add_fragment(&self, doc: Document<'g>) -> DocId {
         self.store_created(doc, true, None)
@@ -1617,6 +1631,10 @@ impl<'d, 'g> DocSet<'d, 'g> {
                 }
                 Ok(())
             }
+            Item::JNode(n) => n
+                .value()
+                .iter()
+                .try_for_each(|sub| self.push_atomized(sub, mode, out)),
             Item::Map(_) | Item::Function(_) => Err(Error::new(
                 ErrorCode::Foty0013,
                 "cannot atomize a function item",

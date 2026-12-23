@@ -124,6 +124,11 @@ impl Default for TransformOptions {
     }
 }
 
+/// What `fn:transform` hands on: its documents, and its resolver if it
+/// trusts the stylesheet.
+pub(crate) type Caller<'t, 'g> =
+    (&'t DocSet<'t, 'g>, Option<Rc<dyn TextResolver + 't>>);
+
 /// The resolver for `fn:unparsed-text` and `fn:json-doc`.
 #[derive(Clone)]
 struct TextSource(Rc<dyn TextResolver>);
@@ -1117,6 +1122,22 @@ impl Stylesheet {
         docs: Option<&DocSet<'_, 'g>>,
         tree: Option<bool>,
     ) -> Result<Outputs<'g>> {
+        let docs = docs.map(|docs| (docs, None));
+        self.run_within(source, opts, doc_resolver, fragment, docs, tree)
+    }
+
+    /// Runs with the documents of a caller and its resolver for others.
+    pub(crate) fn run_within<'t, 'g>(
+        &self,
+        source: &'t Document<'g>,
+        opts: &TransformOptions,
+        doc_resolver: Option<&'t dyn DocumentResolver<'g>>,
+        fragment: bool,
+        caller: Option<Caller<'t, 'g>>,
+        tree: Option<bool>,
+    ) -> Result<Outputs<'g>> {
+        let text = caller.as_ref().and_then(|(_, text)| text.clone());
+        let docs = caller.map(|(docs, _)| docs);
         let mut moved = opts.clone();
         let stripped;
         let rules = self.space_rules(0);
@@ -1256,6 +1277,8 @@ impl Stylesheet {
         }
         if let Some(TextSource(text)) = &opts.text {
             base_ctx = base_ctx.with_text_resolver(text.clone());
+        } else if let Some(text) = text {
+            base_ctx = base_ctx.with_text_resolver(text);
         }
         let mut ext_docs: Vec<(Box<str>, DocId)> = Vec::new();
         if let Some(res) = doc_resolver {
@@ -5044,6 +5067,13 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         )?;
                     }
                 }
+                Item::JNode(n) => self.emit_items(
+                    n.value(),
+                    ctx,
+                    mode,
+                    tunnel_params,
+                    builder,
+                )?,
                 Item::Map(_) | Item::Function(_) => {
                     return Err(Error::new(
                         ErrorCode::Xtde0450,
@@ -6607,6 +6637,7 @@ fn is_empty_item(item: &Item, ctx: &DynamicContext<'_, '_>) -> bool {
         Item::Atomic(a) => a.to_xpath_string().is_empty(),
         Item::Map(m) => m.is_empty(),
         Item::Array(a) => a.is_empty(),
+        Item::JNode(n) => n.value().is_empty(),
         Item::Function(_) => false,
     }
 }

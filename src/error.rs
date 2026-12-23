@@ -85,6 +85,70 @@ pub enum ErrorCode {
     Xqdy0137,
     /// `err:FOAR0001`: division by zero.
     Foar0001,
+    /// `err:FOCA0003`: an integer too large.
+    Foca0003,
+    /// `err:FOCA0006`: too many digits of precision.
+    Foca0006,
+    /// `err:FOCH0004`: a collation without collation units.
+    Foch0004,
+    /// `err:FOCV0001`: invalid CSV.
+    Focv0001,
+    /// `err:FOCV0002`: an invalid CSV delimiter.
+    Focv0002,
+    /// `err:FOCV0004`: a repeated CSV delimiter.
+    Focv0004,
+    /// `err:FODC0003`: a function not defined as deterministic.
+    Fodc0003,
+    /// `err:FODC0008`: an invalid value of a validation option.
+    Fodc0008,
+    /// `err:FODC0009`: no support for XSD validation.
+    Fodc0009,
+    /// `err:FODC0010`: no support for serialization.
+    Fodc0010,
+    /// `err:FODC0011`: HTML that cannot be parsed.
+    Fodc0011,
+    /// `err:FODC0013`: no XML parser with the options asked for.
+    Fodc0013,
+    /// `err:FODC0014`: a document invalid against its schema.
+    Fodc0014,
+    /// `err:FODC0015`: an invalid schema.
+    Fodc0015,
+    /// `err:FODC0016`: a resource that the call is not trusted to read.
+    Fodc0016,
+    /// `err:FODT0004`: no time zone information.
+    Fodt0004,
+    /// `err:FODT0005`: components that make no date or time.
+    Fodt0005,
+    /// `err:FOHA0001`: an unknown hash algorithm.
+    Foha0001,
+    /// `err:FOIX0001`: an invalid ixml grammar.
+    Foix0001,
+    /// `err:FOIX0002`: input that a grammar does not accept.
+    Foix0002,
+    /// `err:FOIX0003`: an ixml error.
+    Foix0003,
+    /// `err:FOJS0008`: an element that has no conversion.
+    Fojs0008,
+    /// `err:FOJS0009`: a value that has no element.
+    Fojs0009,
+    /// `err:FOJS0010`: an invalid conversion plan.
+    Fojs0010,
+    /// `err:FOPA0001`: an origin that is no ancestor.
+    Fopa0001,
+    /// `err:FORG0009`: a base URI that is not absolute.
+    Forg0009,
+    /// `err:FORG0011`: a radix outside 2 to 36.
+    Forg0011,
+    /// `err:FORG0012`: digits that the radix does not have.
+    Forg0012,
+    /// `err:FOUP0003`: an update of a node outside the tree.
+    Foup0003,
+    /// `err:FOUP0004`: an update of the wrong kind.
+    Foup0004,
+    /// `err:FOUR0001`: an invalid URI.
+    Four0001,
+    /// `err:XQST0140`: a type that refers to itself.
+    Xqst0140,
     /// `err:FOAR0002`: numeric overflow or underflow.
     Foar0002,
     /// `err:FODC0002`: error retrieving document via `fn:doc()`.
@@ -136,6 +200,14 @@ pub enum ErrorCode {
     Sere0022,
     /// `err:SERE0023`: a sequence of more than one item in JSON output.
     Sere0023,
+    /// `err:SERE0006`: a character that the XML version of the output
+    /// does not have.
+    Sere0006,
+    /// `err:SERE0024`: canonical output is not possible.
+    Sere0024,
+    /// `err:SERE0025`: the CSV output method was given something other
+    /// than rows.
+    Sere0025,
     /// `err:FOJS0001`: JSON syntax error in `fn:parse-json`.
     Fojs0001,
     /// `err:FOJS0003`: duplicate keys in JSON input.
@@ -195,6 +267,8 @@ pub enum ErrorCode {
     Xpst0017,
     /// `err:XPST0081`: unbound namespace prefix.
     Xpst0081,
+    /// `err:XPST0154`: a prefix after an empty `Q{}`.
+    Xpst0154,
     /// `err:XPST0080`: invalid cast target.
     Xpst0080,
     /// `err:XPDY0002`: missing dynamic context item.
@@ -635,10 +709,6 @@ pub enum ErrorCode {
     Foqm0006,
     /// `err:FODC0007`: invalid base URI for parsing.
     Fodc0007,
-    /// `err:FODC0016`: invalid document option.
-    Fodc0016,
-    /// `err:FODC0013`: a DTD is required.
-    Fodc0013,
     /// `err:XTSE3300`: accumulator rules conflict.
     Xtse3300,
     /// `err:FODC0004`: invalid collection URI.
@@ -1063,6 +1133,38 @@ impl ErrorCode {
             "XPTY0018" => ErrorCode::Xpty0018,
             "XQDY0137" => ErrorCode::Xqdy0137,
             "FOAR0001" => ErrorCode::Foar0001,
+            "FOCA0003" => ErrorCode::Foca0003,
+            "FOCA0006" => ErrorCode::Foca0006,
+            "FOCH0004" => ErrorCode::Foch0004,
+            "FOCV0001" => ErrorCode::Focv0001,
+            "FOCV0002" => ErrorCode::Focv0002,
+            "FOCV0004" => ErrorCode::Focv0004,
+            "FODC0003" => ErrorCode::Fodc0003,
+            "FODC0008" => ErrorCode::Fodc0008,
+            "FODC0009" => ErrorCode::Fodc0009,
+            "FODC0010" => ErrorCode::Fodc0010,
+            "FODC0011" => ErrorCode::Fodc0011,
+            "FODC0013" => ErrorCode::Fodc0013,
+            "FODC0016" => ErrorCode::Fodc0016,
+            "FODC0014" => ErrorCode::Fodc0014,
+            "FODC0015" => ErrorCode::Fodc0015,
+            "FODT0004" => ErrorCode::Fodt0004,
+            "FODT0005" => ErrorCode::Fodt0005,
+            "FOHA0001" => ErrorCode::Foha0001,
+            "FOIX0001" => ErrorCode::Foix0001,
+            "FOIX0002" => ErrorCode::Foix0002,
+            "FOIX0003" => ErrorCode::Foix0003,
+            "FOJS0008" => ErrorCode::Fojs0008,
+            "FOJS0009" => ErrorCode::Fojs0009,
+            "FOJS0010" => ErrorCode::Fojs0010,
+            "FOPA0001" => ErrorCode::Fopa0001,
+            "FORG0009" => ErrorCode::Forg0009,
+            "FORG0011" => ErrorCode::Forg0011,
+            "FORG0012" => ErrorCode::Forg0012,
+            "FOUP0003" => ErrorCode::Foup0003,
+            "FOUP0004" => ErrorCode::Foup0004,
+            "FOUR0001" => ErrorCode::Four0001,
+            "XQST0140" => ErrorCode::Xqst0140,
             "FOAR0002" => ErrorCode::Foar0002,
             "FODC0002" => ErrorCode::Fodc0002,
             "FODC0001" => ErrorCode::Fodc0001,
@@ -1084,6 +1186,9 @@ impl ErrorCode {
             "SEPM0018" => ErrorCode::Sepm0018,
             "SEPM0019" => ErrorCode::Sepm0019,
             "SENR0001" => ErrorCode::Senr0001,
+            "SERE0006" => ErrorCode::Sere0006,
+            "SERE0024" => ErrorCode::Sere0024,
+            "SERE0025" => ErrorCode::Sere0025,
             "SERE0020" => ErrorCode::Sere0020,
             "SERE0021" => ErrorCode::Sere0021,
             "SERE0022" => ErrorCode::Sere0022,
@@ -1117,6 +1222,7 @@ impl ErrorCode {
             "XPST0008" => ErrorCode::Xpst0008,
             "XPST0017" => ErrorCode::Xpst0017,
             "XPST0081" => ErrorCode::Xpst0081,
+            "XPST0154" => ErrorCode::Xpst0154,
             "XPST0080" => ErrorCode::Xpst0080,
             "XPDY0002" => ErrorCode::Xpdy0002,
             "XPDY0050" => ErrorCode::Xpdy0050,
@@ -1321,8 +1427,6 @@ impl ErrorCode {
             "XTSE3032" => ErrorCode::Xtse3032,
             "XTSE3004" => ErrorCode::Xtse3004,
             "FODC0007" => ErrorCode::Fodc0007,
-            "FODC0016" => ErrorCode::Fodc0016,
-            "FODC0013" => ErrorCode::Fodc0013,
             "XTSE3300" => ErrorCode::Xtse3300,
             "XTSE1580" => ErrorCode::Xtse1580,
             "XTSE1590" => ErrorCode::Xtse1590,
@@ -1508,6 +1612,38 @@ impl ErrorCode {
             ErrorCode::Xpty0018 => "XPTY0018",
             ErrorCode::Xqdy0137 => "XQDY0137",
             ErrorCode::Foar0001 => "FOAR0001",
+            ErrorCode::Foca0003 => "FOCA0003",
+            ErrorCode::Foca0006 => "FOCA0006",
+            ErrorCode::Foch0004 => "FOCH0004",
+            ErrorCode::Focv0001 => "FOCV0001",
+            ErrorCode::Focv0002 => "FOCV0002",
+            ErrorCode::Focv0004 => "FOCV0004",
+            ErrorCode::Fodc0003 => "FODC0003",
+            ErrorCode::Fodc0008 => "FODC0008",
+            ErrorCode::Fodc0009 => "FODC0009",
+            ErrorCode::Fodc0010 => "FODC0010",
+            ErrorCode::Fodc0011 => "FODC0011",
+            ErrorCode::Fodc0013 => "FODC0013",
+            ErrorCode::Fodc0016 => "FODC0016",
+            ErrorCode::Fodc0014 => "FODC0014",
+            ErrorCode::Fodc0015 => "FODC0015",
+            ErrorCode::Fodt0004 => "FODT0004",
+            ErrorCode::Fodt0005 => "FODT0005",
+            ErrorCode::Foha0001 => "FOHA0001",
+            ErrorCode::Foix0001 => "FOIX0001",
+            ErrorCode::Foix0002 => "FOIX0002",
+            ErrorCode::Foix0003 => "FOIX0003",
+            ErrorCode::Fojs0008 => "FOJS0008",
+            ErrorCode::Fojs0009 => "FOJS0009",
+            ErrorCode::Fojs0010 => "FOJS0010",
+            ErrorCode::Fopa0001 => "FOPA0001",
+            ErrorCode::Forg0009 => "FORG0009",
+            ErrorCode::Forg0011 => "FORG0011",
+            ErrorCode::Forg0012 => "FORG0012",
+            ErrorCode::Foup0003 => "FOUP0003",
+            ErrorCode::Foup0004 => "FOUP0004",
+            ErrorCode::Four0001 => "FOUR0001",
+            ErrorCode::Xqst0140 => "XQST0140",
             ErrorCode::Foar0002 => "FOAR0002",
             ErrorCode::Fodc0002 => "FODC0002",
             ErrorCode::Fodc0001 => "FODC0001",
@@ -1529,6 +1665,9 @@ impl ErrorCode {
             ErrorCode::Sepm0018 => "SEPM0018",
             ErrorCode::Sepm0019 => "SEPM0019",
             ErrorCode::Senr0001 => "SENR0001",
+            ErrorCode::Sere0006 => "SERE0006",
+            ErrorCode::Sere0024 => "SERE0024",
+            ErrorCode::Sere0025 => "SERE0025",
             ErrorCode::Sere0020 => "SERE0020",
             ErrorCode::Sere0021 => "SERE0021",
             ErrorCode::Sere0022 => "SERE0022",
@@ -1562,6 +1701,7 @@ impl ErrorCode {
             ErrorCode::Xpst0008 => "XPST0008",
             ErrorCode::Xpst0017 => "XPST0017",
             ErrorCode::Xpst0081 => "XPST0081",
+            ErrorCode::Xpst0154 => "XPST0154",
             ErrorCode::Xpst0080 => "XPST0080",
             ErrorCode::Xpdy0002 => "XPDY0002",
             ErrorCode::Xpdy0050 => "XPDY0050",
@@ -1766,8 +1906,6 @@ impl ErrorCode {
             ErrorCode::Xtse3032 => "XTSE3032",
             ErrorCode::Xtse3004 => "XTSE3004",
             ErrorCode::Fodc0007 => "FODC0007",
-            ErrorCode::Fodc0016 => "FODC0016",
-            ErrorCode::Fodc0013 => "FODC0013",
             ErrorCode::Xtse3300 => "XTSE3300",
             ErrorCode::Xtse1580 => "XTSE1580",
             ErrorCode::Xtse1590 => "XTSE1590",

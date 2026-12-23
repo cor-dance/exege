@@ -254,6 +254,17 @@ fn parse_with<'g>(
         };
         let arg = Sequence::from(Atomic::string(escape));
         let out = eval_call_item(f, &[arg], ctx, host)?;
+        if !ctx.static_ctx.xpath31 {
+            return match out.first() {
+                Some(Item::Map(_) | Item::Function(_)) if out.len() == 1 => {
+                    Err(Error::new(
+                        ErrorCode::Foty0013,
+                        "the fallback function gave a function",
+                    ))
+                }
+                _ => Ok(single_atomic(&out, ctx)?.to_xpath_string()),
+            };
+        }
         match out.first().and_then(Item::as_atomic) {
             Some(
                 Atomic::String(s)
@@ -282,8 +293,10 @@ fn parse_json<'g>(
     ctx: &DynamicContext<'_, 'g>,
     host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
-    let map = options(options_seq)?;
-    let (opts, fallback) = json_options(map, Duplicates::UseFirst)?;
+    let checked = checked_options(options_seq, &PARSE_JSON, ctx)?;
+    let map = options(checked.as_ref().or(options_seq))?;
+    let (mut opts, fallback) = json_options(map, Duplicates::UseFirst)?;
+    opts.controls = !ctx.static_ctx.xpath31;
     if opts.duplicates == Duplicates::Retain {
         return Err(Error::new(
             ErrorCode::Fojs0005,
@@ -296,8 +309,28 @@ fn parse_json<'g>(
         return Ok(Sequence::empty());
     };
     let json = parse_with(&text, &opts, fallback, ctx, host)?;
+    let format = get(map, "number-format")
+        .and_then(Sequence::first)
+        .and_then(Item::as_atomic)
+        .map(Atomic::to_xpath_string);
     let mut number = |n: &str| match number_parser {
-        None => json::double_value(n),
+        None => {
+            let decimal = !n.contains(['e', 'E']);
+            let number = match format.as_deref() {
+                Some("decimal") if !decimal => {
+                    Atomic::Double(n.parse().map_err(|_| {
+                        Error::new(ErrorCode::Fojs0001, "invalid JSON number")
+                    })?)
+                }
+                Some("decimal" | "adaptive") if decimal => Atomic::string(n),
+                _ => return json::double_value(n),
+            };
+            let number = cast::convert(number, "decimal", ctx)?;
+            Ok(match Integer::parse(&number.to_xpath_string()) {
+                Ok(n) => Atomic::Integer(n).into(),
+                Err(_) => number.into(),
+            })
+        }
         Some(f) => {
             let arg = Sequence::from(Atomic::UntypedAtomic(n.into()));
             eval_call_item(f, &[arg], ctx, host)
@@ -312,8 +345,11 @@ fn json_to_xml<'g>(
     ctx: &DynamicContext<'_, 'g>,
     host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
-    let map = options(options_seq)?;
-    let (opts, fallback) = json_options(map, Duplicates::Retain)?;
+    let checked = checked_options(options_seq, &JSON_TO_XML, ctx)?;
+    let map = options(checked.as_ref().or(options_seq))?;
+    let (mut opts, fallback) = json_options(map, Duplicates::Retain)?;
+    // XML 1.1 has these characters, but `fallback` replaces them.
+    opts.controls = !ctx.static_ctx.xpath31 && fallback.is_none();
     // The XML form can repeat keys, so it has no use-last (§17.5.3).
     if opts.duplicates == Duplicates::UseLast {
         return Err(Error::new(
@@ -348,7 +384,9 @@ fn xml_to_json(
     options_seq: Option<&Sequence>,
     ctx: &DynamicContext<'_, '_>,
 ) -> Result<Sequence> {
-    let map = options(options_seq)?;
+    let checked = checked_options(options_seq, &XML_TO_JSON, ctx)?;
+    let map = options(checked.as_ref().or(options_seq))?;
+    let solidus = bool_option(map, "escape-solidus")?.unwrap_or(true);
     let indent = bool_option(map, "indent")?.unwrap_or(false);
     if node.is_empty() {
         return Ok(Sequence::empty());
@@ -363,7 +401,52 @@ fn xml_to_json(
         ));
     };
     let view = ctx.view(doc)?;
-    let text =
-        json::xml_to_json_with(&view, id, indent, ctx.static_ctx.xpath31)?;
+    let xpath31 = ctx.static_ctx.xpath31;
+    let text = json::xml_to_json_with(&view, id, indent, xpath31, solidus)?;
     Ok(Sequence::from(Atomic::string(&text)))
+}
+
+const PARSE_JSON: [(&str, &str); 6] = [
+    ("liberal", "xs:boolean"),
+    ("duplicates", "xs:string"),
+    ("escape", "xs:boolean"),
+    ("fallback", "(fn(xs:string) as xs:anyAtomicType)?"),
+    ("null", "item()?"),
+    ("number-format", "enum('double', 'decimal', 'adaptive')?"),
+];
+
+const JSON_TO_XML: [(&str, &str); 5] = [
+    ("liberal", "xs:boolean"),
+    ("duplicates", "xs:string"),
+    ("validate", "xs:boolean"),
+    ("escape", "xs:boolean"),
+    ("fallback", "(fn(xs:string) as xs:anyAtomicType)?"),
+];
+
+const XML_TO_JSON: [(&str, &str); 2] =
+    [("indent", "xs:boolean?"), ("escape-solidus", "xs:boolean?")];
+
+/// The options by the conventions of XPath 4.0. An empty one counts as
+/// left out. XPath 3.1 has other rules, so it gives `None`.
+fn checked_options(
+    given: Option<&Sequence>,
+    spec: &[(&'static str, &str)],
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Option<Sequence>> {
+    if ctx.static_ctx.xpath31 {
+        return Ok(None);
+    }
+    let Some(Item::Map(map)) = given.and_then(Sequence::first) else {
+        return Ok(None);
+    };
+    library::checked_options(map, spec, ctx)
+        .map(|m| Some(Item::from(m).into()))
+}
+
+/// Checks the names and types of the options of `fn:parse-json`.
+pub(super) fn check_options(
+    given: &Sequence,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<()> {
+    checked_options(Some(given), &PARSE_JSON, ctx).map(drop)
 }

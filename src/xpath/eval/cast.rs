@@ -234,6 +234,10 @@ pub(super) fn convert(
         return Ok(atom);
     }
     let res = match local {
+        "error" => return Err(invalid()),
+        "dateTimeStamp" => {
+            return coerce::stamp(convert(atom, "dateTime", ctx)?);
+        }
         "normalizedString" | "token" | "language" | "Name" | "NCName"
         | "NMTOKEN" | "ID" | "IDREF" | "ENTITY" => {
             return derived_string(local, &atom.to_xpath_string());

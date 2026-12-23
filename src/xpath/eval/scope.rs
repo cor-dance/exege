@@ -54,6 +54,12 @@ impl Vars {
         None
     }
 
+    /// The names bound, innermost first. One can appear twice.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &OwnedName> {
+        core::iter::successors(self.0.as_deref(), |b| b.next.as_deref())
+            .map(|b| &b.name)
+    }
+
     #[cfg(any(feature = "xslt", feature = "xquery"))]
     pub(crate) fn clear(&mut self) {
         *self = Vars::default();

@@ -4,6 +4,7 @@
 // |---|---|
 // | `…/collation/codepoint` | Exact (the caller's own code path) |
 // | `…/collation/html-ascii-case-insensitive` | Exact |
+// | `…/collation/unicode-case-insensitive` | Exact |
 // | `http://www.w3.org/2013/collation/UCA` | A subset, below |
 //
 // The UCA collation has no DUCET tables. Each character gives one or
@@ -18,10 +19,10 @@
 // `Æ`, `Œ`, `Ĳ`, `Þ` and `ß` expand to two letters. Scripts other than
 // Latin sort by code point within the letters. Parameters follow
 // §5.3.3: `strength`, `alternate` (`blanked` and `shifted` make spaces
-// and punctuation ignorable), `caseFirst`, `caseLevel` and `numeric`
-// are applied; `normalization` is accepted. `lang` other than English
-// or root, `version`, `backwards=yes`, `reorder` and `maxVariable` are
-// ignored, or raise FOCH0002 with `fallback=no`.
+// and punctuation ignorable), `caseFirst`, `caseLevel`, `numeric`
+// and `backwards` are applied; `normalization` is accepted. `lang`
+// other than English or root, `version`, `reorder` and `maxVariable`
+// are ignored, or raise FOCH0002 with `fallback=no`.
 //
 // Substring functions match collation units, so `contains("Straße",
 // "SS", …)` holds at primary strength.
@@ -32,6 +33,7 @@ use super::*;
 pub(super) const CODEPOINT: &str =
     "http://www.w3.org/2005/xpath-functions/collation/codepoint";
 const HTML_ASCII: &str = "http://www.w3.org/2005/xpath-functions/collation/html-ascii-case-insensitive";
+const UNICODE_CASE: &str = "http://www.w3.org/2005/xpath-functions/collation/unicode-case-insensitive";
 const UCA: &str = "http://www.w3.org/2013/collation/UCA";
 
 /// Base letter and accent for U+00C0 to U+017F. `**` marks an
@@ -82,12 +84,15 @@ pub(crate) struct Uca {
     upper_first: bool,
     case_level: bool,
     numeric: bool,
+    /// Accents count from the end of the string, as in French.
+    backwards: bool,
 }
 
 #[derive(Clone, PartialEq)]
 pub(crate) enum Collation {
     Codepoint,
     AsciiCase,
+    UnicodeCase,
     Uca(Uca),
 }
 
@@ -143,6 +148,7 @@ impl Collation {
             upper_first,
             case_level: false,
             numeric: false,
+            backwards: false,
         })
     }
 
@@ -153,6 +159,9 @@ impl Collation {
         }
         if uri == HTML_ASCII {
             return Ok(Collation::AsciiCase);
+        }
+        if uri == UNICODE_CASE {
+            return Ok(Collation::UnicodeCase);
         }
         let Some(query) = uri.strip_prefix(UCA) else {
             return Err(unsupported(uri));
@@ -168,6 +177,7 @@ impl Collation {
             upper_first: false,
             case_level: false,
             numeric: false,
+            backwards: false,
         };
         let params: Vec<(&str, &str)> = query
             .split(';')
@@ -208,10 +218,7 @@ impl Collation {
                     match key {
                         "caseLevel" => uca.case_level = yes,
                         "numeric" => uca.numeric = yes,
-                        // French accent order is not applied.
-                        "backwards" if yes && strict => {
-                            return Err(unsupported(uri));
-                        }
+                        "backwards" => uca.backwards = yes,
                         _ => {}
                     }
                     matches!(value, "yes" | "no")
@@ -238,6 +245,22 @@ impl Collation {
         let mut out: Vec<Unit> = Vec::with_capacity(s.len());
         let uca = match self {
             Collation::Uca(u) => u,
+            Collation::UnicodeCase => {
+                // The collation compares `fn:lower-case` of whole
+                // strings, where the form of a sigma depends on its
+                // place.
+                let lower = s.to_lowercase();
+                let mut lower = lower.chars();
+                for (start, c) in s.char_indices() {
+                    let end = start + c.len_utf8();
+                    let n = c.to_lowercase().count();
+                    out.extend(lower.by_ref().take(n).map(|c| {
+                        let p = c as u32 + 1;
+                        Unit { p, s: 0, t: 0, q: 0, start, end }
+                    }));
+                }
+                return out;
+            }
             _ => {
                 for (start, c) in s.char_indices() {
                     out.push(Unit {
@@ -342,7 +365,7 @@ impl Collation {
 
     /// The weights of `units` at `level`, ignorable ones left out.
     fn level(&self, units: &[Unit], level: u8) -> Vec<u32> {
-        units
+        let mut out: Vec<u32> = units
             .iter()
             .filter(|u| u.p != 0 || (level == 2 && u.s != 0) || level == 4)
             .map(|u| match level {
@@ -352,7 +375,11 @@ impl Collation {
                 _ => u.q,
             })
             .filter(|&w| level != 1 || w != 0)
-            .collect()
+            .collect();
+        if level == 2 && matches!(self, Collation::Uca(u) if u.backwards) {
+            out.reverse();
+        }
+        out
     }
 
     /// The levels compared, in order: 1, 2, the case level, 3, 4.
@@ -398,6 +425,9 @@ impl Collation {
             }
             return out;
         }
+        if let Collation::UnicodeCase = self {
+            return s.to_lowercase().into_bytes();
+        }
         let units = self.units(s);
         for level in self.levels() {
             for w in self.level(&units, level) {
@@ -411,6 +441,26 @@ impl Collation {
             }
         }
         out
+    }
+
+    /// Where the last occurrence of a string is, in bytes.
+    pub(crate) fn find_last(&self, s: &str, sub: &str) -> Found {
+        if let Collation::Codepoint = self {
+            return match s.rfind(sub) {
+                _ if sub.is_empty() => Found::Empty,
+                Some(i) => Found::At(i, i + sub.len()),
+                None => Found::Nothing,
+            };
+        }
+        let hay = self.match_units(s);
+        let needle = self.match_units(sub);
+        if needle.is_empty() {
+            return Found::Empty;
+        }
+        match find(&hay, &needle, true) {
+            Some(i) => Found::At(hay[i].1, hay[i + needle.len() - 1].2),
+            None => Found::Nothing,
+        }
     }
 
     /// Units that take part in matching, with what makes them equal.
@@ -437,6 +487,14 @@ impl Collation {
             })
             .collect()
     }
+}
+
+/// The place of a string in another.
+pub(crate) enum Found {
+    Nothing,
+    /// The string sought has nothing to match.
+    Empty,
+    At(usize, usize),
 }
 
 type Units = Vec<(Vec<u32>, usize, usize)>;

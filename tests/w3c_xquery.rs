@@ -25,7 +25,7 @@ use std::{
 
 use exege::xdm::{DocSet, Item, Node, Sequence};
 use exege::xpath::{DecimalFormat, DynamicContext, StaticContext};
-use exege::xquery::{ModuleResolver, ModuleSource, Query};
+use exege::xquery::Query;
 use exi::OwnedName;
 use exi::dom::{Document, NodeId};
 use exi::strings::{GlobalConfig, GlobalStrings};
@@ -34,10 +34,6 @@ use fots::*;
 /// The threads that run test sets, and the stack each one has. Deep
 /// recursion is slow to overflow in an unoptimized build.
 const STACK: usize = 4 << 30;
-
-const CASEBLIND: &str =
-    "http://www.w3.org/2010/09/qt-fots-catalog/collation/caseblind";
-const HTML_ASCII: &str = "http://www.w3.org/2005/xpath-functions/collation/html-ascii-case-insensitive";
 
 /// Cases that change a large map once per key, which copies the map
 /// each time. They count as failures.
@@ -100,32 +96,6 @@ fn needs(doc: &Document<'_>, parent: NodeId) -> Needs {
     out
 }
 
-/// The modules a case supplies, by namespace and location.
-struct Modules(Vec<(String, String, PathBuf)>);
-
-impl ModuleResolver for Modules {
-    fn modules(
-        &self,
-        uri: &str,
-        hints: &[String],
-    ) -> exege::Result<Vec<ModuleSource>> {
-        let all: Vec<_> = self.0.iter().filter(|(u, _, _)| u == uri).collect();
-        let hinted: Vec<_> = all
-            .iter()
-            .copied()
-            .filter(|(_, location, _)| hints.contains(location))
-            .collect();
-        let found = if hinted.is_empty() { all } else { hinted };
-        Ok(found
-            .into_iter()
-            .map(|(_, location, path)| ModuleSource {
-                location: Some(location.as_str().into()),
-                text: fs::read_to_string(path).unwrap().into(),
-            })
-            .collect())
-    }
-}
-
 fn run_case(
     strings: &GlobalStrings,
     doc: &Document<'_>,
@@ -163,19 +133,7 @@ fn run_case(
         }
         collections.push(nodes);
     }
-    let modules = elements(doc, case)
-        .filter(|&id| doc.node_name(id) == "module")
-        .map(|id| {
-            let path = base.join(doc.attribute(id, "file").unwrap());
-            let location = match doc.attribute(id, "location") {
-                Some(l) if l.contains(':') => l,
-                Some(l) => file_url(&base.join(l)),
-                None => file_url(&path),
-            };
-            (doc.attribute(id, "uri").unwrap(), location, path)
-        })
-        .collect();
-    let modules = Rc::new(Modules(modules));
+    let modules = Rc::new(Modules::new(doc, case, base));
 
     let mut ctx = DynamicContext::new(docs)
         .with_max_sequence_len(1 << 20)

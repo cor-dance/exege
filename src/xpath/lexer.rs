@@ -82,6 +82,8 @@ pub enum TokenKind {
     },
     BracedName {
         uri: Box<str>,
+        /// As in `Q{uri}p:local` (XPath 4.0).
+        prefix: Option<Box<str>>,
         local: Box<str>,
     },
     PrefixWildcard(Box<str>),
@@ -123,6 +125,10 @@ pub enum TokenKind {
     Tilde,
     /// `=!>`, the mapping arrow.
     MapArrow,
+    /// `=?>` (method call, XPath 4.0).
+    MethodArrow,
+    /// `->` (pipeline, XPath 4.0).
+    Pipeline,
     /// `` `a{b}` ``: text parts, each before an expression that may be
     /// empty.
     Template(Vec<(Box<str>, Box<str>)>),
@@ -161,11 +167,18 @@ pub(crate) struct Lexer<'a> {
     /// Accepts XQuery tokens, and expands entity and character
     /// references in string literals and `Q{}` URIs.
     pub(crate) xquery: bool,
+    /// Refuses the tokens XPath 4.0 added.
+    pub(crate) xpath31: bool,
 }
 
 impl<'a> Lexer<'a> {
     pub(crate) fn new(src: &'a str) -> Self {
-        Lexer { src, pos: 0, xquery: false }
+        Lexer { src, pos: 0, xquery: false, xpath31: false }
+    }
+
+    /// Whether tokens of XPath 4.0 are known here.
+    fn is_xpath40(&self) -> bool {
+        !self.xquery && !self.xpath31
     }
 
     pub(crate) fn rest(&self) -> &'a str {
@@ -259,6 +272,9 @@ impl<'a> Lexer<'a> {
                 if self.rest().starts_with("=!>") {
                     self.pos += 3;
                     TokenKind::MapArrow
+                } else if self.rest().starts_with("=?>") {
+                    self.pos += 3;
+                    TokenKind::MethodArrow
                 } else if self.rest().starts_with("=>") {
                     self.pos += 2;
                     TokenKind::Arrow
@@ -370,7 +386,12 @@ impl<'a> Lexer<'a> {
             }
             '-' => {
                 self.pos += 1;
-                TokenKind::Minus
+                if self.peek() == Some('>') && self.is_xpath40() {
+                    self.pos += 1;
+                    TokenKind::Pipeline
+                } else {
+                    TokenKind::Minus
+                }
             }
             '$' => {
                 self.pos += 1;
@@ -390,14 +411,14 @@ impl<'a> Lexer<'a> {
             }
             '\u{d7}' => {
                 self.pos += 2;
-                TokenKind::Star
+                TokenKind::Name("\u{d7}".into())
             }
             '\u{f7}' => {
                 self.pos += 2;
-                TokenKind::Name("div".into())
+                TokenKind::Name("\u{f7}".into())
             }
-            '`' if !self.xquery => self.lex_template()?,
-            ';' if self.xquery => {
+            '`' if self.is_xpath40() => self.lex_template()?,
+            ';' => {
                 self.pos += 1;
                 TokenKind::Semicolon
             }
@@ -506,6 +527,19 @@ impl<'a> Lexer<'a> {
     }
 
     /// Reads digits of `radix`, which underscores may separate.
+    /// Passes digits, if there are any. XPath 4.0 allows `_` between
+    /// them.
+    fn number_part(&mut self) -> Result<()> {
+        if !self.is_xpath40() {
+            while matches!(self.peek(), Some('0'..='9')) {
+                self.bump();
+            }
+        } else if matches!(self.peek(), Some('0'..='9')) {
+            self.digits(10)?;
+        }
+        Ok(())
+    }
+
     fn digits(&mut self, radix: u32) -> Result<String> {
         let mut out = String::new();
         let mut separated = true;
@@ -577,7 +611,7 @@ impl<'a> Lexer<'a> {
         let start = self.pos;
         let prefix = self.rest().get(..2).unwrap_or("");
         for (mark, radix) in [("0x", 16), ("0b", 2)] {
-            if prefix == mark && !self.xquery {
+            if prefix == mark && self.is_xpath40() {
                 self.pos += 2;
                 let text = self.digits(radix)?;
                 if self.peek().is_some_and(is_ncname_char) {
@@ -595,7 +629,7 @@ impl<'a> Lexer<'a> {
                 return Ok(TokenKind::IntLit(format!("{n}").into()));
             }
         }
-        if self.peek() != Some('.') && !self.xquery {
+        if self.peek() != Some('.') && self.is_xpath40() {
             let text = self.digits(10)?;
             if self.pos - start > text.len()
                 && !matches!(self.peek(), Some('.' | 'e' | 'E'))
@@ -606,15 +640,11 @@ impl<'a> Lexer<'a> {
         }
         let mut has_dot = false;
         let mut has_exp = false;
-        while matches!(self.peek(), Some('0'..='9')) {
-            self.bump();
-        }
+        self.number_part()?;
         if self.peek() == Some('.') && !self.rest().starts_with("..") {
             has_dot = true;
             self.bump();
-            while matches!(self.peek(), Some('0'..='9')) {
-                self.bump();
-            }
+            self.number_part()?;
         }
         if matches!(self.peek(), Some('e' | 'E')) {
             has_exp = true;
@@ -623,9 +653,7 @@ impl<'a> Lexer<'a> {
                 self.bump();
             }
             let exp_start = self.pos;
-            while matches!(self.peek(), Some('0'..='9')) {
-                self.bump();
-            }
+            self.number_part()?;
             if self.pos == exp_start {
                 return Err(Error::new(
                     ErrorCode::Xpst0003,
@@ -639,7 +667,7 @@ impl<'a> Lexer<'a> {
                 "missing separator after numeric literal",
             ));
         }
-        let text = self.src[start..self.pos].into();
+        let text = self.src[start..self.pos].replace('_', "").into();
         if has_exp {
             Ok(TokenKind::DoubleLit(text))
         } else if has_dot {
@@ -715,8 +743,27 @@ impl<'a> Lexer<'a> {
                     format!("missing local name after 'Q{{...}}' at {start}"),
                 ));
             }
+            // XPath 4.0: `Q{uri}p:local`.
+            let after = self.rest().strip_prefix(':').unwrap_or("");
+            let mut prefix = None;
+            let mut local = local;
+            if self.is_xpath40()
+                && !local.is_empty()
+                && after.chars().next().is_some_and(is_ncname_start)
+            {
+                if uri.is_empty() {
+                    return Err(Error::new(
+                        ErrorCode::Xpst0154,
+                        "a prefix after an empty 'Q{}'",
+                    ));
+                }
+                self.bump();
+                prefix = Some(local.into());
+                local = self.read_ncname();
+            }
             return Ok(TokenKind::BracedName {
                 uri: uri.into(),
+                prefix,
                 local: local.into(),
             });
         }

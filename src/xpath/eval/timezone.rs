@@ -37,6 +37,11 @@ pub(super) fn combine(
     })))
 }
 
+/// The same moment with another offset.
+pub(super) fn moved(dt: &DateTime, minutes: i16) -> Result<DateTime> {
+    datetime_from_utc_nanos(dt.kind, datetime_to_utc_nanos(dt), Some(minutes))
+}
+
 pub(super) fn offset(minutes: i16) -> Result<Sequence> {
     Duration::from_signed_nanos(
         DurationKind::DayTime,

@@ -55,7 +55,12 @@ pub(super) fn call(
                 Some(b) => Some(single_atomic(b, ctx)?.to_xpath_string()),
                 None => ctx.static_ctx.base_uri().map(str::to_string),
             };
-            Ok(uri(Some(resolve_ref(&rel, base.as_deref())?)))
+            let mut base = base.as_deref();
+            if !ctx.static_ctx.xpath31 {
+                // The base may have a fragment, which does not count.
+                base = base.and_then(|b| b.split('#').next());
+            }
+            Ok(uri(Some(resolve_ref(&rel, base)?)))
         })(),
         "doc" | "doc-available" => (|| {
             if vals[0].is_empty() {
@@ -112,6 +117,9 @@ fn load(
     ctx: &DynamicContext<'_, '_>,
     unread: impl Fn(String) -> Error,
 ) -> Result<DocId> {
+    if ctx.sandboxed {
+        return Err(untrusted(uri));
+    }
     let resolver = ctx
         .text_resolver()
         .ok_or_else(|| unread(format!("no resolver for {uri}")))?;
@@ -127,6 +135,15 @@ fn load(
     let mut doc = exi::dom::Document::parse_xml(strings, text.as_bytes())
         .map_err(|e| unread(format!("{uri}: {e}")))?;
     if let Some(name) = nodefn::undeclared_entity(&doc) {
+        // XPath 4.0: the text of such an entity takes an option.
+        if !ctx.static_ctx.xpath31
+            && super::library::resources::is_external(&text)
+        {
+            return Err(Error::new(
+                ErrorCode::Fodc0016,
+                format!("{uri}: the entity &{name}; is in another file"),
+            ));
+        }
         return Err(unread(format!("{uri}: undeclared entity &{name};")));
     }
     doc.set_url(uri);

@@ -15,7 +15,11 @@
 //! `[^...]`), escapes (`\d`, `\D`, `\w`, `\W`, `\s`, `\S`, `\n`, `\r`,
 //! `\t`, and literal escapes), quantifiers (`*`, `+`, `?`, `*?`, `+?`,
 //! `??`, `{m}`, `{m,}`, `{m,n}`), alternation (`|`), capture groups
-//! (`(...)`), and flags `i`, `m`, `s`, `x`, `q`.
+//! (`(...)`), and flags `i`, `m`, `s`, `x`, `q`. XPath 4.0 adds named
+//! groups (`(?<name>...)`, `\k<name>`), word boundaries (`\b`, `\B`),
+//! lookahead and lookbehind (`(?=...)`, `(?!...)`, `(?<=...)`,
+//! `(?<!...)` and their long names), scripts (`\p{Script=Greek}`) and
+//! comments between `#` characters with flag `c`.
 //!
 //! Backtracking is bounded by a step budget so pathological patterns
 //! fail with [`ErrorCode::LimitExceeded`] instead of hanging.
@@ -32,7 +36,7 @@ use crate::{Error, ErrorCode, Result};
 
 const MAX_STEPS: usize = 500_000;
 
-/// Parsed regex flags (`i`, `m`, `s`, `x`).
+/// Parsed regex flags (`i`, `m`, `s`, `x`, `c`).
 ///
 /// ```
 /// use exege::xpath::regex::RegexFlags;
@@ -47,6 +51,7 @@ pub struct RegexFlags {
     pub multiline: bool,
     pub dot_all: bool,
     pub ignore_ws: bool,
+    pub comments: bool,
 }
 
 impl RegexFlags {
@@ -69,6 +74,7 @@ impl RegexFlags {
                 'm' => flags.multiline = true,
                 's' => flags.dot_all = true,
                 'x' => flags.ignore_ws = true,
+                'c' => flags.comments = true,
                 'q' => (),
                 other => {
                     return Err(Error::new(
@@ -95,11 +101,14 @@ impl RegexFlags {
 pub struct Regex {
     expr: Node,
     quoted: bool,
+    xpath31: bool,
     flags: RegexFlags,
     group_count: usize,
     /// The group enclosing each group, 0 for none; index 0 unused.
     parents: Vec<usize>,
     names: Vec<(Box<str>, usize)>,
+    /// Groups within a lookahead.
+    ahead: Vec<usize>,
 }
 
 /// Char spans of a match's groups, `None` for a group that did not
@@ -130,12 +139,30 @@ enum Node {
     Seq(Vec<Node>),
     Alt(Vec<Node>),
     Atom(Atom),
-    Quant { inner: Box<Node>, min: usize, max: Option<usize>, greedy: bool },
-    Group { index: usize, inner: Box<Node> },
+    Quant {
+        inner: Box<Node>,
+        min: usize,
+        max: Option<usize>,
+        greedy: bool,
+    },
+    Group {
+        index: usize,
+        inner: Box<Node>,
+    },
     Boundary(bool),
-    Lookahead { positive: bool, inner: Box<Node> },
+    Lookahead {
+        positive: bool,
+        inner: Box<Node>,
+    },
+    /// Each branch is a run of single characters.
+    Lookbehind {
+        positive: bool,
+        branches: Vec<Vec<Atom>>,
+    },
     StartAnchor,
-    EndAnchor,
+    /// Whether a final newline ends the last line of the input, as in
+    /// XPath 4.0, so that no empty line follows it.
+    EndAnchor(bool),
     Backref(usize),
 }
 
@@ -153,6 +180,9 @@ enum ClassItem {
     Escape(char),
     Category(String, bool),
     Block(u32, u32, bool),
+    /// A script by its place in the table, and whether to use script
+    /// extensions.
+    Script(u16, bool, bool),
 }
 
 impl Regex {
@@ -179,6 +209,12 @@ impl Regex {
     ) -> Result<Self> {
         let quoted = flags.contains('q');
         let flags = RegexFlags::parse(flags)?;
+        if xpath31 && flags.comments {
+            return Err(Error::new(
+                ErrorCode::Forx0001,
+                "regex flag 'c' requires XPath 4.0",
+            ));
+        }
         if quoted {
             let expr = Node::Seq(
                 pattern
@@ -192,15 +228,29 @@ impl Regex {
                 group_count: 0,
                 parents: vec![0],
                 names: Vec::new(),
+                ahead: Vec::new(),
                 quoted,
+                xpath31,
             });
         }
         let mut chars: Vec<char> = pattern.chars().collect();
-        if flags.ignore_ws {
+        if flags.ignore_ws || flags.comments {
             let mut depth = 0usize;
             let mut escaped = false;
+            let mut comment = false;
             chars.retain(|&c| {
-                if depth == 0 && matches!(c, ' ' | '\t' | '\r' | '\n') {
+                if comment {
+                    comment = c != '#';
+                    return false;
+                }
+                if flags.comments && c == '#' && depth == 0 && !escaped {
+                    comment = true;
+                    return false;
+                }
+                if flags.ignore_ws
+                    && depth == 0
+                    && matches!(c, ' ' | '\t' | '\r' | '\n')
+                {
                     return false;
                 }
                 if escaped {
@@ -224,6 +274,7 @@ impl Regex {
             open: Vec::new(),
             parents: vec![0],
             names: Vec::new(),
+            ahead: Vec::new(),
         };
         let expr = p.parse_alt()?;
         if p.pos != p.chars.len() {
@@ -238,7 +289,9 @@ impl Regex {
             group_count: p.group_count,
             parents: p.parents,
             names: p.names,
+            ahead: p.ahead,
             quoted,
+            xpath31,
         })
     }
 
@@ -303,7 +356,7 @@ impl Regex {
         let mut cursor = 0usize;
         let matches = self.find_all(input)?;
         for m in matches {
-            if m.start == m.end {
+            if m.start == m.end && self.xpath31 {
                 return Err(Error::new(
                     ErrorCode::Forx0003,
                     "regex in fn:replace matches a zero-length string",
@@ -334,7 +387,7 @@ impl Regex {
     /// # Ok::<(), exege::Error>(())
     /// ```
     pub fn tokenize(&self, input: &str) -> Result<Vec<String>> {
-        if self.is_match("") {
+        if self.xpath31 && self.is_match("") {
             return Err(Error::new(
                 ErrorCode::Forx0003,
                 "token separator matches the empty string",
@@ -348,14 +401,20 @@ impl Regex {
         let mut out = Vec::new();
         let mut cursor = 0usize;
         for m in matches {
-            if m.start == m.end {
+            if m.start == m.end && self.xpath31 {
                 return Err(Error::new(
                     ErrorCode::Forx0003,
                     "regex in fn:tokenize matches a zero-length string",
                 ));
             }
+            let end = m.end;
+            if m.start == end && (end == 0 || end == chars.len()) {
+                // An empty match at either end separates nothing. The
+                // text before one at the end is pushed below.
+                continue;
+            }
             out.push(chars[cursor..m.start].iter().collect());
-            cursor = m.end;
+            cursor = end;
         }
         out.push(chars[cursor..].iter().collect());
         Ok(out)
@@ -384,6 +443,27 @@ impl Regex {
             .iter()
             .find(|(_, index)| *index == n)
             .map(|(name, _)| name.as_ref())
+    }
+
+    /// The number of groups.
+    /// Like [`Regex::is_match`], but a search that takes too long is an
+    /// error.
+    pub(crate) fn test(&self, input: &str) -> Result<bool> {
+        let chars: Vec<char> = input.chars().collect();
+        Ok(self.find_caps(&chars, 0)?.is_some())
+    }
+
+    /// Whether group `n` is within a lookahead.
+    pub(crate) fn group_ahead(&self, n: usize) -> bool {
+        self.ahead.contains(&n)
+    }
+
+    pub(crate) fn is_xpath31(&self) -> bool {
+        self.xpath31
+    }
+
+    pub(crate) fn group_total(&self) -> usize {
+        self.group_count
     }
 
     /// The group enclosing group `n`, 0 for none.
@@ -612,8 +692,23 @@ fn match_node(
                     && chars.get(pos - 1) == Some(&'\n'));
             if ok { cont(pos, caps, steps) } else { Ok(None) }
         }
-        Node::EndAnchor => {
-            let ok = pos == chars.len()
+        Node::Lookbehind { positive, branches } => {
+            let found = branches.iter().any(|atoms| {
+                pos.checked_sub(atoms.len()).is_some_and(|start| {
+                    let chars = &chars[start..pos];
+                    atoms
+                        .iter()
+                        .zip(chars)
+                        .all(|(a, ch)| atom_matches(a, *ch, flags))
+                })
+            });
+            if found == *positive { cont(pos, caps, steps) } else { Ok(None) }
+        }
+        Node::EndAnchor(newline_ends) => {
+            let last = flags.multiline
+                && *newline_ends
+                && chars.last() == Some(&'\n');
+            let ok = (pos == chars.len() && !last)
                 || (flags.multiline && chars.get(pos) == Some(&'\n'));
             if ok { cont(pos, caps, steps) } else { Ok(None) }
         }
@@ -759,7 +854,25 @@ fn char_eq(a: char, b: char, ci: bool) -> bool {
     if a == b {
         return true;
     }
-    ci && a.to_lowercase().eq(b.to_lowercase())
+    ci && (a.to_lowercase().eq(b.to_lowercase())
+        || a.to_uppercase().eq(b.to_uppercase()))
+}
+
+/// Whether a case variant of `ch` is in a range.
+fn range_has_variant(ch: char, first: char, last: char) -> bool {
+    let has = |c: char| (first..=last).contains(&c);
+    let lower = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let upper = |c: char| c.to_uppercase().next().unwrap_or(c);
+    // Characters that share a lower or upper case form with another.
+    let rare = [
+        'ı', 'İ', 'ſ', '\u{212a}', '\u{212b}', '\u{2126}', 'ẞ', 'ς', 'ϐ', 'ϑ',
+        'ϕ', 'ϖ', 'ϰ', 'ϱ', 'ϵ', 'ẛ', 'ι', 'µ',
+    ];
+    has(lower(ch))
+        || has(upper(ch))
+        || has(upper(lower(ch)))
+        || has(lower(upper(ch)))
+        || rare.into_iter().any(|c| has(c) && char_eq(c, ch, true))
 }
 
 fn is_word(ch: char) -> bool {
@@ -776,14 +889,9 @@ fn atom_matches(atom: &Atom, ch: char, flags: &RegexFlags) -> bool {
                     char_eq(ch, *c, flags.case_insensitive)
                 }
                 ClassItem::Range(a, b) => {
-                    if flags.case_insensitive {
-                        let lc = ch.to_lowercase().next().unwrap_or(ch);
-                        let la = a.to_lowercase().next().unwrap_or(*a);
-                        let lb = b.to_lowercase().next().unwrap_or(*b);
-                        (la..=lb).contains(&lc)
-                    } else {
-                        (*a..=*b).contains(&ch)
-                    }
+                    (*a..=*b).contains(&ch)
+                        || flags.case_insensitive
+                            && range_has_variant(ch, *a, *b)
                 }
                 ClassItem::Escape(c) => {
                     let hit = match c.to_ascii_lowercase() {
@@ -802,6 +910,9 @@ fn atom_matches(atom: &Atom, ch: char, flags: &RegexFlags) -> bool {
                 ClassItem::Block(start, end, neg) => {
                     (*start..=*end).contains(&(ch as u32)) != *neg
                 }
+                ClassItem::Script(script, extended, neg) => {
+                    has_script(ch, *script, *extended) != *neg
+                }
             });
             hit != *negated
                 && !subtract
@@ -811,10 +922,38 @@ fn atom_matches(atom: &Atom, ch: char, flags: &RegexFlags) -> bool {
     }
 }
 
-fn category(ch: char) -> [u8; 2] {
+fn has_script(ch: char, script: u16, extended: bool) -> bool {
+    let ch = ch as u32;
+    if extended {
+        let i = tables::EXTENSIONS.partition_point(|(a, _, _)| *a <= ch);
+        match tables::EXTENSIONS[..i].last() {
+            Some((_, end, scripts)) if ch <= *end => {
+                return scripts.contains(&script);
+            }
+            _ => {}
+        }
+    }
+    let i = tables::SCRIPTS.partition_point(|(a, _, _)| *a <= ch);
+    let found = match tables::SCRIPTS[..i].last() {
+        Some((_, end, script)) if ch <= *end => Some(*script),
+        _ => None,
+    };
+    // A character without a script has the script Unknown.
+    found.map_or_else(
+        || tables::SCRIPT_NAMES[usize::from(script)][0] == "Zzzz",
+        |found| found == script,
+    )
+}
+
+pub(crate) fn category(ch: char) -> [u8; 2] {
     let i =
         tables::CATEGORIES.partition_point(|(first, _)| *first <= ch as u32);
     tables::CATEGORIES[i - 1].1
+}
+
+/// Every general category, with repeats.
+pub(crate) fn categories() -> impl Iterator<Item = [u8; 2]> {
+    tables::CATEGORIES.iter().map(|(_, category)| *category)
 }
 
 fn syntax(msg: &'static str) -> Error {
@@ -822,6 +961,7 @@ fn syntax(msg: &'static str) -> Error {
 }
 
 struct Parser {
+    ahead: Vec<usize>,
     xpath31: bool,
     open: Vec<usize>,
     parents: Vec<usize>,
@@ -866,6 +1006,19 @@ impl Parser {
 
     fn parse_quantified(&mut self) -> Result<Node> {
         let node = self.parse_primary()?;
+        if !self.xpath31
+            && matches!(
+                node,
+                Node::StartAnchor
+                    | Node::EndAnchor(_)
+                    | Node::Boundary(_)
+                    | Node::Lookahead { .. }
+                    | Node::Lookbehind { .. }
+            )
+            && matches!(self.peek(), Some('*' | '+' | '?' | '{'))
+        {
+            return Err(syntax("an assertion cannot be repeated"));
+        }
         let (min, max) = match self.peek() {
             Some('*') => {
                 self.pos += 1;
@@ -961,12 +1114,28 @@ impl Parser {
         self.pos += 1;
         match ch {
             '^' => Ok(Node::StartAnchor),
-            '$' => Ok(Node::EndAnchor),
+            '$' => Ok(Node::EndAnchor(!self.xpath31)),
             '.' => Ok(Node::Atom(Atom::Any)),
             '(' => {
                 let mut lookahead = None;
                 let mut capture = true;
-                if self.chars.get(self.pos) == Some(&'?') {
+                if !self.xpath31 {
+                    for (long, short, positive) in [
+                        ("*positive_lookbehind:", "?<=", true),
+                        ("*negative_lookbehind:", "?<!", false),
+                    ] {
+                        if self.eat(long) || self.eat(short) {
+                            return self.lookbehind(positive);
+                        }
+                    }
+                    if self.eat("*positive_lookahead:") {
+                        lookahead = Some(true);
+                    } else if self.eat("*negative_lookahead:") {
+                        lookahead = Some(false);
+                    }
+                    capture = lookahead.is_none();
+                }
+                if capture && self.chars.get(self.pos) == Some(&'?') {
                     self.pos += 1;
                     capture = false;
                     match self.take()? {
@@ -1015,7 +1184,11 @@ impl Parser {
                     self.open.push(self.group_count);
                     Some(self.group_count)
                 };
+                let first = self.group_count;
                 let inner = self.parse_alt()?;
+                if lookahead.is_some() {
+                    self.ahead.extend(first + 1..=self.group_count);
+                }
                 if self.peek() != Some(')') {
                     return Err(Error::new(
                         ErrorCode::Forx0002,
@@ -1047,6 +1220,46 @@ impl Parser {
         }
     }
 
+    fn eat(&mut self, text: &str) -> bool {
+        let n = text.chars().count();
+        let found = self.chars[self.pos..]
+            .get(..n)
+            .is_some_and(|s| s.iter().copied().eq(text.chars()));
+        if found {
+            self.pos += n;
+        }
+        found
+    }
+
+    /// Parses the branches of a lookbehind, which are runs of single
+    /// characters, up to and including the closing parenthesis.
+    fn lookbehind(&mut self, positive: bool) -> Result<Node> {
+        let mut branches = vec![Vec::new()];
+        loop {
+            let atom = match self.peek() {
+                Some(')') => {
+                    self.pos += 1;
+                    return Ok(Node::Lookbehind { positive, branches });
+                }
+                Some('|') => {
+                    self.pos += 1;
+                    branches.push(Vec::new());
+                    continue;
+                }
+                Some('(' | '^' | '$') => {
+                    return Err(syntax("not allowed in a lookbehind"));
+                }
+                _ => match self.parse_primary()? {
+                    Node::Atom(atom) => atom,
+                    _ => return Err(syntax("not allowed in a lookbehind")),
+                },
+            };
+            if let Some(branch) = branches.last_mut() {
+                branch.push(atom);
+            }
+        }
+    }
+
     fn take(&mut self) -> Result<char> {
         let ch = *self
             .chars
@@ -1063,6 +1276,19 @@ impl Parser {
             }
             self.pos += 1;
             return Ok(Node::Boundary(*c == 'b'));
+        }
+        if !self.xpath31 && self.eat("k<") {
+            let start = self.pos;
+            while self.take()? != '>' {}
+            let name: String =
+                self.chars[start..self.pos - 1].iter().collect();
+            let group = self.names.iter().find(|(n, _)| **n == *name);
+            return match group {
+                Some((_, n)) if !self.open.contains(n) => {
+                    Ok(Node::Backref(*n))
+                }
+                _ => Err(syntax("invalid back-reference")),
+            };
         }
         if self.chars.get(self.pos).is_some_and(char::is_ascii_digit) {
             let mut n = 0usize;
@@ -1101,6 +1327,7 @@ impl Parser {
             'p' | 'P' => self.property(ch == 'P'),
             c if "dDsSwWcCiI".contains(c) => Ok(ClassItem::Escape(c)),
             c if r"\|.-^?*+{}()[]$".contains(c) => Ok(ClassItem::Single(c)),
+            '#' if !self.xpath31 => Ok(ClassItem::Single(ch)),
             _ => Err(syntax("invalid regular expression escape")),
         }
     }
@@ -1112,6 +1339,20 @@ impl Parser {
         let start = self.pos;
         while self.take()? != '}' {}
         let name: String = self.chars[start..self.pos - 1].iter().collect();
+        let assigned = name.split_once('=').filter(|_| !self.xpath31);
+        if let Some((property, script)) = assigned {
+            let extended = match property {
+                "Script" => false,
+                "Script_Extensions" => true,
+                _ => return Err(syntax("unknown Unicode property")),
+            };
+            return tables::SCRIPT_NAMES
+                .iter()
+                .position(|names| names.contains(&script))
+                .and_then(|i| u16::try_from(i).ok())
+                .map(|i| ClassItem::Script(i, extended, neg))
+                .ok_or_else(|| syntax("unknown Unicode script"));
+        }
         if let Some(block) = name.strip_prefix("Is") {
             let key = match block {
                 "Greek" => "GreekandCoptic",

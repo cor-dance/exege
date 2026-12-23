@@ -1,6 +1,16 @@
 // Named function references and F&O function lookup.
 use super::*;
 
+fn uses_focus(
+    name: &OwnedName,
+    arity: usize,
+    ctx: &DynamicContext<'_, '_>,
+) -> bool {
+    let q = name.as_name();
+    library::find(q.uri(), q.local_name(), ctx)
+        .is_ok_and(|f| f.is_some_and(|f| f.uses_focus(arity)))
+}
+
 pub(super) fn named(
     name: OwnedName,
     arity: usize,
@@ -13,6 +23,7 @@ pub(super) fn named(
             // A host's function may have a parameter whose default is
             // the context item (XSLT 4.0 §10.3).
             focus: if name.as_name().uri() != FN_NS
+                || uses_focus(&name, arity, ctx)
                 || matches!(
                     (name.as_name().local_name(), arity),
                     ("lang" | "id" | "idref" | "element-with-id", 1)
@@ -38,9 +49,10 @@ pub(super) fn named(
                             0
                         )
                 ) {
-                ctx.context_item
+                ctx.context_value
                     .clone()
-                    .map(|item| (item, ctx.position, ctx.size))
+                    .or_else(|| ctx.context_item.clone().map(Sequence::one))
+                    .map(|value| (value, ctx.position, ctx.size))
             } else {
                 None
             },
@@ -72,8 +84,7 @@ pub(super) fn lookup<'g>(
     if let Some(f) = host.and_then(|h| h.function(&qn, n)) {
         return Ok(Sequence::one(f));
     }
-    let q = qn.as_name();
-    if available(q.uri(), q.local_name(), n) {
+    if ctx.static_ctx.function_exists(&qn, n) {
         Ok(named(qn, n, ctx))
     } else {
         Ok(Sequence::empty())
@@ -279,4 +290,182 @@ pub(super) fn normalize_unicode(
         }
     };
     Ok(Sequence::from(Atomic::string(&text)))
+}
+
+/// Whether two function items are recognizably equivalent (F&O 4.0
+/// §1.9.1). `equal` compares the values that they hold.
+pub(super) fn equivalent(
+    a: &Item,
+    b: &Item,
+    equal: &dyn Fn(&Sequence, &Sequence) -> Result<bool>,
+) -> Result<bool> {
+    let (Item::Function(f), Item::Function(g)) = (a, b) else {
+        return equal(&Sequence::one(a.clone()), &Sequence::one(b.clone()));
+    };
+    if f == g {
+        return Ok(true);
+    }
+    if f.arity() != g.arity() || f.name() != g.name() {
+        return Ok(false);
+    }
+    let (Some(f), Some(g)) = (f.downcast_ref(), g.downcast_ref()) else {
+        return Ok(false);
+    };
+    let one = |i: &Item| Sequence::one(i.clone());
+    match (f, g) {
+        (
+            Callable::Named { focus: x, static_ctx: s, name, .. },
+            Callable::Named { focus: y, static_ctx: t, .. },
+        ) => Ok(same_scope(s, t)
+            && match (x, y) {
+                (None, None) => true,
+                // Only what the function reads counts.
+                (Some((x, i, n)), Some((y, j, m))) => {
+                    match name.as_name().local_name() {
+                        "last" => n == m,
+                        "position" => i == j,
+                        _ => x == y,
+                    }
+                }
+                _ => false,
+            }),
+        (
+            Callable::Partial { target: x, bound: v },
+            Callable::Partial { target: y, bound: w },
+        ) => {
+            if v.len() != w.len() || !equivalent(x, y, equal)? {
+                return Ok(false);
+            }
+            for pair in v.iter().zip(w) {
+                let same = match pair {
+                    (None, None) => true,
+                    (Some(x), Some(y)) => equal(x, y)?,
+                    _ => false,
+                };
+                if !same {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        (
+            Callable::Coerced { target: x, params: p, ret: r },
+            Callable::Coerced { target: y, params: q, ret: s },
+        ) => Ok(p == q && r == s && equal(&one(x), &one(y))?),
+        (
+            Callable::Inline {
+                params: p,
+                ret: r,
+                body: x,
+                closure_vars: v,
+                static_ctx: s,
+            },
+            Callable::Inline {
+                params: q,
+                ret: u,
+                body: y,
+                closure_vars: w,
+                static_ctx: t,
+            },
+        ) => {
+            let types = p.iter().map(|(_, t)| t).eq(q.iter().map(|(_, t)| t));
+            if !types || r != u || !same_scope(s, t) {
+                return Ok(false);
+            }
+            let (Some((x, names)), Some((y, others))) =
+                (without_names(x), without_names(y))
+            else {
+                // The body binds variables: the names must be the same.
+                return Ok(x == y
+                    && p == q
+                    && same_values(v, w, equal)?
+                    && same_values(w, v, equal)?);
+            };
+            if x != y || names.len() != others.len() {
+                return Ok(false);
+            }
+            for (m, n) in names.iter().zip(&others) {
+                let (Ok(a), Ok(b)) =
+                    (s.resolve_var_name(m), t.resolve_var_name(n))
+                else {
+                    return Ok(false);
+                };
+                let place = |list: &[(OwnedName, _)], name: &OwnedName| {
+                    list.iter().position(|(p, _)| p == name)
+                };
+                let same = match (place(p, &a), place(q, &b)) {
+                    (Some(i), Some(j)) => i == j,
+                    (None, None) => match (v.get(&a), w.get(&b)) {
+                        (Some(x), Some(y)) => equal(x, y)?,
+                        (None, None) => m == n,
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if !same {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Whether names and defaults mean the same in both scopes.
+fn same_scope(a: &StaticContext, b: &StaticContext) -> bool {
+    Rc::ptr_eq(&a.namespaces, &b.namespaces)
+        || a.namespaces == b.namespaces
+            && a.default_element_ns == b.default_element_ns
+            && a.base_uri == b.base_uri
+}
+
+fn same_values(
+    a: &scope::Vars,
+    b: &scope::Vars,
+    equal: &dyn Fn(&Sequence, &Sequence) -> Result<bool>,
+) -> Result<bool> {
+    for name in a.names() {
+        match (a.get(name), b.get(name)) {
+            (Some(x), Some(y)) if equal(x, y)? => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+/// An expression without the names of its variables, and those names
+/// in order. There is no answer for one that binds variables.
+fn without_names(e: &Expr) -> Option<(Expr, Vec<QNameRef>)> {
+    fn visit(e: &mut Expr, names: &mut Vec<QNameRef>) -> bool {
+        match e {
+            Expr::VarRef(q) => {
+                let blank =
+                    QNameRef::Braced { uri: "".into(), local: "".into() };
+                names.push(core::mem::replace(q, blank));
+                true
+            }
+            Expr::Binary { left, right, .. } => {
+                visit(left, names) && visit(right, names)
+            }
+            Expr::Unary { expr, .. }
+            | Expr::InstanceOf { expr, .. }
+            | Expr::TreatAs { expr, .. }
+            | Expr::CastableAs { expr, .. }
+            | Expr::CastAs { expr, .. } => visit(expr, names),
+            Expr::FunctionCall { args, .. } | Expr::Sequence(args) => {
+                args.iter_mut().all(|a| visit(a, names))
+            }
+            Expr::If { cond, then_branch, else_branch } => {
+                visit(cond, names)
+                    && visit(then_branch, names)
+                    && visit(else_branch, names)
+            }
+            Expr::Literal(_) | Expr::ContextItem | Expr::Root => true,
+            _ => false,
+        }
+    }
+    let mut copy = e.clone();
+    let mut names = Vec::new();
+    visit(&mut copy, &mut names).then_some((copy, names))
 }

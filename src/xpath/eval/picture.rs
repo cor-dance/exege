@@ -16,6 +16,8 @@ struct Digits {
     mandatory: usize,
     total: usize,
     separators: Vec<(usize, char)>,
+    /// Digits over 9 are letters, in upper case if this is true.
+    upper: bool,
 }
 
 impl Digits {
@@ -91,10 +93,15 @@ impl Digits {
                     }
                 }
             }
-            out.push(
-                char::from_u32(self.zero.unwrap_or(48) + u32::from(b - b'0'))
-                    .unwrap(),
-            );
+            let value = b - b'0';
+            out.push(match value {
+                0..=9 => {
+                    char::from_u32(self.zero.unwrap_or(48) + u32::from(value))
+                        .unwrap()
+                }
+                _ if self.upper => char::from(b'A' + value - 10),
+                _ => char::from(b'a' + value - 10),
+            });
         }
         out
     }
@@ -242,6 +249,25 @@ fn english_picture(value: u64, token: &str, ordinal: bool) -> String {
     s
 }
 
+/// The digits of a decimal number in another radix, each added to `0`.
+fn in_radix(raw: &str, radix: u32) -> String {
+    let mut number: Vec<u32> =
+        raw.bytes().map(|b| (b - b'0').into()).collect();
+    let mut out = Vec::new();
+    while !number.is_empty() {
+        let mut rest = 0;
+        for d in &mut number {
+            let n = rest * 10 + *d;
+            *d = n / radix;
+            rest = n % radix;
+        }
+        out.push(char::from(b'0' + rest as u8));
+        let zeros = number.iter().take_while(|d| **d == 0).count();
+        number.drain(..zeros);
+    }
+    out.iter().rev().collect()
+}
+
 type Ranges = &'static [(u32, u32, u32)];
 
 /// The first digit of each run of numbering symbols, with its value
@@ -318,6 +344,15 @@ pub(crate) fn sequence(
     Some(text)
 }
 
+/// Whether a sign stands before a radix, as in `+16^xx`.
+fn radix_sign(token: &str) -> bool {
+    token.split_once('^').is_some_and(|(r, t)| {
+        r.starts_with(['+', '-'])
+            && r[1..].parse::<u32>().is_ok()
+            && t.contains(['x', 'X'])
+    })
+}
+
 pub(super) fn integer(
     args: &[Sequence],
     ctx: &DynamicContext<'_, '_>,
@@ -330,6 +365,14 @@ pub(super) fn integer(
     };
     let picture = opt_string(&args[1], ctx)?;
     let (token, modifier) = picture.rsplit_once(';').unwrap_or((&picture, ""));
+    // `o(-e)` names a form of the word, which English does not have.
+    let plain = match (modifier.find('('), modifier.rfind(')')) {
+        (Some(a @ 1), Some(b)) if b > a + 1 && !ctx.static_ctx.xpath31 => {
+            format!("{}{}", &modifier[..a], &modifier[b + 1..])
+        }
+        _ => modifier.to_string(),
+    };
+    let modifier = plain.as_str();
     if token.is_empty()
         || !matches!(
             modifier,
@@ -342,9 +385,27 @@ pub(super) fn integer(
     let raw = text.trim_start_matches('-');
     let words =
         matches!(token, "w" | "W" | "Ww") && raw.parse::<u64>().is_ok();
+    if radix_sign(token) && !ctx.static_ctx.xpath31 {
+        return Err(invalid());
+    }
     let digits =
         token.chars().any(|c| crate::xpath::regex::zero_digit(c).is_some());
-    let mut out = if digits {
+    let radix = token
+        .split_once('^')
+        .filter(|(r, t)| !r.starts_with('0') && t.contains(['x', 'X']))
+        .filter(|(r, _)| r.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|(r, t)| Some((r.parse::<u32>().ok()?, t)))
+        .filter(|(r, _)| !ctx.static_ctx.xpath31 && (2..=36).contains(r));
+    let mut out = if let Some((radix, token)) = radix {
+        let mixed = token.contains('x') && token.contains('X');
+        if mixed || token.contains(|c: char| c.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        let mut d = Digits::parse(&token.replace(['x', 'X'], "0"), false)?;
+        d.upper = token.contains('X');
+        let raw = in_radix(raw, radix);
+        d.render(&format!("{raw:0>width$}", width = d.mandatory), false)
+    } else if digits {
         let d = Digits::parse(token, false)?;
         d.render(&format!("{raw:0>width$}", width = d.mandatory), false)
     } else {
@@ -393,7 +454,8 @@ fn width(text: &str) -> Result<Option<usize>> {
 // Week one starts on the Monday of the first Thursday. ISO week
 // years can start in December. Month numbering restarts in the new
 // month, with any days before week one counted in the previous month.
-fn iso_component(dt: &exi::DateTime, key: char) -> Result<u64> {
+// In XPath 3.1 those days count from the month of the date itself.
+fn iso_component(dt: &exi::DateTime, key: char, xpath31: bool) -> Result<u64> {
     use crate::xdm::atomic::{civil_from_days, days_from_civil};
     let day = days_from_civil(dt.year, dt.month, dt.day);
     let weekday = (day + 3).rem_euclid(7) + 1;
@@ -404,11 +466,18 @@ fn iso_component(dt: &exi::DateTime, key: char) -> Result<u64> {
     let (year, month, _) = civil_from_days(thursday)?;
     let start = if key == 'W' {
         days_from_civil(year, 1, 1)
-    } else {
+    } else if xpath31 {
         days_from_civil(year, month, 1)
             .min(days_from_civil(dt.year, dt.month, 1))
+    } else {
+        days_from_civil(year, month, 1)
     };
     Ok(((thursday - start) / 7 + 1) as u64)
+}
+
+/// Zones without a name of their own have one such as `+03`.
+fn is_zone_name(name: &str) -> bool {
+    name.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
 fn zone_picture(
@@ -466,7 +535,12 @@ fn zone_picture(
         .collect())
 }
 
-fn component(dt: &exi::DateTime, marker: &str) -> Result<String> {
+fn component(
+    dt: &exi::DateTime,
+    marker: &str,
+    zone: Option<&str>,
+    xpath31: bool,
+) -> Result<String> {
     let marker: String =
         marker.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     let mut chars = marker.chars();
@@ -515,8 +589,23 @@ fn component(dt: &exi::DateTime, marker: &str) -> Result<String> {
                 _ => label.into(),
             });
         }
+        'Z' if token == "N" && zone.is_some_and(is_zone_name) => {
+            return Ok(zone.unwrap_or_default().into());
+        }
+        'E' | 'C' => {
+            let name = match key {
+                'E' if dt.year > 0 => "AD",
+                'E' => "BC",
+                _ => "ISO",
+            };
+            return Ok(match token {
+                "n" => name.to_ascii_lowercase(),
+                "Nn" => format!("{}{}", &name[..1], name[1..].to_lowercase()),
+                _ => name.into(),
+            });
+        }
         'Z' | 'z' => return zone_picture(dt.tz_minutes, key, token),
-        'F' | 'w' | 'W' => iso_component(dt, key)?,
+        'F' | 'w' | 'W' => iso_component(dt, key, xpath31)?,
         'f' => 0,
         _ => return Err(date_error()),
     };
@@ -629,7 +718,7 @@ pub(super) fn date(
         "format-time" => DateTimeKind::Time,
         _ => DateTimeKind::DateTime,
     };
-    let dt = timezone::read(&args[0], expected, ctx)?;
+    let mut dt = timezone::read(&args[0], expected, ctx)?;
     for arg in &args[1..] {
         if !arg.is_empty()
             && !matches!(
@@ -644,6 +733,18 @@ pub(super) fn date(
                 ErrorCode::Xpty0004,
                 "expected string argument",
             ));
+        }
+    }
+    // In a known place, a time is that of its clocks.
+    let mut zone = None;
+    if let Some(place) = args.get(4).filter(|p| !p.is_empty()) {
+        let place = opt_string(place, ctx)?;
+        if dt.tz_minutes.is_some() && dt.kind == DateTimeKind::DateTime {
+            let at = datetime_to_utc_nanos(&dt).div_euclid(1_000_000_000);
+            if let Some((offset, name)) = library::zone(&place, at as i64) {
+                dt = timezone::moved(&dt, (offset / 60) as i16)?;
+                zone = Some(name);
+            }
         }
     }
     let picture = opt_string(&args[1], ctx)?;
@@ -687,7 +788,12 @@ pub(super) fn date(
                 .strip_prefix('[')
                 .and_then(|s| s.split_once(']'))
                 .ok_or_else(date_error)?;
-            out.push_str(&component(&dt, marker)?);
+            out.push_str(&component(
+                &dt,
+                marker,
+                zone.as_deref(),
+                ctx.static_ctx.xpath31,
+            )?);
             rest = next;
         }
     }
