@@ -404,7 +404,7 @@ pub(crate) struct NamedType {
     /// What an instance must satisfy.
     pub checks: Vec<Expr>,
     /// The static context of the declaration.
-    pub scope: Option<Rc<StaticContext>>,
+    pub scope: Option<alloc::sync::Arc<StaticContext>>,
 }
 
 /// Functions in no namespace, with their arities.
@@ -429,29 +429,29 @@ pub(crate) type BareFunctions =
 pub struct StaticContext {
     xpath31: bool,
     /// Shared, like the formats below.
-    namespaces: Rc<Vec<(Box<str>, Box<str>)>>,
-    default_element_ns: Rc<str>,
-    default_collation: Option<Rc<str>>,
+    namespaces: alloc::sync::Arc<Vec<(Box<str>, Box<str>)>>,
+    default_element_ns: alloc::sync::Arc<str>,
+    default_collation: Option<alloc::sync::Arc<str>>,
     /// XPath 1.0 compatibility mode.
     compat: bool,
     /// Variables a query may use without declaring them.
     #[cfg(feature = "xquery")]
-    pub(crate) variables: Rc<Vec<OwnedName>>,
+    pub(crate) variables: alloc::sync::Arc<Vec<OwnedName>>,
     /// Shared, because the evaluator clones static contexts often.
-    decimal_formats: Rc<Vec<(Option<OwnedName>, DecimalFormat)>>,
-    base_uri: Option<Rc<str>>,
-    item_types: Rc<Vec<NamedType>>,
+    decimal_formats: alloc::sync::Arc<Vec<(Option<OwnedName>, DecimalFormat)>>,
+    base_uri: Option<alloc::sync::Arc<str>>,
+    item_types: alloc::sync::Arc<Vec<NamedType>>,
     /// Imported XSD schema grammars for schema-aware checks and casts.
-    schema: Option<Rc<exi::grammar::GrammarSet>>,
+    schema: Option<alloc::sync::Arc<exi::grammar::GrammarSet>>,
     /// The stylesheet functions in no namespace, and their arities.
     #[cfg(feature = "xslt")]
-    bare_functions: Rc<BareFunctions>,
+    bare_functions: alloc::sync::Arc<BareFunctions>,
     /// The XSLT package this belongs to.
     #[cfg(feature = "xslt")]
     pub(crate) package: usize,
     /// What `xsl:original` means: a name and its package.
     #[cfg(feature = "xslt")]
-    pub(crate) original: Option<Rc<(OwnedName, usize)>>,
+    pub(crate) original: Option<alloc::sync::Arc<(OwnedName, usize)>>,
 }
 
 impl core::fmt::Debug for StaticContext {
@@ -483,8 +483,9 @@ impl StaticContext {
     /// assert_eq!(sc.namespace_uri("fn"), Some("http://www.w3.org/2005/xpath-functions"));
     /// ```
     pub fn new() -> Self {
+        use alloc::sync::Arc;
         StaticContext {
-            namespaces: Rc::new(vec![
+            namespaces: Arc::new(vec![
                 ("xml".into(), XML_NS.into()),
                 ("xs".into(), XS_NS.into()),
                 ("err".into(), "http://www.w3.org/2005/xqt-errors".into()),
@@ -497,15 +498,15 @@ impl StaticContext {
             default_collation: None,
             compat: false,
             #[cfg(feature = "xquery")]
-            variables: Rc::default(),
+            variables: Arc::default(),
             default_element_ns: "".into(),
-            decimal_formats: Rc::new(vec![(None, DecimalFormat::new())]),
+            decimal_formats: Arc::new(vec![(None, DecimalFormat::new())]),
             xpath31: false,
             base_uri: None,
-            item_types: Rc::default(),
+            item_types: Arc::default(),
             schema: None,
             #[cfg(feature = "xslt")]
-            bare_functions: Rc::default(),
+            bare_functions: Arc::default(),
             #[cfg(feature = "xslt")]
             package: 0,
             #[cfg(feature = "xslt")]
@@ -516,7 +517,10 @@ impl StaticContext {
     /// Declares the item types that types can use by name. Each must
     /// come from [`StaticContext::expand_type`].
     #[cfg(feature = "xslt")]
-    pub(crate) fn set_item_types(&mut self, types: Rc<Vec<NamedType>>) {
+    pub(crate) fn set_item_types(
+        &mut self,
+        types: alloc::sync::Arc<Vec<NamedType>>,
+    ) {
         self.item_types = types;
     }
 
@@ -524,16 +528,18 @@ impl StaticContext {
     /// checking, node tests, and simple-type casts.
     ///
     /// ```
-    /// use std::rc::Rc;
+    /// use std::sync::Arc;
     /// use exege::xpath::StaticContext;
     /// use exi::grammar::GrammarSet;
+    /// fn assert_send_sync<T: Send + Sync>() {}
+    /// assert_send_sync::<StaticContext>();
     /// let sc = StaticContext::new()
-    ///     .with_schema(Rc::new(GrammarSet::schemaless()));
+    ///     .with_schema(Arc::new(GrammarSet::schemaless()));
     /// assert!(sc.schema().is_some());
     /// ```
     pub fn with_schema(
         mut self,
-        schema: Rc<exi::grammar::GrammarSet>,
+        schema: alloc::sync::Arc<exi::grammar::GrammarSet>,
     ) -> Self {
         self.schema = Some(schema);
         self
@@ -546,21 +552,26 @@ impl StaticContext {
     /// use exege::xpath::StaticContext;
     /// assert!(StaticContext::new().schema().is_none());
     /// ```
-    pub fn schema(&self) -> Option<&Rc<exi::grammar::GrammarSet>> {
+    pub fn schema(
+        &self,
+    ) -> Option<&alloc::sync::Arc<exi::grammar::GrammarSet>> {
         self.schema.as_ref()
     }
 
     /// Declares the functions that calls without a prefix prefer
     /// (XSLT 4.0 §10.3.1).
     #[cfg(feature = "xslt")]
-    pub(crate) fn set_bare_functions(&mut self, names: Rc<BareFunctions>) {
+    pub(crate) fn set_bare_functions(
+        &mut self,
+        names: alloc::sync::Arc<BareFunctions>,
+    ) {
         self.bare_functions = names;
     }
 
     /// Removes every namespace binding.
     #[cfg(feature = "xslt")]
     pub(crate) fn clear_namespaces(&mut self) {
-        self.namespaces = Rc::default();
+        self.namespaces = alloc::sync::Arc::default();
     }
 
     /// The function a call of `q` with `arity` arguments names.
@@ -625,7 +636,7 @@ impl StaticContext {
                     .map(|f| {
                         let mut f = f.clone();
                         let mut names = self.clone();
-                        names.item_types = Rc::default();
+                        names.item_types = alloc::sync::Arc::default();
                         f.ty = names.expand_sequence_type(&f.ty)?;
                         Ok(f)
                     })
@@ -686,7 +697,7 @@ impl StaticContext {
     /// assert_eq!(sc.namespace_uri("p"), Some("urn:p"));
     /// ```
     pub fn bind_namespace(&mut self, prefix: &str, uri: &str) {
-        let list = Rc::make_mut(&mut self.namespaces);
+        let list = alloc::sync::Arc::make_mut(&mut self.namespaces);
         match list.iter_mut().find(|(p, _)| p.as_ref() == prefix) {
             Some((_, slot)) => *slot = uri.into(),
             None => list.push((prefix.into(), uri.into())),
@@ -761,7 +772,7 @@ impl StaticContext {
 
     /// Removes the binding of `prefix`.
     pub(crate) fn unbind_namespace(&mut self, prefix: &str) {
-        Rc::make_mut(&mut self.namespaces)
+        alloc::sync::Arc::make_mut(&mut self.namespaces)
             .retain(|(p, _)| p.as_ref() != prefix);
     }
 
@@ -784,7 +795,7 @@ impl StaticContext {
     /// ```
     #[cfg(feature = "xquery")]
     pub fn declare_variable(&mut self, name: OwnedName) {
-        Rc::make_mut(&mut self.variables).push(name);
+        alloc::sync::Arc::make_mut(&mut self.variables).push(name);
     }
 
     pub(crate) fn is_xpath31(&self) -> bool {
@@ -895,7 +906,7 @@ impl StaticContext {
     /// assert_eq!(sc.base_uri(), Some("http://example.com/a/"));
     /// ```
     pub fn set_base_uri(&mut self, uri: Option<&str>) {
-        self.base_uri = uri.map(Rc::from);
+        self.base_uri = uri.map(alloc::sync::Arc::from);
     }
 
     /// Returns the static base URI, if one is set.
@@ -928,7 +939,7 @@ impl StaticContext {
         name: Option<OwnedName>,
         format: DecimalFormat,
     ) {
-        let formats = Rc::make_mut(&mut self.decimal_formats);
+        let formats = alloc::sync::Arc::make_mut(&mut self.decimal_formats);
         let same = |n: &Option<OwnedName>| match (n, &name) {
             (None, None) => true,
             (Some(a), Some(b)) => {
@@ -1844,7 +1855,7 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
     #[cfg(feature = "xquery")]
     pub(crate) fn with_static_rc(
         mut self,
-        static_ctx: &Rc<StaticContext>,
+        static_ctx: &alloc::sync::Arc<StaticContext>,
     ) -> Self {
         self.static_ctx = static_ctx.as_ref().clone();
         self
@@ -2405,7 +2416,7 @@ pub(crate) fn eval_expr<'g>(
                 Callable::Inline {
                     params: resolved,
                     ret: ret.clone(),
-                    body: body.clone(),
+                    body: Rc::new(body.as_ref().clone()),
                     closure_vars: ctx.vars.clone(),
                     static_ctx: ctx.static_ctx.clone(),
                 },

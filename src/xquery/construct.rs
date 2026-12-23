@@ -17,7 +17,6 @@
 //! | In an attribute value, literal tabs and newlines become spaces | `attribute_value` |
 
 use alloc::boxed::Box;
-use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -158,8 +157,8 @@ impl Parser<'_> {
         let saved = (self.state().sc.clone(), self.state().outer.clone());
         if !tag.namespaces.is_empty() {
             let state = self.state();
-            let sc = Rc::make_mut(&mut state.sc);
-            let outer = Rc::make_mut(&mut state.outer);
+            let sc = alloc::sync::Arc::make_mut(&mut state.sc);
+            let outer = alloc::sync::Arc::make_mut(&mut state.outer);
             for (prefix, uri) in &tag.namespaces {
                 if prefix.is_empty() {
                     sc.set_default_element_namespace(uri);

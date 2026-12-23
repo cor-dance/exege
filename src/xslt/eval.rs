@@ -7198,7 +7198,7 @@ fn evaluate<'d, 'g>(
 
     let mut sc = spec.static_ctx.clone();
     sc.set_compat(false);
-    sc.set_bare_functions(Rc::default());
+    sc.set_bare_functions(alloc::sync::Arc::default());
     if let Some(base) = &spec.base_uri {
         let uri = base.evaluate_with_host(&ictx, host)?;
         let uri = crate::xpath::eval::resolve_ref(&uri, sc.base_uri())

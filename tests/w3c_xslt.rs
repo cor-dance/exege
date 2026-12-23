@@ -394,7 +394,7 @@ struct Outcome<'d, 'g> {
     /// The name `output/@result-var` binds.
     var: Option<OwnedName>,
     base: String,
-    schema: Option<Rc<exi::grammar::GrammarSet>>,
+    schema: Option<std::sync::Arc<exi::grammar::GrammarSet>>,
 }
 
 impl<'g> Set<'_, 'g> {
@@ -925,7 +925,8 @@ impl<'g> Set<'_, 'g> {
             messages: messages.0.take(),
             var,
             base: base_output,
-            schema: sheet_schema.or_else(|| env_grammars.map(Rc::new)),
+            schema: sheet_schema
+                .or_else(|| env_grammars.map(std::sync::Arc::new)),
         };
         self.check(result, &outcome, None)
     }

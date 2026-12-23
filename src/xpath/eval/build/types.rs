@@ -1,6 +1,6 @@
 // What a node constructor is, for XPath and XQuery.
 use alloc::boxed::Box;
-use alloc::rc::Rc;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use exi::OwnedName;
@@ -82,16 +82,16 @@ pub enum ConstructorName {
 /// ```
 #[derive(Clone)]
 pub struct Scope {
-    pub(crate) statics: Rc<StaticContext>,
+    pub(crate) statics: Arc<StaticContext>,
     /// Namespaces declared by the enclosing direct constructors.
-    pub(crate) outer: Rc<Bindings>,
+    pub(crate) outer: Arc<Bindings>,
     pub(crate) preserve: bool,
     pub(crate) inherit: bool,
 }
 
 impl PartialEq for Scope {
     fn eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.statics, &other.statics)
+        Arc::ptr_eq(&self.statics, &other.statics)
             && self.outer == other.outer
             && self.preserve == other.preserve
             && self.inherit == other.inherit

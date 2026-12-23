@@ -26,7 +26,6 @@
 
 use alloc::boxed::Box;
 use alloc::format;
-use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -220,8 +219,8 @@ pub(crate) fn node<'g>(
 /// A computed constructor of XPath 4.0 §4.13.2.
 pub(crate) fn computed<'g>(
     kind: NodeKind,
-    name: &Option<Rc<Expr>>,
-    content: &Option<Rc<Expr>>,
+    name: &Option<alloc::sync::Arc<Expr>>,
+    content: &Option<alloc::sync::Arc<Expr>>,
     ctx: &DynamicContext<'_, 'g>,
     host: Host<'_, 'g>,
 ) -> Result<Sequence> {
@@ -261,8 +260,8 @@ pub(crate) fn computed<'g>(
         name,
         content: content.as_deref().cloned(),
         scope: Scope {
-            statics: Rc::new(statics),
-            outer: Rc::default(),
+            statics: alloc::sync::Arc::new(statics),
+            outer: alloc::sync::Arc::default(),
             preserve: true,
             inherit: true,
         },

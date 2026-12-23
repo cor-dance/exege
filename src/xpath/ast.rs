@@ -11,7 +11,7 @@
 //! Abstract syntax tree for the W3C XPath 4.0 draft.
 
 use alloc::boxed::Box;
-use alloc::rc::Rc;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::xdm::Atomic;
@@ -653,15 +653,15 @@ pub enum Expr {
         /// The kind of node.
         kind: NodeKind,
         /// The name, if this kind of node has one.
-        name: Option<Rc<Expr>>,
+        name: Option<Arc<Expr>>,
         /// The content.
-        content: Option<Rc<Expr>>,
+        content: Option<Arc<Expr>>,
     },
     /// `declare namespace p = "U"; E` (XPath 4.0). The empty prefix is
     /// the default namespace of elements and types.
     Namespaces {
         /// Prefixes and URIs.
-        bindings: Rc<Vec<(Box<str>, Box<str>)>>,
+        bindings: Arc<Vec<(Box<str>, Box<str>)>>,
         /// The expression in their scope.
         body: Box<Expr>,
     },
@@ -737,7 +737,7 @@ pub enum Expr {
         params: Vec<(QNameRef, Option<SequenceType>)>,
         ret: Option<SequenceType>,
         /// Shared with every function item the expression makes.
-        body: Rc<Expr>,
+        body: Arc<Expr>,
     },
     DynamicCall {
         callee: Box<Expr>,
@@ -792,7 +792,7 @@ impl Expr {
             Expr::Construct { name, content, .. } => [name, content]
                 .into_iter()
                 .flatten()
-                .map(Rc::make_mut)
+                .map(Arc::make_mut)
                 .collect(),
             Expr::Namespaces { body, .. } => alloc::vec![&mut **body],
             _ => Vec::new(),

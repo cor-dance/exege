@@ -4,8 +4,13 @@ use super::*;
 /// An XPath expression with its static context and resolved step names.
 /// Documents and variable values come from each evaluation.
 ///
+/// `CompiledXPath` is `Send + Sync` so compiled guards can be shared
+/// across worker threads.
+///
 /// ```
 /// use exege::xpath::{CompiledXPath, StaticContext};
+/// fn assert_send_sync<T: Send + Sync>() {}
+/// assert_send_sync::<CompiledXPath>();
 /// let query: CompiledXPath = StaticContext::new().compile("1 + 2")?;
 /// # Ok::<(), exege::Error>(())
 /// ```
@@ -52,11 +57,57 @@ impl CompiledXPath {
     /// # Ok::<(), exege::Error>(())
     /// ```
     pub fn evaluate(&self, ctx: &DynamicContext<'_, '_>) -> Result<Sequence> {
-        eval_expr(
-            &self.expression,
-            &ctx.clone().with_static(self.scope.clone()),
-            None,
-        )
+        let mut ctx = ctx.clone();
+        ctx.static_ctx = self.scope.clone();
+        eval_expr(&self.expression, &ctx, None)
+    }
+
+    /// Evaluates this expression as a boolean predicate (EBV) over a
+    /// single document with no dynamic variables.
+    ///
+    /// ```
+    /// use exege::xpath::StaticContext;
+    /// # use exi::dom::Document;
+    /// # use exi::strings::{GlobalConfig, GlobalStrings};
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let doc = Document::parse_xml(&strings, b"<iq type='get'><ping/></iq>")?;
+    /// let guard = StaticContext::new().compile("/iq[@type='get']/ping")?;
+    /// assert!(guard.matches_doc(&doc)?);
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    pub fn matches_doc(&self, doc: &Document<'_>) -> Result<bool> {
+        let mut ctx = DynamicContext::from_doc(doc);
+        ctx.static_ctx = self.scope.clone();
+        eval_expr(&self.expression, &ctx, None)?.effective_boolean_value()
+    }
+
+    /// Returns the compiled abstract syntax tree for inspection
+    /// (for example, ACL checks, complexity limits, or fast-path key
+    /// extraction).
+    ///
+    /// ```
+    /// use exege::xpath::{Expr, StaticContext};
+    /// let q = StaticContext::new().compile("/iq")?;
+    /// assert!(matches!(q.expr(), Expr::Path { .. } | Expr::Step(_)));
+    /// # Ok::<(), exege::Error>(())
+    /// ```
+    pub fn expr(&self) -> &Expr {
+        &self.expression
+    }
+
+    /// Returns the saved [`StaticContext`] used to compile and
+    /// evaluate this expression.
+    ///
+    /// ```
+    /// use exege::xpath::StaticContext;
+    /// let mut sc = StaticContext::new();
+    /// sc.bind_namespace("p", "urn:example");
+    /// let q = sc.compile("/p:item")?;
+    /// assert_eq!(q.static_context().namespace_uri("p"), Some("urn:example"));
+    /// # Ok::<(), exege::Error>(())
+    /// ```
+    pub fn static_context(&self) -> &StaticContext {
+        &self.scope
     }
 }
 
@@ -139,7 +190,9 @@ fn prepare(expr: &mut Expr, sc: &StaticContext) {
             visit(callee);
             args.iter_mut().flatten().for_each(visit);
         }
-        Expr::InlineFunction { body, .. } => visit(Rc::make_mut(body)),
+        Expr::InlineFunction { body, .. } => {
+            visit(alloc::sync::Arc::make_mut(body))
+        }
         Expr::Namespaces { bindings, body } => {
             prepare(body, &sc.redeclare(bindings));
         }

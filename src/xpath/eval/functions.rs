@@ -423,7 +423,7 @@ pub(super) fn equivalent(
 
 /// Whether names and defaults mean the same in both scopes.
 fn same_scope(a: &StaticContext, b: &StaticContext) -> bool {
-    Rc::ptr_eq(&a.namespaces, &b.namespaces)
+    alloc::sync::Arc::ptr_eq(&a.namespaces, &b.namespaces)
         || a.namespaces == b.namespaces
             && a.default_element_ns == b.default_element_ns
             && a.base_uri == b.base_uri

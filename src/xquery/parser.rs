@@ -23,7 +23,6 @@
 //! [`super::prolog`] the prolog.
 
 use alloc::boxed::Box;
-use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -37,9 +36,9 @@ use crate::{Error, ErrorCode, Result};
 
 /// The part of the static context that parsing needs.
 pub(crate) struct State {
-    pub(crate) sc: Rc<StaticContext>,
+    pub(crate) sc: alloc::sync::Arc<StaticContext>,
     pub(crate) function_ns: Box<str>,
-    pub(crate) outer: Rc<Bindings>,
+    pub(crate) outer: alloc::sync::Arc<Bindings>,
     pub(crate) preserve_space: bool,
     pub(crate) preserve: bool,
     pub(crate) inherit: bool,

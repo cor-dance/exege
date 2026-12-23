@@ -20,7 +20,6 @@
 //! | A library module declares names in its own namespace | XQST0048 |
 
 use alloc::boxed::Box;
-use alloc::rc::Rc;
 use alloc::vec::Vec;
 
 use exi::OwnedName;
@@ -81,7 +80,7 @@ pub(crate) struct Function {
     /// `None` for an external function.
     pub(crate) body: Option<Expr>,
     pub(crate) private: bool,
-    pub(crate) statics: Rc<StaticContext>,
+    pub(crate) statics: alloc::sync::Arc<StaticContext>,
 }
 
 /// A `declare variable` declaration.
@@ -92,7 +91,7 @@ pub(crate) struct Variable {
     pub(crate) external: bool,
     pub(crate) value: Option<Expr>,
     pub(crate) private: bool,
-    pub(crate) statics: Rc<StaticContext>,
+    pub(crate) statics: alloc::sync::Arc<StaticContext>,
 }
 
 /// A `declare context item` declaration.
@@ -101,7 +100,7 @@ pub(crate) struct ContextItem {
     pub(crate) ty: Option<SequenceType>,
     pub(crate) external: bool,
     pub(crate) value: Option<Expr>,
-    pub(crate) statics: Rc<StaticContext>,
+    pub(crate) statics: alloc::sync::Arc<StaticContext>,
 }
 
 /// An `import module` declaration.
@@ -114,7 +113,7 @@ pub(crate) struct Import {
 pub(crate) struct Module {
     /// The target namespace of a library module.
     pub(crate) uri: Option<Box<str>>,
-    pub(crate) statics: Rc<StaticContext>,
+    pub(crate) statics: alloc::sync::Arc<StaticContext>,
     pub(crate) functions: Vec<Function>,
     pub(crate) variables: Vec<Variable>,
     pub(crate) context_item: Option<ContextItem>,
@@ -161,7 +160,7 @@ pub(crate) fn parse(source: &str, statics: &StaticContext) -> Result<Module> {
             sc.bind_namespace(p, uri);
         }
     }
-    let sc = Rc::new(sc);
+    let sc = alloc::sync::Arc::new(sc);
     let mut lex = Lexer::new(source);
     lex.xquery = true;
     let mut p = Parser {
@@ -173,7 +172,7 @@ pub(crate) fn parse(source: &str, statics: &StaticContext) -> Result<Module> {
         xq: Some(Box::new(State {
             sc: sc.clone(),
             function_ns: FN_NS.into(),
-            outer: Rc::default(),
+            outer: alloc::sync::Arc::default(),
             preserve_space: false,
             preserve: true,
             inherit: true,
@@ -276,7 +275,7 @@ impl Parser<'_> {
     }
 
     fn sc(&mut self) -> &mut StaticContext {
-        Rc::make_mut(&mut self.state().sc)
+        alloc::sync::Arc::make_mut(&mut self.state().sc)
     }
 
     fn declare_prefix(

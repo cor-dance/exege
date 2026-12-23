@@ -15,7 +15,6 @@
 
 use alloc::boxed::Box;
 use alloc::format;
-use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -86,7 +85,10 @@ fn whole(mut p: Parser<'_>) -> Result<Expr> {
     Ok(if bindings.is_empty() {
         expr
     } else {
-        Expr::Namespaces { bindings: Rc::new(bindings), body: Box::new(expr) }
+        Expr::Namespaces {
+            bindings: alloc::sync::Arc::new(bindings),
+            body: Box::new(expr),
+        }
     })
 }
 
@@ -1575,7 +1577,7 @@ impl<'a> Parser<'a> {
             if self.peek_at(1) == Some(&TokenKind::RBrace) {
                 return Err(self.err("expected a name expression"));
             }
-            Some(Rc::new(self.parse_braced()?))
+            Some(alloc::sync::Arc::new(self.parse_braced()?))
         } else {
             self.advance(1);
             let name = self.parse_qname()?;
@@ -1586,9 +1588,9 @@ impl<'a> Parser<'a> {
             {
                 return Err(self.err("expected a name without a prefix"));
             }
-            Some(Rc::new(Expr::QName(name)))
+            Some(alloc::sync::Arc::new(Expr::QName(name)))
         };
-        let content = Some(Rc::new(self.parse_braced()?));
+        let content = Some(alloc::sync::Arc::new(self.parse_braced()?));
         Ok(Some(Expr::Construct { kind, name, content }))
     }
 
@@ -1839,7 +1841,7 @@ impl<'a> Parser<'a> {
             return Ok(Expr::InlineFunction {
                 params: vec![(hidden("item"), None)],
                 ret: None,
-                body: Rc::new(body),
+                body: alloc::sync::Arc::new(body),
             });
         }
         self.expect(&TokenKind::LParen, "'('")?;
@@ -1873,7 +1875,11 @@ impl<'a> Parser<'a> {
             self.expect(&TokenKind::RBrace, "'}'")?;
             inner
         };
-        Ok(Expr::InlineFunction { params, ret, body: Rc::new(body) })
+        Ok(Expr::InlineFunction {
+            params,
+            ret,
+            body: alloc::sync::Arc::new(body),
+        })
     }
 
     fn parse_named_call_or_ref(&mut self, name: QNameRef) -> Result<Expr> {

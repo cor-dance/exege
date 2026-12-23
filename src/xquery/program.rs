@@ -49,7 +49,7 @@ fn key(name: &OwnedName) -> Key {
 /// A query and the modules it imports, linked.
 #[derive(Debug)]
 pub(crate) struct Program {
-    pub(super) statics: Rc<StaticContext>,
+    pub(super) statics: alloc::sync::Arc<StaticContext>,
     pub(super) body: Option<Expr>,
     pub(super) output: Output,
     pub(super) context_items: Vec<ContextItem>,

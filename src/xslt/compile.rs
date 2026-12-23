@@ -2231,7 +2231,7 @@ pub struct Stylesheet {
     /// Parameters that `xsl:use-package` sets, by package.
     pub(crate) package_params: Vec<(usize, ParamDecl)>,
     /// Compiled XSD grammars from `xsl:import-schema`, if any.
-    pub(crate) schema: Option<Rc<exi::grammar::GrammarSet>>,
+    pub(crate) schema: Option<alloc::sync::Arc<exi::grammar::GrammarSet>>,
     /// Whether `input-type-annotations="strip"` was set.
     pub(crate) strip_input_annotations: bool,
 }
@@ -2419,7 +2419,7 @@ struct Local<'g> {
     /// `input-type-annotations="strip"` (true) or `"preserve"`.
     annotations: Option<bool>,
     /// Compiled XSD grammars from `xsl:import-schema`, if any.
-    schema: Option<Rc<exi::grammar::GrammarSet>>,
+    schema: Option<alloc::sync::Arc<exi::grammar::GrammarSet>>,
     /// Values for static parameters.
     static_params: Vec<(OwnedName, crate::xdm::Sequence)>,
     /// Every module's `xsl:decimal-format` declarations so far.
@@ -2477,8 +2477,8 @@ impl Local<'_> {
             original: None,
             refs: self.refs.clone(),
             streamed_sets: self.streamed_sets.clone(),
-            item_types: Rc::new(self.item_types.clone()),
-            bare_functions: Rc::new(self.bare_functions.clone()),
+            item_types: alloc::sync::Arc::new(self.item_types.clone()),
+            bare_functions: alloc::sync::Arc::new(self.bare_functions.clone()),
             calls: self.calls.clone(),
             default_mode: ModeName::Default,
             expand_text: false,
@@ -3427,7 +3427,7 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
             // Types are looked up when they are used, so that one
             // record type may name another or itself.
             let mut sc = build_static_context(child, view, &st);
-            sc.set_item_types(Rc::default());
+            sc.set_item_types(alloc::sync::Arc::default());
             let ty = match sc
                 .expand_type(&crate::xpath::ItemType::Array(Box::new(ty)))?
             {
@@ -3495,7 +3495,7 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
             ty: crate::xpath::ItemType::Record { fields, extensible: false },
             fields: inits,
             checks,
-            scope: Some(Rc::new(scope)),
+            scope: Some(alloc::sync::Arc::new(scope)),
         })
     }
 
@@ -3966,7 +3966,7 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                             Visibility::Abstract => usize::MAX,
                             _ => old.package,
                         };
-                        st.original = Some(Rc::new((name, at)));
+                        st.original = Some(alloc::sync::Arc::new((name, at)));
                     }
                 }
                 self.declaration(
@@ -5058,7 +5058,7 @@ impl Stylesheet {
                 &compiler.schema_roots,
                 &opts.schemas,
             )?;
-            compiler.local.schema = Some(Rc::new(schema));
+            compiler.local.schema = Some(alloc::sync::Arc::new(schema));
         }
         let version =
             compiler.compile_module(&doc, opts.base_uri.as_deref(), None)?;
@@ -5173,7 +5173,9 @@ impl Stylesheet {
     /// assert!(Stylesheet::compile(&doc)?.schema().is_none());
     /// # Ok::<(), Box<dyn core::error::Error>>(())
     /// ```
-    pub fn schema(&self) -> Option<&Rc<exi::grammar::GrammarSet>> {
+    pub fn schema(
+        &self,
+    ) -> Option<&alloc::sync::Arc<exi::grammar::GrammarSet>> {
         self.schema.as_ref()
     }
 
@@ -5277,13 +5279,13 @@ struct CompileState {
     package: usize,
     /// In an overriding declaration, the component it overrides and
     /// the package that declares it.
-    original: Option<Rc<(OwnedName, usize)>>,
+    original: Option<alloc::sync::Arc<(OwnedName, usize)>>,
     /// The components this package refers to. The flag marks a
     /// reference that has a fallback.
     refs: Rc<RefCell<BTreeSet<(Symbol, bool)>>>,
     streamed_sets: Rc<RefCell<BTreeSet<Symbol>>>,
-    item_types: Rc<Vec<NamedType>>,
-    bare_functions: Rc<BareFunctions>,
+    item_types: alloc::sync::Arc<Vec<NamedType>>,
+    bare_functions: alloc::sync::Arc<BareFunctions>,
     /// The `xsl:call-template` instructions of this package.
     calls: Rc<RefCell<Vec<Call>>>,
     default_mode: ModeName,
@@ -5304,7 +5306,7 @@ struct CompileState {
     /// Static parameters and variables so far, for `use-when`.
     statics: Rc<[(OwnedName, crate::xdm::Sequence)]>,
     base_uri: Option<Rc<str>>,
-    schema: Option<Rc<exi::grammar::GrammarSet>>,
+    schema: Option<alloc::sync::Arc<exi::grammar::GrammarSet>>,
     default_validation: Option<Validation>,
 }
 
