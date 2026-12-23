@@ -436,7 +436,7 @@ fn same_values(
 
 /// An expression without the names of its variables, and those names
 /// in order. There is no answer for one that binds variables.
-fn without_names(e: &Expr) -> Option<(Expr, Vec<QNameRef>)> {
+pub(super) fn without_names(e: &Expr) -> Option<(Expr, Vec<QNameRef>)> {
     fn visit(e: &mut Expr, names: &mut Vec<QNameRef>) -> bool {
         match e {
             Expr::VarRef(q) => {

@@ -37,6 +37,11 @@ All notable changes to `exege` are documented in this file.
 
 ### Changed
 
+- Ranges longer than the sequence limit work where their items are not
+  all needed: in `fn:drop-while`, `fn:take-while`, `fn:tail`, `fn:trunk`,
+  `fn:starts-with-subsequence`, `fn:ends-with-subsequence`, `some`,
+  `every`, and folds that end with `if (…) then $acc else …`. A `for`
+  over a range no longer builds the range.
 - `Item` has the new variant `JNode`. A `match` on `Item` needs an arm
   for it.
 - `parse` follows XPath 4.0 where it differs from 3.1. A step on
@@ -53,6 +58,8 @@ All notable changes to `exege` are documented in this file.
 
 ### Fixed
 
+- `fn:format-number` wrote the smallest double as `5.0e-324`. The closest
+  two digits are `4.9e-324`.
 - `xsl:result-document` without `href` lost its result, and `exege xslt`
   refused to write it. It is the principal result now. Writing a main
   result as well is `XTDE1490`.

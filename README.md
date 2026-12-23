@@ -207,17 +207,15 @@ W3C_TESTS=target/qt4/tests W3C_XPATH_VERSION=4.0 \
 
 Set `W3C_SHARD` to `0/8` up to `7/8` to run it in parts.
 
-At revision `9758615`, 32,370 cases pass and 31 fail. The runner skips
+At revision `ff629d9`, 32,385 cases pass and 16 fail. The runner skips
 cases for XQuery only, for schema types, for XML 1.1 and for the EXPath
 file and binary modules. What fails:
 
 | Cases | Reason |
 |---|---|
-| 9 | Ranges of 10^8 items and more: sequences are not lazy, and have a limit |
 | 1 | `map-to-element` with an `xml:` element name, which `exi` refuses |
-| 12 | The case has character references that only XQuery expands, extra white space in the expected XML, or a missing file |
-| 7 | The case expects something else than the current drafts or HTML say |
-| 2 | The runner lacks an external entity, or the case wants an XSLT 2.0 processor |
+| 9 | The case has character references that only XQuery expands, extra white space in the expected XML, or a missing file |
+| 6 | The case expects something else than the current drafts or HTML say |
 
 ## XSLT 4.0 tests
 

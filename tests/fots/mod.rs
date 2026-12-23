@@ -667,8 +667,43 @@ pub fn try_read<'g>(
     } else {
         xml
     };
+    let expanded = std::str::from_utf8(xml)
+        .ok()
+        .and_then(|xml| inline_entities(xml, path));
+    let xml = expanded.as_deref().map_or(xml, str::as_bytes);
     Document::parse_xml(strings, xml)
         .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Puts the text of external entities into their declarations, since
+/// `exi` reads no other files.
+fn inline_entities(xml: &str, path: &Path) -> Option<String> {
+    let root = xml.match_indices('<').map(|(at, _)| at).find(|at| {
+        xml[at + 1..].starts_with(|c: char| c.is_alphabetic() || c == '_')
+    })?;
+    let mut out = String::new();
+    let (mut rest, body) = xml.split_at(root);
+    while let Some(at) = rest.find("<!ENTITY ") {
+        let (before, decl) = rest.split_at(at);
+        let end = decl.find('>')?;
+        let words: Vec<_> = decl[..end].split_whitespace().collect();
+        out.push_str(before);
+        match words[..] {
+            [_, name, "SYSTEM", file] if name != "%" => {
+                let file = file.trim_matches(['"', '\'']);
+                let text =
+                    fs::read_to_string(path.with_file_name(file)).ok()?;
+                let text = text
+                    .replace('&', "&#38;")
+                    .replace('%', "&#37;")
+                    .replace('"', "&#34;");
+                out.push_str(&format!("<!ENTITY {name} \"{text}\""));
+            }
+            _ => out.push_str(&decl[..end]),
+        }
+        rest = &decl[end..];
+    }
+    (!out.is_empty()).then(|| out + rest + body)
 }
 
 /// A `file:` URL for `path`.

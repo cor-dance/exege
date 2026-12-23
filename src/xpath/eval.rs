@@ -49,6 +49,7 @@ mod mathfn;
 mod nodefn;
 pub(crate) mod numeric;
 pub(crate) mod picture;
+mod ranges;
 mod rng;
 mod scope;
 pub(crate) mod serialize;
@@ -3547,13 +3548,14 @@ fn eval_for<'g>(
     }
     let (name, seq_expr) = &bindings[0];
     let qn = ctx.static_ctx.resolve_var_name(name)?;
-    let values = eval_expr(seq_expr, ctx, host)?;
     let mut out = Sequence::empty();
-    for item in values.iter() {
+    ranges::each(seq_expr, false, ctx, host, &mut |item| {
         let mut inner = ctx.clone();
-        inner.bind_var(qn.clone(), Sequence::from(item.clone()));
-        out = out.concat(eval_for(&bindings[1..], body, &inner, host)?);
-    }
+        inner.bind_var(qn.clone(), item);
+        let value = eval_for(&bindings[1..], body, &inner, host)?;
+        out = core::mem::take(&mut out).concat(value);
+        Ok(true)
+    })?;
     Ok(out)
 }
 
@@ -3569,20 +3571,15 @@ fn eval_quantified<'g>(
     }
     let (name, seq_expr) = &bindings[0];
     let qn = ctx.static_ctx.resolve_var_name(name)?;
-    let values = eval_expr(seq_expr, ctx, host)?;
-    for item in values.iter() {
+    let mut answer = every;
+    ranges::each(seq_expr, true, ctx, host, &mut |item| {
         let mut inner = ctx.clone();
-        inner.bind_var(qn.clone(), Sequence::from(item.clone()));
-        let ok =
+        inner.bind_var(qn.clone(), item);
+        answer =
             eval_quantified(every, &bindings[1..], satisfies, &inner, host)?;
-        if every && !ok {
-            return Ok(false);
-        }
-        if !every && ok {
-            return Ok(true);
-        }
-    }
-    Ok(every)
+        Ok(answer == every)
+    })?;
+    Ok(answer)
 }
 
 fn resolve_axis_name<'a>(
@@ -4496,16 +4493,17 @@ fn compact_range<'g>(
             range_bounds(left, right, ctx, host).map(Some)
         }
         Expr::FunctionCall { name, args }
-            if name.local() == "subsequence"
-                && matches!(args.len(), 2 | 3)
-                && ctx
-                    .static_ctx
-                    .resolve_call(name, args.len())?
-                    .as_name()
-                    .uri()
-                    == FN_NS =>
+            if matches!(
+                name.local(),
+                "subsequence" | "tail" | "trunk" | "drop-while" | "take-while"
+            ) && ctx
+                .static_ctx
+                .resolve_call(name, args.len())?
+                .as_name()
+                .uri()
+                == FN_NS =>
         {
-            slice_range(args, ctx, host)
+            ranges::select(name.local(), args, ctx, host)
         }
         Expr::Sequence(items) if items.len() == 1 => {
             compact_range(&items[0], ctx, host)
@@ -5139,9 +5137,44 @@ fn eval_call<'g>(
                     )));
                 }
             }
-            ("subsequence", [_, _] | [_, _, _]) => {
-                if let Some(r) = slice_range(args, ctx, host)? {
+            (
+                local @ ("subsequence" | "tail" | "trunk" | "drop-while"
+                | "take-while"),
+                _,
+            ) => {
+                if let Some(r) = ranges::select(local, args, ctx, host)? {
                     return numeric::range(r, ctx.max_sequence_len);
+                }
+            }
+            (
+                local @ ("starts-with-subsequence" | "ends-with-subsequence"),
+                [input, part, compare @ ..],
+            ) => {
+                if let Some(r) = compact_range(input, ctx, host)? {
+                    let part = eval_expr(part, ctx, host)?;
+                    let last = local.starts_with("ends");
+                    let r = ranges::end(r, part.len(), last);
+                    let mut vals =
+                        vec![numeric::range(r, ctx.max_sequence_len)?, part];
+                    for e in compare {
+                        vals.push(eval_expr(e, ctx, host)?);
+                    }
+                    return eval_resolved_call(&qn, &vals, ctx, host);
+                }
+            }
+            (local @ ("fold-left" | "fold-right"), [seq, zero, action]) => {
+                if let Some(r) = compact_range(seq, ctx, host)? {
+                    let zero = eval_expr(zero, ctx, host)?;
+                    let action = eval_expr(action, ctx, host)?;
+                    let right = local == "fold-right";
+                    if let Some(v) =
+                        ranges::fold(&r, right, &zero, &action, ctx, host)?
+                    {
+                        return Ok(v);
+                    }
+                    let seq = numeric::range(r, ctx.max_sequence_len)?;
+                    let vals = [seq, zero, action];
+                    return eval_resolved_call(&qn, &vals, ctx, host);
                 }
             }
             _ => {}

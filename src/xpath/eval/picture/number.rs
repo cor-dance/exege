@@ -376,6 +376,25 @@ fn format_for<'c>(
     Ok(Cow::Owned(df))
 }
 
+/// The digits of a number near zero. Its shortest form may have one
+/// digit, as `5e-324` does for 4.94e-324. The closest two digits,
+/// `4.9e-324`, mean the same double and are nearer.
+fn plain(shortest: String, two: &str) -> String {
+    let digits = shortest.trim_start_matches(['-', '0', '.']);
+    let Some((digit, zero)) = digits
+        .chars()
+        .next()
+        .filter(|_| digits.len() == 1)
+        .and_then(|_| two.trim_start_matches('-').split_once('.'))
+        .and_then(|(a, b)| Some((a, b.split_once('e')?)))
+    else {
+        return shortest;
+    };
+    let zeros = zero.1.trim_start_matches('-').parse().unwrap_or(1) - 1;
+    let sign = if shortest.starts_with('-') { "-" } else { "" };
+    format!("{sign}0.{:0<zeros$}{digit}{}", "", zero.0)
+}
+
 pub(in crate::xpath::eval) fn format_number(
     args: &[Sequence],
     ctx: &DynamicContext<'_, '_>,
@@ -387,9 +406,18 @@ pub(in crate::xpath::eval) fn format_number(
     };
     let text = match value {
         Atomic::Decimal(_) | Atomic::Integer(_) => value.to_xpath_string(),
+        Atomic::Float(n) if n.is_subnormal() => {
+            plain(n.to_string(), &format!("{n:.1e}"))
+        }
         Atomic::Float(n) => n.to_string(),
-        Atomic::Double(n) => n.to_string(),
-        Atomic::UntypedAtomic(_) => value.to_f64()?.to_string(),
+        Atomic::Double(_) | Atomic::UntypedAtomic(_) => {
+            let n = value.to_f64()?;
+            if n.is_subnormal() {
+                plain(n.to_string(), &format!("{n:.1e}"))
+            } else {
+                n.to_string()
+            }
+        }
         _ => return Err(Error::new(ErrorCode::Xpty0004, "expected number")),
     };
     let picture = match single_atomic(&args[1], ctx)? {

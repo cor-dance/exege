@@ -2148,3 +2148,139 @@ fn constructors_need_no_xquery() {
         ),
     ]);
 }
+
+#[test]
+fn long_ranges_are_not_built() {
+    let strings = pool();
+    let doc = Document::new(&strings);
+    for (expr, want) in [
+        ("head(drop-while(1 to 1000000000, fn { . lt 3 }))", "3"),
+        (
+            "count(drop-while(1 to 1000000000, fn($i, $p) { $p < 5 }))",
+            "999999996",
+        ),
+        ("take-while(5 to 1000000000, fn { . lt 8 })", "5,6,7"),
+        ("take-while(1 to 3, fn { true() })", "1,2,3"),
+        ("count(drop-while(1 to 3, fn { true() }))", "0"),
+        ("count(take-while(1 to 3, fn { () }))", "0"),
+        ("count(tail(1 to 1000000000))", "999999999"),
+        ("count(trunk(1 to 1000000000))", "999999999"),
+        ("head(tail(1 to 1000000000))", "2"),
+        ("count(tail(1 to 1))", "0"),
+        ("count(tail(1 to 0))", "0"),
+        ("trunk(1 to 3)", "1,2"),
+        (
+            "count(tail(170141183460469231731687303715884105727 to 170141183460469231731687303715884105727))",
+            "0",
+        ),
+        (
+            "count(drop-while(170141183460469231731687303715884105727 to 170141183460469231731687303715884105727, fn { true() }))",
+            "0",
+        ),
+        (
+            "count(trunk((-170141183460469231731687303715884105727) to (-170141183460469231731687303715884105727)))",
+            "0",
+        ),
+        (
+            "count(take-while((-170141183460469231731687303715884105727) to 0, fn { false() }))",
+            "0",
+        ),
+        ("count(trunk(3 to 1))", "0"),
+        ("head(subsequence(1 to 10, length := 3, start := 5))", "5"),
+        ("starts-with-subsequence(1 to 1000000000, 1 to 10)", "true"),
+        ("starts-with-subsequence(1 to 1000000000, -1)", "false"),
+        ("starts-with-subsequence(1 to 1000000000, ())", "true"),
+        ("starts-with-subsequence(1 to 2, 1 to 3)", "false"),
+        ("starts-with-subsequence(1 to 1000000000, 2 to 3, op('<'))", "true"),
+        (
+            "ends-with-subsequence(1 to 1000000000, 999999990 to 1000000000)",
+            "true",
+        ),
+        ("ends-with-subsequence(1 to 1000000000, 1)", "false"),
+        ("ends-with-subsequence(1 to 2, 0 to 2)", "false"),
+        ("some $i in 1 to 1000000000 satisfies $i > 5", "true"),
+        ("every $i in 1 to 1000000000 satisfies $i < 5", "false"),
+        ("some $i in 1 to 5, $j in $i to 5 satisfies $i + $j = 10", "true"),
+        ("for $i in 1 to 2, $j in $i to 2 return $i * 10 + $j", "11,12,22"),
+        ("fold-left(1 to 5, 0, fn($a, $i) { $a - $i })", "-15"),
+        ("fold-right(1 to 5, 0, fn($i, $a) { $i - $a })", "3"),
+    ] {
+        assert_eq!(eval_str(expr, &doc), want, "{expr}");
+    }
+    // A loop has the limit that a sequence has.
+    for expr in [
+        "count(for $i in 1 to 1000000000 return ())",
+        "some $i in 1 to 1000000000 satisfies $i < 0",
+        "take-while(1 to 1000000000, fn { true() })",
+        "fold-left(1 to 1000000000, 0, fn($a, $i) { $a })",
+        "count(starts-with-subsequence(1, 1 to 1000000000))",
+    ] {
+        let parsed = parse(expr).unwrap();
+        let ctx = DynamicContext::from_doc(&doc).with_max_sequence_len(1000);
+        let e = parsed.evaluate(&ctx).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::LimitExceeded, "{expr}");
+    }
+}
+
+#[test]
+fn folds_over_ranges_end_when_nothing_can_change() {
+    let strings = pool();
+    let doc = Document::new(&strings);
+    let n = "1 to 1000000000";
+    for (call, want) in [
+        (
+            "fold-left(N, 0, fn($a, $i) { if ($a > 9) then $a else $a + $i })",
+            "10",
+        ),
+        (
+            "fold-left(N, 0, fn($a, $i) { if ($a < 9) then $a + $i else $a })",
+            "10",
+        ),
+        (
+            "fold-right(N, 0, fn($i, $a) { if ($a > 9) then $a else $a + 1 })",
+            "10",
+        ),
+        (
+            "let $m := 5 return fold-left(N, 0, fn($a, $i) { if ($a gt $m) then $a else $a + 1 })",
+            "6",
+        ),
+        ("fold-left(N, (), fn($a, $i) { if (empty($a)) then $a else 1 })", ""),
+    ] {
+        assert_eq!(eval_str(&call.replace('N', n), &doc), want, "{call}");
+    }
+    // These return the same value once, and change it later.
+    for (call, want) in [
+        (
+            "fold-left(1 to 9, 0, fn($a, $i) { if ($i < 5) then $a else $a + 1 })",
+            "5",
+        ),
+        (
+            "fold-left(1 to 9, 0, fn($a, $i) { if ($a > 1) then $a else if ($i < 5) then $a else $a + 1 })",
+            "2",
+        ),
+        (
+            "fold-right(1 to 9, 0, fn($i, $a) { if ($i > 5) then $a else $a + 1 })",
+            "5",
+        ),
+    ] {
+        assert_eq!(eval_str(call, &doc), want, "{call}");
+    }
+}
+
+#[test]
+fn format_number_near_zero() {
+    let strings = pool();
+    let doc = Document::new(&strings);
+    for (expr, want) in [
+        ("format-number(4.9E-324, '0.0e0')", "4.9e-324"),
+        ("format-number(-4.9E-324, '0.0e0')", "-4.9e-324"),
+        ("format-number(4.9E-324, '0e0')", "5e-324"),
+        ("format-number(1E-310, '0.0###e0')", "1.0e-310"),
+        ("format-number(1.234E-310, '0.0###e0')", "1.234e-310"),
+        ("format-number(xs:float('1.4E-45'), '0.0e0')", "1.4e-45"),
+        ("format-number(4.9E-324, '0.0')", "0.0"),
+        ("format-number(5E-300, '0.0##e0')", "5.0e-300"),
+    ] {
+        assert_eq!(eval_str(expr, &doc), want, "{expr}");
+    }
+}

@@ -406,13 +406,14 @@ pub(super) fn range(
     if start > end {
         return Ok(Sequence::empty());
     }
-    if end.abs_diff(start) >= limit as u128 {
-        return Err(Error::new(
-            ErrorCode::LimitExceeded,
-            format!("range exceeds limit {limit}"),
-        ));
+    if ranges::is_longer(&(start..=end), limit) {
+        return Err(ranges::exceeded(limit));
     }
-    (start..=end).map(|n| from_fixed(n, 0, true).map(Item::from)).collect()
+    (start..=end).map(|n| integer(n).map(Item::from)).collect()
+}
+
+pub(super) fn integer(n: i128) -> Result<Atomic> {
+    from_fixed(n, 0, true)
 }
 
 // Canonical decimal forms have neither redundant leading integer
