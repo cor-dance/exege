@@ -34,7 +34,7 @@ use crate::xpath::{
 use crate::{Error, ErrorCode, Result};
 
 /// Checks the type a `cast` or `castable` expression names.
-fn cast_target(name: &OwnedName) -> Result<()> {
+fn cast_target(name: &OwnedName, xpath31: bool) -> Result<()> {
     const XS_NS: &str = "http://www.w3.org/2001/XMLSchema";
     let n = name.as_name();
     match (n.uri(), n.local_name()) {
@@ -46,6 +46,14 @@ fn cast_target(name: &OwnedName) -> Result<()> {
             "NMTOKENS" | "IDREFS" | "ENTITIES" | "dateTimeStamp" | "error",
         ) => Ok(()),
         (XS_NS, local) if function_available(XS_NS, local, 1) => Ok(()),
+        (uri, local)
+            if !xpath31 && crate::xpath::eval::is_record(uri, local) =>
+        {
+            Ok(())
+        }
+        _ if !xpath31 => {
+            Err(error(ErrorCode::Xpst0051, "unknown type in a cast"))
+        }
         _ => Err(error(ErrorCode::Xqst0052, "unknown type in a cast")),
     }
 }
@@ -184,9 +192,10 @@ impl Checker<'_> {
             }
             Expr::Step(step) => {
                 // The default axis of namespace-node() is `namespace`.
-                if step.axis == Axis::Namespace
-                    || (step.axis == Axis::Child
-                        && step.test == NodeTest::NamespaceNode)
+                if self.statics.is_xpath31()
+                    && (step.axis == Axis::Namespace
+                        || (step.axis == Axis::Child
+                            && step.test == NodeTest::NamespaceNode))
                 {
                     return Err(error(
                         ErrorCode::Xqst0134,
@@ -245,7 +254,7 @@ impl Checker<'_> {
                 if ty.item.is_none() {
                     let target = owned(&ty.name);
                     if self.statics.named_type(&target).is_none() {
-                        cast_target(&target)?;
+                        cast_target(&target, self.statics.is_xpath31())?;
                     }
                 }
                 self.expr(expr)

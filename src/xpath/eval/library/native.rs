@@ -668,7 +668,9 @@ fn functions(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
             }
             Ok(Sequence::empty())
         }
-        "function-annotations" => Ok(Sequence::empty()),
+        "function-annotations" => {
+            super::super::function_annotations(single_item(&vals[0])?, c.ctx)
+        }
         "location" => Ok(Sequence::empty()),
         "deep-equal" => deep_equal::call(c),
         "update" => update::call(c),

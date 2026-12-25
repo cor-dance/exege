@@ -147,6 +147,8 @@ pub enum ErrorCode {
     Foup0004,
     /// `err:FOUR0001`: an invalid URI.
     Four0001,
+    /// `err:XQST0155`: invalid record type `extends` base or cycle.
+    Xqst0155,
     /// `err:XPST0152`: map key type is not atomic.
     Xpst0152,
     /// `err:XQST0146`: duplicate type name.
@@ -1176,6 +1178,7 @@ impl ErrorCode {
             "FOUP0003" => ErrorCode::Foup0003,
             "FOUP0004" => ErrorCode::Foup0004,
             "FOUR0001" => ErrorCode::Four0001,
+            "XQST0155" => ErrorCode::Xqst0155,
             "XPST0152" => ErrorCode::Xpst0152,
             "XQST0146" => ErrorCode::Xqst0146,
             "XQST0140" => ErrorCode::Xqst0140,
@@ -1723,6 +1726,7 @@ impl ErrorCode {
             ErrorCode::Xpst0008 => "XPST0008",
             ErrorCode::Xpst0017 => "XPST0017",
             ErrorCode::Xpst0081 => "XPST0081",
+            ErrorCode::Xqst0155 => "XQST0155",
             ErrorCode::Xpst0152 => "XPST0152",
             ErrorCode::Xqst0146 => "XQST0146",
             ErrorCode::Xpst0154 => "XPST0154",

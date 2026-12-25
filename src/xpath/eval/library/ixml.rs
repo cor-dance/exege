@@ -43,6 +43,7 @@ pub(super) fn call(c: &Call<'_, '_, '_>) -> Result<Sequence> {
             arity: 3,
             static_ctx: StaticContext::new(),
             focus: None,
+            sandboxed: false,
         },
     ));
     let target = Item::Function(XdmFunction::new(

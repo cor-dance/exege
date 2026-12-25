@@ -67,6 +67,31 @@ pub(crate) fn item_subtype(x: &ItemType, y: &ItemType) -> bool {
     use ItemType::*;
     match (x, y) {
         (Choice(xs), _) => xs.iter().all(|x| item_subtype(x, y)),
+        (Node(NodeTest::Choice(xs)), _) => {
+            xs.iter().all(|x| item_subtype(&Node(x.clone()), y))
+        }
+        (Node(NodeTest::AnyNode), Choice(ys)) => {
+            let xnode = Node(NodeTest::XNode);
+            let jnode = Node(NodeTest::JNode {
+                key: crate::xpath::ast::JKey::Any,
+                value: None,
+            });
+            ys.iter().any(|y| item_subtype(&Node(NodeTest::AnyNode), y))
+                || (item_subtype(&xnode, y) && item_subtype(&jnode, y))
+        }
+        (Node(NodeTest::XNode), Choice(ys)) => {
+            let kinds = [
+                NodeTest::Element(None),
+                NodeTest::Attribute(None),
+                NodeTest::Text,
+                NodeTest::Comment,
+                NodeTest::ProcessingInstruction(None),
+                NodeTest::Document(None),
+                NodeTest::NamespaceNode,
+            ];
+            ys.iter().any(|y| item_subtype(&Node(NodeTest::XNode), y))
+                || kinds.iter().all(|k| item_subtype(&Node(k.clone()), y))
+        }
         (_, Choice(ys)) => ys.iter().any(|y| item_subtype(x, y)),
         (Enum(a), Enum(b)) => a.iter().all(|a| b.contains(a)),
         (Enum(_), Atomic(b)) => atomic_subtype("string", b.local()),
@@ -84,7 +109,7 @@ pub(crate) fn item_subtype(x: &ItemType, y: &ItemType) -> bool {
                     && is_xs(b)
                     && atomic_subtype(a.local(), b.local()))
         }
-        (Node(_), Node(NodeTest::AnyNode)) => true,
+        (Node(a), Node(b)) => node_test_subtype(a, b),
         (Map { .. } | Record { .. }, AnyMap) | (Array(_), AnyArray) => true,
         (
             Map { .. }
@@ -113,6 +138,77 @@ pub(crate) fn item_subtype(x: &ItemType, y: &ItemType) -> bool {
             map_param(params) && subtype(&any(), ret)
         }
         _ => x == y,
+    }
+}
+
+fn node_test_subtype(a: &NodeTest, b: &NodeTest) -> bool {
+    use NodeTest::*;
+    match (a, b) {
+        (_, AnyNode) => true,
+        (Choice(xs), _) => xs.iter().all(|x| node_test_subtype(x, b)),
+        (_, Choice(ys)) => ys.iter().any(|y| node_test_subtype(a, y)),
+        (XNode, XNode) => true,
+        (
+            Element(_)
+            | Attribute(_)
+            | Text
+            | Comment
+            | ProcessingInstruction(_)
+            | Document(_)
+            | NamespaceNode,
+            XNode,
+        ) => true,
+        (Element(x), Element(y)) | (Attribute(x), Attribute(y)) => {
+            name_test_subtype(x.as_ref(), y.as_ref())
+        }
+        (ProcessingInstruction(x), ProcessingInstruction(y)) => {
+            y.is_none() || x == y
+        }
+        (Document(x), Document(y)) => {
+            y.is_none()
+                || matches!((x, y), (Some(x), Some(y)) if node_test_subtype(x, y))
+        }
+        (Text, Text) | (Comment, Comment) | (NamespaceNode, NamespaceNode) => {
+            true
+        }
+        (JNode { key: ak, value: av }, JNode { key: bk, value: bv }) => {
+            let key_ok =
+                matches!(bk, crate::xpath::ast::JKey::Any) || ak == bk;
+            let val_ok = match (av, bv) {
+                (_, None) => true,
+                (Some(av), Some(bv)) => subtype(av, bv),
+                (None, Some(_)) => false,
+            };
+            key_ok && val_ok
+        }
+        _ => a == b,
+    }
+}
+
+fn name_test_subtype(
+    a: Option<&crate::xpath::NameTest>,
+    b: Option<&crate::xpath::NameTest>,
+) -> bool {
+    use crate::xpath::NameTest;
+    fn q_uri(q: &QNameRef) -> Option<&str> {
+        match q {
+            QNameRef::Braced { uri, .. } => Some(uri.as_ref()),
+            QNameRef::Prefixed { prefix: None, .. } => Some(""),
+            _ => None,
+        }
+    }
+    match (a, b) {
+        (_, None | Some(NameTest::Wildcard)) => true,
+        (Some(NameTest::Name(qa)), Some(NameTest::UriWildcard(u))) => {
+            q_uri(qa) == Some(u.as_ref())
+        }
+        (Some(NameTest::Name(qa)), Some(NameTest::LocalWildcard(l))) => {
+            qa.local() == l.as_ref()
+        }
+        (Some(NameTest::Name(qa)), Some(NameTest::Name(qb))) => {
+            q_uri(qa) == q_uri(qb) && qa.local() == qb.local()
+        }
+        _ => a == b,
     }
 }
 

@@ -57,6 +57,7 @@ fn internal(local: &str, arity: usize, state: u64) -> Item {
             arity,
             static_ctx: StaticContext::new(),
             focus: None,
+            sandboxed: false,
         },
     ));
     let mut bound = vec![Some(Sequence::from(Atomic::integer(state as i64)))];

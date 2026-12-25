@@ -94,6 +94,10 @@ fn item(
     // values even to an instance.
     if let ItemType::Atomic(q) = ty {
         if let Some(named) = ctx.static_ctx.type_named(q) {
+            if named.labeled && matches_item_type(it, ty, ctx)? {
+                out.push(it.clone());
+                return Ok(());
+            }
             if !matches!(named.ty, ItemType::Record { .. }) {
                 return item(it, &named.ty, ctx, out);
             }
@@ -197,27 +201,38 @@ fn item(
             Ok(())
         }
         (ItemType::Record { fields, extensible }, Item::Map(m)) => {
-            let mut record = XdmMap::new();
-            for (key, v) in m.entries() {
-                let field = fields
-                    .iter()
-                    .find(|f| key.same_key(&Atomic::string(&f.name)));
-                match field {
-                    Some(f) => {
-                        let key = Atomic::string(&f.name);
-                        record.insert(key, sequence(v, &f.ty, ctx)?);
+            if !*extensible {
+                for (key, _) in m.entries() {
+                    if !fields
+                        .iter()
+                        .any(|f| key.same_key(&Atomic::string(&f.name)))
+                    {
+                        return Err(mismatch("unknown record field"));
                     }
-                    None if *extensible => {
-                        record.insert(key.clone(), v.clone());
-                    }
-                    None => return Err(mismatch("unknown record field")),
                 }
             }
-            for field in fields.iter().filter(|f| !f.optional) {
+            let mut record = XdmMap::new();
+            for field in fields {
                 let key = Atomic::string(&field.name);
-                if record.get(&key).is_none() {
-                    let v = sequence(&Sequence::empty(), &field.ty, ctx)?;
-                    record.insert(key, v);
+                match m.get(&key) {
+                    Some(v) => {
+                        record.insert(key, sequence(v, &field.ty, ctx)?);
+                    }
+                    None if !field.optional => {
+                        let v = sequence(&Sequence::empty(), &field.ty, ctx)?;
+                        record.insert(key, v);
+                    }
+                    None => {}
+                }
+            }
+            if *extensible {
+                for (key, v) in m.entries() {
+                    if !fields
+                        .iter()
+                        .any(|f| key.same_key(&Atomic::string(&f.name)))
+                    {
+                        record.insert(key.clone(), v.clone());
+                    }
                 }
             }
             out.push(Item::from(record));
@@ -425,6 +440,31 @@ pub(super) fn cast(
     };
     match ty {
         ItemType::Atomic(q) => {
+            if let Some(named) = ctx.static_ctx.type_named(q) {
+                if !matches!(named.ty, ItemType::Record { .. }) {
+                    return cast(value, &named.ty, false, ctx);
+                }
+                let map = whole(ItemType::AnyMap)?;
+                let filled = fill_record(&map, named, ctx, None)?;
+                let casted =
+                    cast(&Sequence::one(filled), &named.ty, false, ctx)?;
+                let mut out = Sequence::empty();
+                for it in casted.iter() {
+                    check_record(it, named, ctx, None)?;
+                    out.push(match it {
+                        Item::Map(m) if named.labeled => {
+                            let m = XdmMap::clone(m);
+                            Item::from(if named.id != 0 {
+                                m.with_label_id(named.name.clone(), named.id)
+                            } else {
+                                m.with_label(named.name.clone())
+                            })
+                        }
+                        it => it.clone(),
+                    });
+                }
+                return Ok(out);
+            }
             let label_of = library::record_type(q, ctx);
             if let Some((name, ty)) = label_of {
                 let v = cast(value, &ty, false, ctx)?;

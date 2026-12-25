@@ -44,8 +44,8 @@ use crate::xpath::eval::{
     function_conversion, relabel_record, single_atomic,
 };
 use crate::xpath::{
-    DynamicContext, Expr, HostFunctions, ItemType, Occurrence, QNameRef,
-    SequenceType, StaticContext,
+    DynamicContext, Expr, HostFunctions, ItemType, QNameRef, SequenceType,
+    StaticContext,
 };
 use crate::{ErrorCode, Result};
 
@@ -204,17 +204,17 @@ fn resolve_alias_seq(
 
 fn collect_record_chain(
     rec_key: &Key,
-    visible: &BTreeMap<Key, VisibleEntry<'_>>,
+    all_records: &BTreeMap<Key, (&prolog::RecordDecl, u64)>,
     visiting: &mut Vec<Key>,
 ) -> Result<(Vec<OwnedName>, Vec<RecordFieldDecl>, Vec<Expr>)> {
     if visiting.contains(rec_key) {
         return Err(error(
-            ErrorCode::Xqst0140,
+            ErrorCode::Xqst0155,
             "a record type extends itself",
         ));
     }
-    let Some(VisibleEntry::Record(rec, _)) = visible.get(rec_key) else {
-        return Err(error(ErrorCode::Xpst0051, "unknown base record type"));
+    let Some((rec, _)) = all_records.get(rec_key) else {
+        return Err(error(ErrorCode::Xqst0155, "unknown base record type"));
     };
     let mut parents = Vec::new();
     let mut merged: Vec<RecordFieldDecl> = Vec::new();
@@ -222,7 +222,7 @@ fn collect_record_chain(
     if let Some(base) = &rec.base {
         let bk = key(base);
         visiting.push(rec_key.clone());
-        let (bp, bf, bc) = collect_record_chain(&bk, visible, visiting)?;
+        let (bp, bf, bc) = collect_record_chain(&bk, all_records, visiting)?;
         visiting.pop();
         parents.push(base.clone());
         parents.extend(bp);
@@ -264,11 +264,17 @@ fn link_types_and_ctors(modules: &mut [Module]) -> Result<Vec<RecordCheck>> {
     // Assign unique nominal IDs to every declared record across
     // modules.
     let mut record_ids: Vec<Vec<u64>> = Vec::with_capacity(modules.len());
+    let mut all_records: BTreeMap<Key, (&prolog::RecordDecl, u64)> =
+        BTreeMap::new();
     for m in modules.iter() {
         let ids: Vec<u64> = m
             .records
             .iter()
-            .map(|_| NEXT_RECORD_ID.fetch_add(1, Ordering::Relaxed))
+            .map(|r| {
+                let id = NEXT_RECORD_ID.fetch_add(1, Ordering::Relaxed);
+                all_records.entry(key(&r.name)).or_insert((r, id));
+                id
+            })
             .collect();
         record_ids.push(ids);
     }
@@ -363,7 +369,7 @@ fn link_types_and_ctors(modules: &mut [Module]) -> Result<Vec<RecordCheck>> {
                 VisibleEntry::Record(rd, id) => {
                     let mut visiting = Vec::new();
                     let (parents, merged, checks) =
-                        collect_record_chain(k, &visible, &mut visiting)?;
+                        collect_record_chain(k, &all_records, &mut visiting)?;
                     let mut fields = Vec::with_capacity(merged.len());
                     let mut inits = Vec::new();
                     for f in &merged {
@@ -375,19 +381,10 @@ fn link_types_and_ctors(modules: &mut [Module]) -> Result<Vec<RecordCheck>> {
                             &record_keys,
                             &mut v,
                         )?;
-                        let optional = matches!(
-                            expanded_ty,
-                            SequenceType::Empty
-                                | SequenceType::Items {
-                                    occurrence: Occurrence::ZeroOrOne
-                                        | Occurrence::ZeroOrMore,
-                                    ..
-                                }
-                        );
                         fields.push(RecordField {
                             name: f.name.clone(),
                             ty: expanded_ty,
-                            optional,
+                            optional: false,
                         });
                         if let Some(def) = &f.default {
                             inits.push((f.name.clone(), def.clone(), f.fixed));
@@ -428,6 +425,7 @@ fn link_types_and_ctors(modules: &mut [Module]) -> Result<Vec<RecordCheck>> {
                     ret: None,
                     body: Some(Expr::Sequence(Vec::new())),
                     ctor: Some(Ctor::Type(nt.ty.clone())),
+                    annotations: Vec::new(),
                     private: td.private,
                     statics: Arc::new(sc),
                 });
@@ -435,8 +433,11 @@ fn link_types_and_ctors(modules: &mut [Module]) -> Result<Vec<RecordCheck>> {
         }
         for rd in &m.records {
             let mut visiting = Vec::new();
-            let (_, merged, checks) =
-                collect_record_chain(&key(&rd.name), &visible, &mut visiting)?;
+            let (_, merged, checks) = collect_record_chain(
+                &key(&rd.name),
+                &all_records,
+                &mut visiting,
+            )?;
             record_checks.push((mi, merged.clone(), checks));
             let params: Vec<Param> = merged
                 .into_iter()
@@ -455,6 +456,7 @@ fn link_types_and_ctors(modules: &mut [Module]) -> Result<Vec<RecordCheck>> {
                 ret: None,
                 body: Some(Expr::Sequence(Vec::new())),
                 ctor: Some(Ctor::Record(rd.name.clone())),
+                annotations: Vec::new(),
                 private: rd.private,
                 statics: Arc::new(sc),
             });
@@ -649,6 +651,11 @@ fn link(
         };
         for f in &m.functions {
             checker.ty(f.ret.as_ref())?;
+            for (_, args) in &f.annotations {
+                for a in args {
+                    checker.expr(a)?;
+                }
+            }
             for p in &f.params {
                 checker.ty(p.ty.as_ref())?;
                 if let Some(default) = &p.default {
@@ -1176,6 +1183,34 @@ impl DeclaredFunction {
             && (self.arity == self.function.params.len()
                 || self.focus == other.focus)
     }
+
+    pub(crate) fn annotations(
+        &self,
+        ctx: &DynamicContext<'_, '_>,
+    ) -> Result<Sequence> {
+        let mut inner =
+            ctx.without_focus().with_static_rc(&self.function.statics);
+        inner.clear_vars();
+        if !self.instance.trusted {
+            inner = inner.sandbox();
+        }
+        let mut out = Sequence::empty();
+        for (name, args) in &self.function.annotations {
+            let mut val = Sequence::empty();
+            for expr in args {
+                let seq = eval_expr(expr, &inner, Some(&*self.instance))?;
+                for atom in
+                    inner.docs().atomize_sequence(&seq, inner.atomization())?
+                {
+                    val.push(Item::from(atom));
+                }
+            }
+            let mut map = XdmMap::new();
+            map.insert(Atomic::QName(name.clone()), val);
+            out.push(Item::from(map));
+        }
+        Ok(out)
+    }
 }
 
 /// `fn:load-xquery-module` (F&O 4.0 §14.4.2).
@@ -1260,6 +1295,9 @@ pub(crate) fn load_module(
     let trusted = ctx.trusts(&options)?;
     // XPath 4.0: the text of the module itself.
     let content = option("content").filter(|v| !v.is_empty());
+    if content.is_none() && ctx.is_sandboxed() {
+        return Err(crate::xpath::eval::untrusted(&uri));
+    }
     let found = match (&resolver, content) {
         (_, Some(text)) if !ctx.static_context().is_xpath31() => {
             Vec::from([ModuleSource {

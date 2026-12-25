@@ -140,6 +140,9 @@ fn raw_text(
             format!("fragment in text URI {uri}"),
         ));
     }
+    if ctx.sandboxed {
+        return Err(super::untrusted(&uri));
+    }
     let Some(resolver) = &ctx.text else {
         return Err(Error::new(
             ErrorCode::Fout1170,

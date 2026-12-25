@@ -61,6 +61,8 @@ mod unbounded;
 mod uri;
 #[cfg(any(feature = "xslt", feature = "xquery"))]
 pub(crate) use functions::available as function_available;
+#[cfg(feature = "xquery")]
+pub(crate) use library::is_record;
 #[cfg(feature = "xslt")]
 pub(crate) use serialize::{parameter_document, serialize_output};
 #[cfg(feature = "xslt")]
@@ -1601,7 +1603,6 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
     }
 
     /// Takes away the access to external resources (F&O 4.0 §1.8).
-    #[cfg(any(feature = "xquery", feature = "xslt"))]
     pub(crate) fn sandbox(mut self) -> Self {
         self.sandboxed = true;
         self.text = None;
@@ -1948,6 +1949,11 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
     ) -> Self {
         self.static_ctx = static_ctx.as_ref().clone();
         self
+    }
+
+    #[cfg(feature = "xquery")]
+    pub(crate) fn is_sandboxed(&self) -> bool {
+        self.sandboxed
     }
 
     #[cfg(any(feature = "xquery", feature = "xslt"))]
@@ -2531,6 +2537,7 @@ pub(crate) fn eval_expr<'g>(
                     body: Rc::new(body.as_ref().clone()),
                     closure_vars: ctx.vars.clone(),
                     static_ctx: ctx.static_ctx.clone(),
+                    sandboxed: ctx.sandboxed,
                 },
             );
             Ok(Sequence::one(Item::Function(f)))
@@ -2608,6 +2615,7 @@ enum Callable {
         body: Rc<Expr>,
         closure_vars: scope::Vars,
         static_ctx: StaticContext,
+        sandboxed: bool,
     },
     Named {
         /// The context value, position and size.
@@ -2615,6 +2623,7 @@ enum Callable {
         name: OwnedName,
         arity: usize,
         static_ctx: StaticContext,
+        sandboxed: bool,
     },
     Coerced {
         target: Item,
@@ -2625,6 +2634,34 @@ enum Callable {
         target: Item,
         bound: Vec<Option<Sequence>>,
     },
+}
+
+pub(super) fn function_annotations(
+    item: &Item,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Sequence> {
+    let _ = ctx;
+    let mut current = item;
+    loop {
+        match current {
+            Item::Function(f) => {
+                #[cfg(feature = "xquery")]
+                if let Some(d) = f
+                    .downcast_ref::<crate::xquery::program::DeclaredFunction>()
+                {
+                    return d.annotations(ctx);
+                }
+                match f.downcast_ref::<Callable>() {
+                    Some(Callable::Partial { target, .. })
+                    | Some(Callable::Coerced { target, .. }) => {
+                        current = target;
+                    }
+                    _ => return Ok(Sequence::empty()),
+                }
+            }
+            _ => return Ok(Sequence::empty()),
+        }
+    }
 }
 
 fn item_function_arity(item: &Item) -> Result<usize> {
@@ -2648,9 +2685,13 @@ pub(crate) fn eval_call_item<'g>(
             body,
             closure_vars,
             static_ctx,
+            sandboxed,
         }) = f.downcast_ref::<Callable>()
         {
             let mut inner = ctx.enter_body(static_ctx, closure_vars)?;
+            if *sandboxed {
+                inner = inner.sandbox();
+            }
             if args.len() != params.len() {
                 return Err(Error::new(
                     ErrorCode::Xpty0004,
@@ -2714,7 +2755,13 @@ pub(crate) fn eval_call_item<'g>(
             };
             match callable {
                 Callable::Inline { .. } => unreachable!("called above"),
-                Callable::Named { name, arity, static_ctx, focus } => {
+                Callable::Named {
+                    name,
+                    arity,
+                    static_ctx,
+                    focus,
+                    sandboxed,
+                } => {
                     if args.len() != *arity {
                         return Err(Error::new(
                             ErrorCode::Xpty0004,
@@ -2733,6 +2780,9 @@ pub(crate) fn eval_call_item<'g>(
                         },
                         None => call_ctx.without_focus(),
                     };
+                    if *sandboxed {
+                        inner = inner.sandbox();
+                    }
                     inner.static_ctx = static_ctx.clone();
                     eval_resolved_call(name, args, &inner, host)
                 }
@@ -2799,8 +2849,15 @@ fn eval_cast_single(
     ty: &SingleType,
     ctx: &DynamicContext<'_, '_>,
 ) -> Result<Sequence> {
-    let named = ctx.static_ctx.item_type(&ty.name);
-    if let Some(item) = ty.item.as_deref().or(named) {
+    if ctx.static_ctx.type_named(&ty.name).is_some() {
+        return coerce::cast(
+            seq,
+            &ItemType::Atomic(ty.name.clone()),
+            ty.optional,
+            ctx,
+        );
+    }
+    if let Some(item) = ty.item.as_deref() {
         if !ctx.static_ctx.xpath31 {
             return coerce::cast(seq, item, ty.optional, ctx);
         }
@@ -5837,6 +5894,7 @@ fn reordered(
             body,
             closure_vars: inner.vars.clone(),
             static_ctx: ctx.static_ctx.clone(),
+            sandboxed: ctx.sandboxed,
         },
     )))
 }
@@ -5879,6 +5937,7 @@ fn reordered_kw(
             body,
             closure_vars: inner.vars.clone(),
             static_ctx: ctx.static_ctx.clone(),
+            sandboxed: ctx.sandboxed,
         },
     )))
 }
@@ -6409,6 +6468,9 @@ fn eval_engine_call<'g>(
                     }
                 }
                 return Ok(out);
+            }
+            if ctx.sandboxed {
+                return Err(untrusted(uri.as_deref().unwrap_or("")));
             }
             let uris = ctx
                 .text

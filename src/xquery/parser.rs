@@ -197,8 +197,10 @@ impl Parser<'_> {
         Ok(Some(expr))
     }
 
-    /// `%name(literal, ...)`, repeated. Returns the names.
-    pub(crate) fn parse_annotations(&mut self) -> Result<Vec<OwnedName>> {
+    /// `%name(expr, ...)`, repeated. Returns `(name, args)`.
+    pub(crate) fn parse_annotations(
+        &mut self,
+    ) -> Result<Vec<(OwnedName, Vec<Expr>)>> {
         const ANNOTATIONS: &str = "http://www.w3.org/2012/xquery";
         let mut names = Vec::new();
         while self.eat(&TokenKind::Percent) {
@@ -222,28 +224,35 @@ impl Parser<'_> {
                     "annotation in a reserved namespace",
                 ));
             }
+            let mut args = Vec::new();
             if self.eat(&TokenKind::LParen) {
-                loop {
-                    if !self.state().sc.is_xpath31() {
-                        self.parse_expr_single()?;
-                    } else {
-                        match self.bump().map(|t| t.kind) {
-                            Some(
-                                TokenKind::StringLit(_)
-                                | TokenKind::IntLit(_)
-                                | TokenKind::DecimalLit(_)
-                                | TokenKind::DoubleLit(_),
-                            ) => {}
-                            _ => return Err(self.err("expected a literal")),
+                let empty_ok = !self.state().sc.is_xpath31();
+                if !(empty_ok && self.eat(&TokenKind::RParen)) {
+                    loop {
+                        if !self.state().sc.is_xpath31() {
+                            args.push(self.parse_expr_single()?);
+                        } else {
+                            if !matches!(
+                                self.peek_kind(),
+                                Some(
+                                    TokenKind::StringLit(_)
+                                        | TokenKind::IntLit(_)
+                                        | TokenKind::DecimalLit(_)
+                                        | TokenKind::DoubleLit(_)
+                                )
+                            ) {
+                                return Err(self.err("expected a literal"));
+                            }
+                            args.push(self.parse_primary()?);
+                        }
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
                         }
                     }
-                    if !self.eat(&TokenKind::Comma) {
-                        break;
-                    }
+                    self.expect(&TokenKind::RParen, "')'")?;
                 }
-                self.expect(&TokenKind::RParen, "')'")?;
             }
-            names.push(name);
+            names.push((name, args));
         }
         Ok(names)
     }
@@ -438,8 +447,18 @@ impl Parser<'_> {
         let ty = self.opt_type()?;
         self.expect_kw("in")?;
         let expr = self.parse_expr_single()?;
-        self.expect_kw("start")?;
-        let start = self.window_condition()?;
+        let start = if !self.state().sc.is_xpath31() && !self.is_kw("start") {
+            WindowCondition {
+                item: None,
+                at: None,
+                previous: None,
+                next: None,
+                when: Expr::Literal(crate::xdm::Atomic::boolean(true)),
+            }
+        } else {
+            self.expect_kw("start")?;
+            self.window_condition()?
+        };
         let only_end = self.eat_kw("only");
         let end = if only_end || sliding || self.is_kw("end") {
             self.expect_kw("end")?;
@@ -771,10 +790,9 @@ impl Parser<'_> {
             }
             Some(TokenKind::Percent) => {
                 let names = self.parse_annotations()?;
-                if names
-                    .iter()
-                    .any(|n| n.as_name().uri() == super::prolog::ANNOTATIONS)
-                {
+                if names.iter().any(|(n, _)| {
+                    n.as_name().uri() == super::prolog::ANNOTATIONS
+                }) {
                     return Err(error(
                         ErrorCode::Xqst0125,
                         "an inline function has no visibility",

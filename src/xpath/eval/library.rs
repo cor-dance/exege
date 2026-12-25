@@ -225,7 +225,7 @@ pub(super) fn record_type(
         .then(|| record_named(name.as_name().local_name(), ctx))?
 }
 
-pub(super) fn is_record(uri: &str, local: &str) -> bool {
+pub(crate) fn is_record(uri: &str, local: &str) -> bool {
     uri == FN_NS && table::RECORDS.iter().any(|(n, _)| *n == local)
 }
 

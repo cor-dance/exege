@@ -66,6 +66,7 @@ pub(super) fn named(
             name,
             arity,
             static_ctx: ctx.static_ctx.clone(),
+            sandboxed: ctx.sandboxed,
         },
     );
     Sequence::one(Item::Function(f))
@@ -373,6 +374,7 @@ pub(super) fn equivalent(
                 body: x,
                 closure_vars: v,
                 static_ctx: s,
+                ..
             },
             Callable::Inline {
                 params: q,
@@ -380,6 +382,7 @@ pub(super) fn equivalent(
                 body: y,
                 closure_vars: w,
                 static_ctx: t,
+                ..
             },
         ) => {
             let types = p.iter().map(|(_, t)| t).eq(q.iter().map(|(_, t)| t));

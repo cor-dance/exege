@@ -344,6 +344,9 @@ fn bytes(uri: &str, c: &Call<'_, '_, '_>) -> Result<Vec<u8>> {
     if uri.contains('#') {
         return Err(bad(format!("fragment in text URI {uri}")));
     }
+    if c.ctx.sandboxed {
+        return Err(crate::xpath::eval::untrusted(uri));
+    }
     let resolver = c
         .ctx
         .text

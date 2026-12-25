@@ -1758,7 +1758,7 @@ impl<'a> Parser<'a> {
         Ok(Expr::ArrayConstructor { square: true, items })
     }
 
-    fn parse_primary(&mut self) -> Result<Expr> {
+    pub(crate) fn parse_primary(&mut self) -> Result<Expr> {
         match self.bump().map(|t| t.kind) {
             Some(TokenKind::StringLit(s)) => {
                 Ok(Expr::Literal(Atomic::String(s)))

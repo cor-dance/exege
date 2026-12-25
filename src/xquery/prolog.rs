@@ -97,6 +97,7 @@ pub(crate) struct Function {
     /// `None` for an external function.
     pub(crate) body: Option<Expr>,
     pub(crate) ctor: Option<Ctor>,
+    pub(crate) annotations: Vec<(OwnedName, Vec<Expr>)>,
     pub(crate) private: bool,
     pub(crate) statics: alloc::sync::Arc<StaticContext>,
 }
@@ -224,7 +225,11 @@ pub(crate) fn parse(source: &str, statics: &StaticContext) -> Result<Module> {
         }
     }
     if !sc.is_xpath31() {
-        for (p, uri) in [("output", OUTPUT_NS), ("err", super::eval::ERR_NS)] {
+        for (p, uri) in [
+            ("output", OUTPUT_NS),
+            ("err", super::eval::ERR_NS),
+            ("xq", ANNOTATIONS),
+        ] {
             if sc.namespace_uri(p).is_none() {
                 sc.bind_namespace(p, uri);
             }
@@ -487,7 +492,10 @@ impl Parser<'_> {
         if self.peek_kind() == Some(&TokenKind::Percent) {
             let names = self.parse_annotations()?;
             let named = |n: &str| {
-                names.iter().filter(|a| a.as_name().is(ANNOTATIONS, n)).count()
+                names
+                    .iter()
+                    .filter(|(a, _)| a.as_name().is(ANNOTATIONS, n))
+                    .count()
             };
             let private = named("private") > 0;
             let twice = named("private") + named("public") > 1;
@@ -504,7 +512,7 @@ impl Parser<'_> {
                         "conflicting annotations",
                     ));
                 }
-                self.function(m, private)?;
+                self.function(m, private, names)?;
             } else if !self.state().sc.is_xpath31() && self.eat_kw("type") {
                 if twice {
                     return Err(error(
@@ -535,7 +543,7 @@ impl Parser<'_> {
         }
         let kw = self.ncname()?;
         match kw.as_ref() {
-            "function" => self.function(m, false)?,
+            "function" => self.function(m, false, Vec::new())?,
             "variable" => self.variable(m, false)?,
             "type" if !self.state().sc.is_xpath31() => {
                 self.type_decl(m, false)?
@@ -744,7 +752,12 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn function(&mut self, m: &mut Module, private: bool) -> Result<()> {
+    fn function(
+        &mut self,
+        m: &mut Module,
+        private: bool,
+        annotations: Vec<(OwnedName, Vec<Expr>)>,
+    ) -> Result<()> {
         let q = self.parse_qname()?;
         self.check_function_name(&q)?;
         let name = owned(&self.state().resolve(q, NameUse::Function)?);
@@ -795,6 +808,7 @@ impl Parser<'_> {
             ret,
             body,
             ctor: None,
+            annotations,
             private,
             statics,
         });
@@ -863,7 +877,7 @@ impl Parser<'_> {
                 let mut fixed = false;
                 if self.peek_kind() == Some(&TokenKind::Percent) {
                     let anns = self.parse_annotations()?;
-                    for a in &anns {
+                    for (a, _) in &anns {
                         if a.as_name().is(ANNOTATIONS, "fixed") {
                             fixed = true;
                         } else if a.as_name().is(ANNOTATIONS, "public")

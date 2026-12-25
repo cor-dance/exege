@@ -166,7 +166,7 @@ fn try_catch_and_errors() {
     assert_eq!(text(&format!("{ns}{caught}")).unwrap(), "FOAR0001");
     let missed = "try { 1 div 0 } catch err:FORG0001 { 'no' }";
     assert_eq!(text(&format!("{ns}{missed}")), Err(ErrorCode::Foar0001));
-    assert_eq!(text("1 cast as xs:nothing"), Err(ErrorCode::Xqst0052));
+    assert_eq!(text("1 cast as xs:nothing"), Err(ErrorCode::Xpst0051));
     let twice = "declare namespace a = 'urn:x';
                  <e xmlns:b='urn:x' a:n='1' b:n='2'/>";
     assert_eq!(text(twice), Err(ErrorCode::Xqst0040));

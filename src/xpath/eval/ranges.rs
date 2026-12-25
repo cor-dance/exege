@@ -179,8 +179,14 @@ pub(super) fn fold<'g>(
 /// same parameters, and the answer for which it ends.
 fn ending(f: &Item, acc: usize) -> Option<(Item, bool)> {
     let Item::Function(f) = f else { return None };
-    let Callable::Inline { params, ret: None, body, closure_vars, static_ctx } =
-        f.downcast_ref::<Callable>()?
+    let Callable::Inline {
+        params,
+        ret: None,
+        body,
+        closure_vars,
+        static_ctx,
+        sandboxed,
+    } = f.downcast_ref::<Callable>()?
     else {
         return None;
     };
@@ -214,6 +220,7 @@ fn ending(f: &Item, acc: usize) -> Option<(Item, bool)> {
         body: Rc::new((**cond).clone()),
         closure_vars: closure_vars.clone(),
         static_ctx: static_ctx.clone(),
+        sandboxed: *sandboxed,
     };
     Some((Item::Function(XdmFunction::new(None, 2, test)), answer))
 }
