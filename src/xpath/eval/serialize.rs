@@ -849,18 +849,34 @@ fn map_value(name: &str, k: Kind, value: &Sequence) -> Result<Val> {
             };
             Val::Str(s.map(|s| special(k, &s).ok_or_else(bad)).transpose()?)
         }
-        Kind::Names => Val::Names(
-            value
-                .iter()
-                .map(|item| match item {
-                    Item::Atomic(Atomic::QName(q)) => Ok((
+        Kind::Names => {
+            let mut names = Vec::new();
+            for item in value.iter() {
+                match item {
+                    Item::Atomic(Atomic::QName(q)) => names.push((
                         q.as_name().uri().to_string(),
                         q.as_name().local_name().to_string(),
                     )),
-                    _ => Err(wrong()),
-                })
-                .collect::<Result<_>>()?,
-        ),
+                    Item::Array(a) => {
+                        for m in a.members() {
+                            match m.first() {
+                                Some(Item::Atomic(Atomic::QName(q)))
+                                    if m.len() == 1 =>
+                                {
+                                    names.push((
+                                        q.as_name().uri().to_string(),
+                                        q.as_name().local_name().to_string(),
+                                    ));
+                                }
+                                _ => return Err(wrong()),
+                            }
+                        }
+                    }
+                    _ => return Err(wrong()),
+                }
+            }
+            Val::Names(names)
+        }
         Kind::Method => {
             let name = match single()?.ok_or_else(wrong)? {
                 Atomic::QName(q) if q.as_name().uri().is_empty() => {
@@ -1165,11 +1181,20 @@ struct Writer<'p, 'c, 'd, 'g> {
 /// In-scope namespace bindings: prefix (empty for the default) and URI.
 type Scope = Vec<(String, String)>;
 
-const VOID: &[&str] = &[
-    "area", "base", "basefont", "br", "col", "command", "embed", "frame",
-    "hr", "img", "input", "isindex", "keygen", "link", "meta", "param",
-    "source", "track", "wbr",
-];
+fn is_void(lname: &str, html5: bool) -> bool {
+    const COMMON: &[&str] = &[
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link",
+        "meta", "param",
+    ];
+    if COMMON.contains(&lname) {
+        return true;
+    }
+    if html5 {
+        matches!(lname, "command" | "keygen" | "source" | "track" | "wbr")
+    } else {
+        matches!(lname, "basefont" | "frame" | "isindex")
+    }
+}
 
 impl Writer<'_, '_, '_, '_> {
     /// Writes `c` in text or an attribute value, applying character
@@ -1184,7 +1209,7 @@ impl Writer<'_, '_, '_, '_> {
             _ if text || raw => self.out.push(c),
             '&' => self.out.push_str("&amp;"),
             '<' => self.out.push_str("&lt;"),
-            '>' if !attr => self.out.push_str("&gt;"),
+            '>' => self.out.push_str("&gt;"),
             '"' if attr => self.out.push_str("&quot;"),
             '\r' => self.out.push_str("&#xD;"),
             c if self.p.canonical => match c {
@@ -1441,18 +1466,32 @@ impl Writer<'_, '_, '_, '_> {
             Some(XdmNodeKind::ProcessingInstruction) if !text => {
                 let target =
                     view.node_name(id).map(|n| n.local_name()).unwrap_or("");
-                self.out.push_str("<?");
-                self.out.push_str(target);
                 let data = view.string_value(id);
-                if !data.is_empty() {
-                    self.out.push(' ');
-                    self.out.push_str(&data);
-                }
-                self.out.push_str(if self.p.method == Method::Html {
-                    ">"
+                if self.p.method == Method::Html && self.p.html_version >= 5.0 {
+                    self.out.push_str("<!--?");
+                    self.out.push_str(target);
+                    if !data.is_empty() {
+                        self.out.push(' ');
+                        let mut safe = data;
+                        while safe.contains("--") {
+                            safe = safe.replace("--", "- -");
+                        }
+                        self.out.push_str(&safe);
+                    }
+                    self.out.push_str("?-->");
                 } else {
-                    "?>"
-                });
+                    self.out.push_str("<?");
+                    self.out.push_str(target);
+                    if !data.is_empty() {
+                        self.out.push(' ');
+                        self.out.push_str(&data);
+                    }
+                    self.out.push_str(if self.p.method == Method::Html {
+                        ">"
+                    } else {
+                        "?>"
+                    });
+                }
             }
             Some(XdmNodeKind::Element) if text => {
                 for child in view.children(id) {
@@ -1600,10 +1639,12 @@ impl Writer<'_, '_, '_, '_> {
         let xhtml = self.p.method == Method::Xhtml
             && (uri == XHTML_NS
                 || (uri.is_empty() && self.p.html_version >= 5.0));
-        if (self.p.method == Method::Html || (xhtml && lname == "html"))
+        if ((self.p.method == Method::Html && lname == "html")
+            || (xhtml && lname == "html"))
             && !self.doctype_done
             && self.p.html_version >= 5.0
             && self.p.doctype_system.is_none()
+            && self.p.doctype_public.is_none()
         {
             self.out.push_str("<!DOCTYPE ");
             self.out.push_str(if xhtml { local } else { "html" });
@@ -1620,6 +1661,13 @@ impl Writer<'_, '_, '_, '_> {
                     None => self.out.push_str(&format!(" SYSTEM \"{sys}\"")),
                 }
                 self.out.push('>');
+            } else if let Some(public) = self.p.doctype_public.clone() {
+                if self.p.method == Method::Html {
+                    self.out.push_str(&format!(
+                        "<!DOCTYPE {} PUBLIC \"{public}\">",
+                        qualified(Some(&prefix), local)
+                    ));
+                }
             }
             self.doctype_done = true;
         }
@@ -1703,7 +1751,10 @@ impl Writer<'_, '_, '_, '_> {
             (html || xhtml) && lname == "head" && self.p.include_content_type;
         if kids.is_empty() && !head_meta {
             match self.p.method {
-                Method::Html if html && VOID.contains(&lname.as_str()) => {
+                Method::Html
+                    if html
+                        && is_void(&lname, self.p.html_version >= 5.0) =>
+                {
                     self.out.push('>');
                 }
                 Method::Html => {
@@ -1711,10 +1762,13 @@ impl Writer<'_, '_, '_, '_> {
                     self.out.push_str(&qname);
                     self.out.push('>');
                 }
-                Method::Xhtml if xhtml && VOID.contains(&lname.as_str()) => {
+                Method::Xhtml
+                    if xhtml
+                        && is_void(&lname, self.p.html_version >= 5.0) =>
+                {
                     self.out.push_str(" />");
                 }
-                Method::Xhtml if xhtml => {
+                Method::Xhtml => {
                     self.out.push_str("></");
                     self.out.push_str(&qname);
                     self.out.push('>');
@@ -2062,11 +2116,37 @@ impl Writer<'_, '_, '_, '_> {
                 }
                 Atomic::QName(q) => {
                     let n = q.as_name();
-                    self.out.push_str(&format!(
-                        "Q{{{}}}{}",
-                        n.uri(),
-                        n.local_name()
-                    ));
+                    if self.ctx.static_ctx.xpath31 {
+                        self.out.push_str(&format!(
+                            "Q{{{}}}{}",
+                            n.uri(),
+                            n.local_name()
+                        ));
+                    } else {
+                        let local = n.local_name();
+                        match n.uri() {
+                            "" => self.out.push_str(&format!("#{local}")),
+                            XS_NS => {
+                                self.out.push_str(&format!("#xs:{local}"))
+                            }
+                            FN_NS => {
+                                self.out.push_str(&format!("#fn:{local}"))
+                            }
+                            "http://www.w3.org/2005/xpath-functions/math" => {
+                                self.out.push_str(&format!("#math:{local}"))
+                            }
+                            MAP_NS => {
+                                self.out.push_str(&format!("#map:{local}"))
+                            }
+                            ARRAY_NS => {
+                                self.out.push_str(&format!("#array:{local}"))
+                            }
+                            uri => {
+                                self.out
+                                    .push_str(&format!("#Q{{{uri}}}{local}"))
+                            }
+                        }
+                    }
                 }
                 other => {
                     // Subtypes are written as their primitive type.

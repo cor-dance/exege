@@ -137,7 +137,7 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
                     ("target-namespace", "xs:anyURI?"),
                     ("schema-location", "xs:anyURI*"),
                     ("use-xsi-schema-location", "xs:boolean?"),
-                    ("xsd-version", "xs:string?"),
+                    ("xsd-version", "item()?"),
                     ("validation-mode", "xs:string?"),
                     ("type", "item()?"),
                     ("return-typed-node", "xs:boolean?"),
@@ -219,6 +219,23 @@ fn xsd_validator(
   <xs:attribute name="id" type="xs:ID"/>
 </xs:schema>"#;
 
+    if let Some(v) = o.get("xsd-version").and_then(Sequence::first) {
+        let s = match v {
+            Item::Atomic(a) => a.to_xpath_string(),
+            _ => {
+                return Err(Error::new(
+                    ErrorCode::Xpty0004,
+                    "option 'xsd-version' must be a string or number",
+                ));
+            }
+        };
+        if s != "1.0" && s != "1" && s != "1.1" {
+            return Err(Error::new(
+                ErrorCode::Fodc0008,
+                format!("unsupported xsd-version '{s}'"),
+            ));
+        }
+    }
     let type_name = match o.get("type").and_then(Sequence::first) {
         None => None,
         Some(Item::Atomic(Atomic::QName(q))) => Some(q.clone()),
@@ -413,6 +430,93 @@ pub(in crate::xpath::eval) fn xsd_validate(
     };
     let view = ctx.view(*src_doc)?;
     let kind = view.kind(*src_node);
+    if kind == Some(XdmNodeKind::Attribute) {
+        let builtin;
+        let set = match cfg.schema.as_deref() {
+            Some(s) => s,
+            None => {
+                builtin = GrammarSet::builtin_types().map_err(|e| {
+                    Error::new(ErrorCode::Fodc0009, e.to_string())
+                })?;
+                &builtin
+            }
+        };
+        let aname = view.node_name(*src_node).ok_or_else(|| {
+            Error::new(ErrorCode::Xpty0004, "attribute has no name")
+        })?;
+        let text = view.string_value(*src_node);
+        let st_info = match &cfg.type_name {
+            Some(q) => {
+                let qn = q.as_name();
+                set.simple_type_id(qn.uri(), qn.local_name())
+                    .map(|st| (st, Some(q.clone())))
+            }
+            None => set.global_attribute(aname.uri(), aname.local_name()),
+        };
+        let mut m = XdmMap::new();
+        let ok = match st_info {
+            Some((st, _)) => set.check_simple_value(st, &text),
+            None if cfg.mode == exi::validate::ValidationMode::Lax => {
+                Ok(exi::OwnedValue::Str(text.clone().into()))
+            }
+            None => Err(exi::Error::new(
+                exi::ErrorKind::Unencodable,
+                "undeclared attribute",
+            )),
+        };
+        match ok {
+            Ok(_) => {
+                m.insert(Atomic::string("is-valid"), native::truth(true));
+                if cfg.return_typed_node {
+                    let mut doc = Document::new(
+                        ctx.docs.strings().ok_or_else(|| {
+                            Error::new(ErrorCode::Fodc0009, "no string table")
+                        })?,
+                    );
+                    let holder = doc.new_element("_exege_fragment")?;
+                    doc.set_root(holder)?;
+                    let _ = doc.set_attribute(holder, aname, &text);
+                    let Some(attr_id) = doc
+                        .attribute_node(holder, (aname.uri(), aname.local_name()))
+                    else {
+                        return Err(Error::new(
+                            ErrorCode::Fodc0009,
+                            "cannot construct attribute node",
+                        ));
+                    };
+                    let mut types = BTreeMap::new();
+                    if let Some((_, Some(tn))) = st_info {
+                        types.insert(attr_id, tn);
+                    }
+                    let doc_id = ctx.docs.store_detached(
+                        doc,
+                        false,
+                        None,
+                        Detached { holder: true, isolated: Vec::new(), types },
+                    );
+                    m.insert(
+                        Atomic::string("typed-node"),
+                        Sequence::one(Item::from(Node::dom(doc_id, attr_id))),
+                    );
+                }
+            }
+            Err(e) => {
+                m.insert(Atomic::string("is-valid"), native::truth(false));
+                if cfg.return_error_details {
+                    let mut err = XdmMap::new();
+                    err.insert(
+                        Atomic::string("description"),
+                        native::text(&e.to_string()),
+                    );
+                    m.insert(
+                        Atomic::string("error-details"),
+                        Sequence::one(Item::from(err)),
+                    );
+                }
+            }
+        }
+        return Ok(Sequence::one(Item::from(m)));
+    }
     let is_doc = match kind {
         Some(XdmNodeKind::Document) => true,
         Some(XdmNodeKind::Element) => false,
@@ -435,8 +539,25 @@ pub(in crate::xpath::eval) fn xsd_validate(
         let mut children = Vec::new();
         for ch in view.children(*src_node) {
             if view.kind(ch) == Some(XdmNodeKind::Element) {
+                if orig_el.is_some() {
+                    return Err(Error::new(
+                        ErrorCode::Xpty0004,
+                        "validated document has multiple element children",
+                    ));
+                }
                 orig_el = Some(ch);
                 children.push(ch);
+            } else if view.kind(ch) == Some(XdmNodeKind::Text) {
+                let t = view.string_value(ch);
+                if !t
+                    .bytes()
+                    .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+                {
+                    return Err(Error::new(
+                        ErrorCode::Xpty0004,
+                        "validated document has non-whitespace text",
+                    ));
+                }
             } else if matches!(
                 view.kind(ch),
                 Some(XdmNodeKind::Comment | XdmNodeKind::ProcessingInstruction)
