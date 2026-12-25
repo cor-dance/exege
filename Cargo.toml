@@ -20,10 +20,10 @@ crate-type = ["rlib"]
 [dependencies]
 html5ever = { version = "0.40", optional = true }
 unicode-normalization = { version = "0.1.26", default-features = false }
-exi = { version = "0.4.0", default-features = false, features = ["dom"] }
+exi = { version = "0.4.0", path = "../exi", default-features = false, features = ["dom"] }
 
 [dev-dependencies]
-exi = { version = "0.4.0", default-features = false, features = ["dom", "xml"] }
+exi = { version = "0.4.0", path = "../exi", default-features = false, features = ["dom", "xml"] }
 
 [features]
 default = ["std", "xml", "xslt"]

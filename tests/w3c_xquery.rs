@@ -74,6 +74,7 @@ fn needs(doc: &Document<'_>, parent: NodeId, xq31: bool) -> Needs {
                 continue;
             }
             "xml-version" => any(&["1.0", "1.0:5+"]),
+            "xsd-version" => any(&["1.0"]),
             "language" | "default-language" => value == "en",
             "unicode-version" if !xq31 => true,
             "unicode-normalization-form" if !xq31 => {

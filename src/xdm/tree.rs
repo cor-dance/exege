@@ -1211,6 +1211,10 @@ impl<'d, 'g> TreeView<'d, 'g> {
         self.detached?.types.get(&id)
     }
 
+    pub(crate) fn has_types(&self) -> bool {
+        self.detached.is_some_and(|d| !d.types.is_empty())
+    }
+
     pub fn preceding_siblings(&self, id: NodeId) -> Vec<NodeId> {
         let mut nodes: Vec<_> = self.siblings(id, true).collect();
         nodes.reverse();

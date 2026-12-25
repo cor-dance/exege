@@ -47,8 +47,6 @@ dependencies = [
 [[package]]
 name = "exi"
 version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a260d55d23930bee8ace80e282894dbb30ce594d849bc65ce2a41c702a3f0088"
 dependencies = [
  "flate2",
  "hashbrown",

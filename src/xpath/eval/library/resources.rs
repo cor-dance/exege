@@ -128,7 +128,7 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
         "invisible-xml" => ixml::call(c),
         "system-properties" => Ok(properties()),
         "xsd-validator" => {
-            c.options(
+            let o = c.options(
                 0,
                 &[
                     ("trust-external", "xs:boolean?"),
@@ -144,16 +144,409 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
                     ("return-error-details", "xs:boolean?"),
                 ],
             )?;
-            Err(Error::new(
-                ErrorCode::Fodc0009,
-                "XSD validation is not supported",
-            ))
+            #[cfg(not(feature = "xml"))]
+            {
+                let _ = o;
+                return Err(Error::new(
+                    ErrorCode::Fodc0009,
+                    "XSD validation requires feature xml",
+                ));
+            }
+            #[cfg(feature = "xml")]
+            xsd_validator(&o, c)
         }
         _ => Err(Error::new(
             ErrorCode::Xpst0017,
             format!("fn:{name} is not supported"),
         )),
     }
+}
+
+/// The internal function that runs `fn:xsd-validator`.
+#[cfg(feature = "xml")]
+pub(in crate::xpath::eval) const XSD_VALIDATE: &str = "xsd-validate";
+
+#[cfg(feature = "xml")]
+struct XsdValidatorConfig {
+    schema: Option<alloc::sync::Arc<exi::grammar::GrammarSet>>,
+    mode: exi::validate::ValidationMode,
+    type_name: Option<OwnedName>,
+    return_typed_node: bool,
+    return_error_details: bool,
+}
+
+#[cfg(feature = "xml")]
+fn serialize_schema_node(
+    view: &crate::xdm::TreeView<'_, '_>,
+    id: NodeId,
+) -> Result<Vec<u8>> {
+    use exi::xml::{PrefixPolicy, XmlWriter, XmlWriterConfig};
+    let el = match view.kind(id) {
+        Some(XdmNodeKind::Document) => view
+            .children(id)
+            .into_iter()
+            .find(|&c| view.kind(c) == Some(XdmNodeKind::Element))
+            .ok_or_else(|| {
+                Error::new(ErrorCode::Fodc0009, "schema document has no element")
+            })?,
+        Some(XdmNodeKind::Element) => id,
+        _ => {
+            return Err(Error::new(
+                ErrorCode::Xpty0004,
+                "schema must be a document or element node",
+            ));
+        }
+    };
+    let mut w = XmlWriter::new(
+        Vec::new(),
+        XmlWriterConfig::new().prefixes(PrefixPolicy::FromEvents),
+    );
+    view.document().write_subtree(el, &mut w)?;
+    w.end_document()?;
+    Ok(w.into_sink())
+}
+
+#[cfg(feature = "xml")]
+fn xsd_validator(
+    o: &Options,
+    c: &Call<'_, '_, '_>,
+) -> Result<Sequence> {
+    const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+    const BUILTIN_XML_XSD: &[u8] = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://www.w3.org/XML/1998/namespace">
+  <xs:attribute name="lang" type="xs:string"/>
+  <xs:attribute name="space" type="xs:NCName"/>
+  <xs:attribute name="base" type="xs:anyURI"/>
+  <xs:attribute name="id" type="xs:ID"/>
+</xs:schema>"#;
+
+    let mode = match o.string("validation-mode").as_deref() {
+        None | Some("strict") => exi::validate::ValidationMode::Strict,
+        Some("lax") => exi::validate::ValidationMode::Lax,
+        Some(other) => {
+            return Err(Error::new(
+                ErrorCode::Fodc0008,
+                format!("unknown validation-mode '{other}'"),
+            ));
+        }
+    };
+    let return_typed_node = o.boolean("return-typed-node", true);
+    let return_error_details = o.boolean("return-error-details", false);
+    let use_imported = o.boolean("use-imported-schema", true);
+
+    let type_name = match o.get("type").and_then(Sequence::first) {
+        None => None,
+        Some(Item::Atomic(Atomic::QName(q))) => Some(q.clone()),
+        Some(_) => {
+            return Err(Error::new(
+                ErrorCode::Xpty0004,
+                "option 'type' must be an xs:QName",
+            ));
+        }
+    };
+
+    let schema_docs: Vec<(String, Vec<u8>)> = match o.get("schema") {
+        Some(seq) if !seq.is_empty() => {
+            let mut out = Vec::new();
+            for (i, item) in seq.iter().enumerate() {
+                let Item::Node(Node::Dom { doc, id }) = item else {
+                    return Err(Error::new(
+                        ErrorCode::Xpty0004,
+                        "option 'schema' expects document or element nodes",
+                    ));
+                };
+                let view = c.ctx.view(*doc)?;
+                let bytes = serialize_schema_node(&view, *id)?;
+                out.push((format!("__dyn_schema_{i}.xsd"), bytes));
+            }
+            out
+        }
+        _ => Vec::new(),
+    };
+
+    let schema = if !schema_docs.is_empty() {
+        let mut compiler = exi::xsd::XsdCompiler::new();
+        let mut roots = Vec::new();
+        let mut has_xml = false;
+        let strings = exi::strings::GlobalStrings::new(
+            exi::strings::GlobalConfig::new(),
+        )?;
+        for (loc, bytes) in &schema_docs {
+            if let Ok(d) = Document::parse_xml(&strings, bytes) {
+                if d.root()
+                    .and_then(|r| d.attribute(r, "targetNamespace"))
+                    .as_deref()
+                    == Some(XML_NS)
+                {
+                    has_xml = true;
+                }
+            }
+            compiler = compiler.document(loc.as_str(), bytes);
+            roots.push(loc.as_str());
+        }
+        if !has_xml {
+            compiler =
+                compiler.document("__builtin_xml.xsd", BUILTIN_XML_XSD);
+            roots.push("__builtin_xml.xsd");
+        }
+        Some(alloc::sync::Arc::new(
+            compiler
+                .compile_documents(roots)
+                .map_err(|e| Error::new(ErrorCode::Fodc0009, e.to_string()))?,
+        ))
+    } else if use_imported {
+        c.ctx.static_ctx.schema().cloned()
+    } else {
+        None
+    };
+
+    if let Some(ref q) = type_name {
+        const XS_NS: &str = "http://www.w3.org/2001/XMLSchema";
+        let n = q.as_name();
+        let builtin = n.uri() == XS_NS
+            && (matches!(
+                n.local_name(),
+                "untyped" | "anyType" | "anySimpleType"
+            ) || crate::xpath::eval::functions::available(
+                XS_NS,
+                n.local_name(),
+                1,
+            ));
+        let in_schema = schema
+            .as_deref()
+            .is_some_and(|s| s.has_type(n.uri(), n.local_name()));
+        if !builtin && !in_schema {
+            return Err(Error::new(
+                ErrorCode::Xqst0104,
+                format!("unknown schema type {}", n.local_name()),
+            ));
+        }
+    }
+
+    let cfg = XdmFunction::new(
+        None,
+        0,
+        XsdValidatorConfig {
+            schema,
+            mode,
+            type_name,
+            return_typed_node,
+            return_error_details,
+        },
+    );
+    let name = OwnedName::new(rng::INTERNAL_NS, XSD_VALIDATE);
+    let target = Item::Function(XdmFunction::new(
+        Some(name.clone()),
+        2,
+        Callable::Named {
+            name,
+            arity: 2,
+            static_ctx: StaticContext::new(),
+            focus: None,
+            sandboxed: false,
+        },
+    ));
+    let bound = vec![Some(Item::Function(cfg).into()), None];
+    Ok(Sequence::one(Item::Function(XdmFunction::new(
+        None,
+        1,
+        Callable::Partial { target, bound },
+    ))))
+}
+
+#[cfg(feature = "xml")]
+pub(in crate::xpath::eval) fn xsd_validate(
+    vals: &[Sequence],
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Sequence> {
+    use crate::xdm::tree::Detached;
+    use exi::grammar::GrammarSet;
+    const XS_NS: &str = "http://www.w3.org/2001/XMLSchema";
+
+    let Some(Item::Function(holder)) = vals[0].first() else {
+        return Err(Error::new(ErrorCode::Xpty0004, "missing validator config"));
+    };
+    let Some(cfg) = holder.downcast_ref::<XsdValidatorConfig>() else {
+        return Err(Error::new(ErrorCode::Xpty0004, "invalid validator config"));
+    };
+    if vals[1].is_empty() {
+        return Ok(Sequence::empty());
+    }
+    if vals[1].len() != 1 {
+        return Err(Error::new(
+            ErrorCode::Xpty0004,
+            "xsd-validator expects a single document, element, or attribute node",
+        ));
+    }
+    let Some(Item::Node(Node::Dom { doc: src_doc, id: src_node })) =
+        vals[1].first()
+    else {
+        return Err(Error::new(
+            ErrorCode::Xpty0004,
+            "xsd-validator expects a document, element, or attribute node",
+        ));
+    };
+    let view = ctx.view(*src_doc)?;
+    let kind = view.kind(*src_node);
+    let is_doc = match kind {
+        Some(XdmNodeKind::Document) => true,
+        Some(XdmNodeKind::Element) => false,
+        _ => {
+            return Err(Error::new(
+                ErrorCode::Xpty0004,
+                "xsd-validator expects a document or element node",
+            ));
+        }
+    };
+    let Some(strings) = ctx.docs.strings() else {
+        return Err(Error::new(ErrorCode::Fodc0009, "no string table"));
+    };
+    let mut doc = Document::new(strings);
+    if let Some(u) = view.base_uri {
+        doc.set_url(u);
+    }
+    let (el_id, ret_id) = if is_doc {
+        let mut orig_el = None;
+        let mut children = Vec::new();
+        for ch in view.children(*src_node) {
+            if view.kind(ch) == Some(XdmNodeKind::Element) {
+                orig_el = Some(ch);
+                children.push(ch);
+            } else if matches!(
+                view.kind(ch),
+                Some(XdmNodeKind::Comment | XdmNodeKind::ProcessingInstruction)
+            ) {
+                children.push(ch);
+            }
+        }
+        let Some(orig_el) = orig_el else {
+            let mut m = XdmMap::new();
+            m.insert(Atomic::string("is-valid"), native::truth(false));
+            if cfg.return_error_details {
+                let mut err = XdmMap::new();
+                err.insert(
+                    Atomic::string("description"),
+                    native::text("document has no element child"),
+                );
+                m.insert(
+                    Atomic::string("error-details"),
+                    Sequence::one(Item::from(err)),
+                );
+            }
+            return Ok(Sequence::one(Item::from(m)));
+        };
+        let mut copied_el = None;
+        for ch in children {
+            let copy = doc.import(view.document(), ch, true)?;
+            if ch == orig_el {
+                doc.set_root(copy)?;
+                copied_el = Some(copy);
+            } else {
+                doc.append_child(doc.document_node(), copy)?;
+            }
+        }
+        (copied_el.unwrap(), doc.document_node())
+    } else {
+        let copy = doc.import(view.document(), *src_node, true)?;
+        doc.set_root(copy)?;
+        for ns in view.namespace_nodes(*src_node) {
+            let prefix = ns.prefix().unwrap_or("");
+            if prefix != "xml"
+                && doc.search_ns(copy, (!prefix.is_empty()).then_some(prefix))
+                    != Some(ns.uri())
+            {
+                let _ = doc.declare_ns(
+                    copy,
+                    (!prefix.is_empty()).then_some(prefix),
+                    ns.uri(),
+                );
+            }
+        }
+        (copy, copy)
+    };
+
+    let builtin;
+    let set = match cfg.schema.as_deref() {
+        Some(s) => s,
+        None => {
+            builtin = GrammarSet::builtin_types()
+                .map_err(|e| Error::new(ErrorCode::Fodc0009, e.to_string()))?;
+            &builtin
+        }
+    };
+    let grammars = set
+        .attach(strings)
+        .map_err(|e| Error::new(ErrorCode::Fodc0009, e.to_string()))?;
+    let expected_type = match &cfg.type_name {
+        Some(q) => {
+            let n = q.as_name();
+            if n.uri() == XS_NS
+                && matches!(
+                    n.local_name(),
+                    "untyped" | "anyType" | "anySimpleType"
+                )
+            {
+                let mut m = XdmMap::new();
+                m.insert(Atomic::string("is-valid"), native::truth(true));
+                if cfg.return_typed_node {
+                    let mut types = BTreeMap::new();
+                    types.insert(el_id, q.clone());
+                    let doc_id = ctx.docs.store_detached(
+                        doc,
+                        !is_doc,
+                        None,
+                        Detached { holder: false, isolated: Vec::new(), types },
+                    );
+                    m.insert(
+                        Atomic::string("typed-node"),
+                        Sequence::one(Item::from(Node::dom(doc_id, ret_id))),
+                    );
+                }
+                return Ok(Sequence::one(Item::from(m)));
+            }
+            set.type_id(n.uri(), n.local_name())
+        }
+        None => None,
+    };
+
+    let mut m = XdmMap::new();
+    match doc.validate_node(el_id, &grammars, cfg.mode, expected_type) {
+        Ok(res) => {
+            m.insert(Atomic::string("is-valid"), native::truth(true));
+            if cfg.return_typed_node {
+                let mut types = BTreeMap::new();
+                for (nid, tn) in
+                    res.element_types.into_iter().chain(res.attribute_types)
+                {
+                    types.insert(nid, tn);
+                }
+                let doc_id = ctx.docs.store_detached(
+                    doc,
+                    !is_doc,
+                    None,
+                    Detached { holder: false, isolated: Vec::new(), types },
+                );
+                m.insert(
+                    Atomic::string("typed-node"),
+                    Sequence::one(Item::from(Node::dom(doc_id, ret_id))),
+                );
+            }
+        }
+        Err(e) => {
+            m.insert(Atomic::string("is-valid"), native::truth(false));
+            if cfg.return_error_details {
+                let mut err = XdmMap::new();
+                err.insert(
+                    Atomic::string("description"),
+                    native::text(&e.to_string()),
+                );
+                m.insert(
+                    Atomic::string("error-details"),
+                    Sequence::one(Item::from(err)),
+                );
+            }
+        }
+    }
+    Ok(Sequence::one(Item::from(m)))
 }
 
 /// Reads the options of an XML parser, which must be those that this

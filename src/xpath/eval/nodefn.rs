@@ -615,6 +615,86 @@ fn ids(
     if wanted.is_empty() {
         return Ok(out);
     }
+    // Schema type annotations (xs:ID, xs:IDREF, xs:IDREFS) identify IDs
+    // and IDREFs on validated trees.
+    if view.has_types() {
+        let schema = ctx.static_ctx.schema();
+        let is_id_type = |t: &OwnedName| -> (bool, bool) {
+            let q = t.as_name();
+            if q.uri() == XS_NS {
+                return match q.local_name() {
+                    "ID" => (true, false),
+                    "IDREF" | "IDREFS" => (false, true),
+                    _ => (false, false),
+                };
+            }
+            if let Some(s) = schema {
+                let id = s.derives_from(q.uri(), q.local_name(), XS_NS, "ID");
+                let idref =
+                    s.derives_from(q.uri(), q.local_name(), XS_NS, "IDREF")
+                        || s.derives_from(
+                            q.uri(),
+                            q.local_name(),
+                            XS_NS,
+                            "IDREFS",
+                        );
+                return (id, idref);
+            }
+            (false, false)
+        };
+        let mut schema_found: Vec<NodeId> = Vec::new();
+        for id in view.descendants(root) {
+            if let Some(t) = view.type_annotation(id) {
+                let (is_id, is_ref) = is_id_type(t);
+                if local == "id" && is_id {
+                    let value = view.string_value(id);
+                    if wanted.remove(value.trim()) {
+                        schema_found.push(id);
+                    }
+                } else if local == "idref" && is_ref {
+                    let value = view.string_value(id);
+                    if value
+                        .split_ascii_whitespace()
+                        .any(|v| wanted.contains(v))
+                    {
+                        schema_found.push(id);
+                    }
+                }
+            }
+            for a in view.attributes(id) {
+                if let Some(t) = view.type_annotation(a) {
+                    let (is_id, is_ref) = is_id_type(t);
+                    if local == "id" && is_id {
+                        let value = view.string_value(a);
+                        if wanted.remove(value.trim()) {
+                            schema_found.push(id);
+                        }
+                    } else if local == "idref" && is_ref {
+                        let value = view.string_value(a);
+                        if value
+                            .split_ascii_whitespace()
+                            .any(|v| wanted.contains(v))
+                        {
+                            schema_found.push(a);
+                        }
+                    }
+                } else if local == "id"
+                    && view.node_name(a).is_some_and(|n| n.is(XML_NS, "id"))
+                {
+                    let value = view.string_value(a);
+                    if wanted.remove(value.trim()) {
+                        schema_found.push(id);
+                    }
+                }
+            }
+        }
+        schema_found.sort_by(|a, b| view.compare_order(*a, *b));
+        schema_found.dedup();
+        return Ok(schema_found
+            .into_iter()
+            .map(|id| Item::from(Node::dom(doc, id)))
+            .collect());
+    }
     // Without a schema, only a DTD and `xml:id` say what is an ID.
     #[cfg(feature = "xml")]
     if let Some(types) =

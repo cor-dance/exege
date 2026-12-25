@@ -84,8 +84,12 @@ pub fn environment(
                 attr(child, "uri").unwrap_or_default(),
             )),
             // The fn namespace schema describes json-to-xml output.
-            // Untyped results match it without importing it.
-            "schema" if attr(child, "uri").as_deref() == Some(FN_NS) => (),
+            // Push it if the environment gives a file, otherwise skip it.
+            "schema" if attr(child, "uri").as_deref() == Some(FN_NS) => {
+                if let Some(file) = attr(child, "file") {
+                    env.schemas.push((FN_NS.into(), base.join(file)));
+                }
+            }
             "schema" => {
                 if attr(child, "xsd-version").as_deref() == Some("1.1") {
                     return Err("xsd-version 1.1".into());

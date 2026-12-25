@@ -6198,6 +6198,10 @@ fn eval_engine_call<'g>(
         if local == library::ixml::PARSE {
             return library::ixml::parse(vals, ctx);
         }
+        #[cfg(feature = "xml")]
+        if local == library::resources::XSD_VALIDATE {
+            return library::resources::xsd_validate(vals, ctx);
+        }
         return rng::internal_call(local, vals, ctx);
     }
     if uri != FN_NS {
@@ -7980,6 +7984,110 @@ fn type_derives_from(
     })
 }
 
+fn cast_simple_id(
+    schema: &exi::grammar::GrammarSet,
+    st: exi::grammar::informed::SimpleTypeId,
+    text: &str,
+    atom: Option<&Atomic>,
+    ctx: &DynamicContext<'_, '_>,
+    depth: usize,
+) -> Result<Sequence> {
+    if depth > 32 {
+        return Err(Error::new(
+            ErrorCode::Forg0001,
+            "simple type nesting limit exceeded",
+        ));
+    }
+    let name = schema.simple_name(st);
+    if let Some(n) = name {
+        if n.as_name().uri() == XS_NS {
+            let local = n.as_name().local_name();
+            if let Some(a) = atom {
+                return cast::convert(a.clone(), local, ctx)
+                    .map(Sequence::from);
+            }
+            return cast::convert(Atomic::string(text), local, ctx)
+                .map(Sequence::from);
+        }
+    }
+    let members = schema.simple_union_members(st);
+    if !members.is_empty() {
+        for &m in members {
+            if let Ok(seq) =
+                cast_simple_id(schema, m, text, atom, ctx, depth + 1)
+            {
+                if schema.check_simple_value(st, text).is_ok() {
+                    return Ok(seq);
+                }
+            }
+        }
+        let label = name
+            .map(|n| n.as_name().local_name())
+            .unwrap_or("union type");
+        return Err(Error::new(
+            ErrorCode::Forg0001,
+            format!("invalid value for {label}"),
+        ));
+    }
+    if let Some(item_ty) = schema.simple_list_item(st) {
+        schema.check_simple_value(st, text).map_err(|_| {
+            Error::new(ErrorCode::Forg0001, "invalid list value")
+        })?;
+        let mut out = Sequence::empty();
+        for word in text.split_ascii_whitespace() {
+            let seq = cast_simple_id(
+                schema,
+                item_ty,
+                word,
+                None,
+                ctx,
+                depth + 1,
+            )?;
+            for item in seq {
+                out.push(item);
+            }
+        }
+        return Ok(out);
+    }
+    let owned = schema.check_simple_value(st, text).map_err(|_| {
+        let label = name
+            .map(|n| format!("{{{}}}{}", n.as_name().uri(), n.as_name().local_name()))
+            .unwrap_or_else(|| "simple type".into());
+        Error::new(ErrorCode::Forg0001, format!("invalid value for {label}"))
+    })?;
+    // Walk restriction chain to the nearest built-in xs:* type so
+    // `instance of` and string formatting keep the XDM atomic type.
+    let mut cur = schema.simple_base(st);
+    let mut hops = 0;
+    while let Some(id) = cur {
+        hops += 1;
+        if hops > 32 {
+            break;
+        }
+        if let Some(bn) = schema.simple_name(id) {
+            if bn.as_name().uri() == XS_NS {
+                let local = bn.as_name().local_name();
+                if cast::constructor(local) {
+                    let src = atom
+                        .cloned()
+                        .unwrap_or_else(|| Atomic::string(text));
+                    if let Ok(a) = cast::convert(src, local, ctx) {
+                        return Ok(Sequence::from(a));
+                    }
+                    if let Ok(a) =
+                        cast::convert(Atomic::string(text), local, ctx)
+                    {
+                        return Ok(Sequence::from(a));
+                    }
+                }
+            }
+        }
+        cur = schema.simple_base(id);
+    }
+    let items = Atomic::from_exi(owned.as_value())?;
+    Ok(items.into_iter().map(Item::from).collect())
+}
+
 fn cast_user_simple_type(
     schema: &exi::grammar::GrammarSet,
     uri: &str,
@@ -8001,14 +8109,7 @@ fn cast_user_simple_type(
         }
         let atom = single_atomic(val, ctx)?;
         let text = atom.to_xpath_string();
-        let owned = schema.check_simple_value(st, &text).map_err(|_| {
-            Error::new(
-                ErrorCode::Forg0001,
-                format!("invalid value for {{{uri}}}{local}"),
-            )
-        })?;
-        let items = Atomic::from_exi(owned.as_value())?;
-        Ok(items.into_iter().map(Item::from).collect())
+        cast_simple_id(schema, st, &text, Some(&atom), ctx, 0)
     })())
 }
 
