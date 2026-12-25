@@ -3338,6 +3338,9 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                 fields: Vec::new(),
                 checks: Vec::new(),
                 scope: None,
+                labeled: false,
+                id: 0,
+                parents: Vec::new(),
             }
         };
         let visibility = declared_visibility(
@@ -3496,6 +3499,9 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
             fields: inits,
             checks,
             scope: Some(alloc::sync::Arc::new(scope)),
+            labeled: false,
+            id: 0,
+            parents: Vec::new(),
         })
     }
 

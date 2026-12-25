@@ -280,7 +280,7 @@ impl<'a> Parser<'a> {
 
     /// Whether the grammar is that of version 3.1.
     fn is_31(&self) -> bool {
-        self.is_xquery() || self.lex.xpath31
+        self.lex.xpath31
     }
 
     /// Resolves `q` against the namespaces in scope here. XPath leaves
@@ -588,6 +588,22 @@ impl<'a> Parser<'a> {
         close: TokenKind,
         bindings: &mut Vec<(QNameRef, Expr)>,
     ) -> Result<()> {
+        let parts = self.parse_destructuring_parts(close, bindings.len())?;
+        for (name, ty, expr) in parts {
+            bindings.push((name, convert(expr, ty)));
+        }
+        Ok(())
+    }
+
+    /// Parses `$($a, $b) := E`, `$[$a, $b] := E` or `${$a, $b} := E`
+    /// after the opening bracket, returning `(name, declared_type,
+    /// expr)` pairs.
+    #[cfg_attr(not(feature = "xquery"), allow(dead_code))]
+    pub(crate) fn parse_destructuring_parts(
+        &mut self,
+        close: TokenKind,
+        part_id: usize,
+    ) -> Result<Vec<(QNameRef, Option<SequenceType>, Expr)>> {
         let mut vars = Vec::new();
         loop {
             self.expect(&TokenKind::Dollar, "'$'")?;
@@ -610,8 +626,9 @@ impl<'a> Parser<'a> {
         let value = convert(self.parse_expr_single()?, ty);
         // The parts see the variable by a name of its own, since a
         // binding can hold another destructuring.
-        let whole = hidden(&format!("part{}", bindings.len()));
-        bindings.push((whole.clone(), convert(value, default)));
+        let whole = hidden(&format!("part{part_id}"));
+        let mut out = Vec::with_capacity(vars.len() + 1);
+        out.push((whole.clone(), default, value));
         let last = vars.len();
         for (i, (name, ty)) in vars.into_iter().enumerate() {
             let at = Expr::Literal(Atomic::integer(i as i64 + 1));
@@ -632,9 +649,9 @@ impl<'a> Parser<'a> {
                     key: LookupKey::Name(name.local().into()),
                 },
             };
-            bindings.push((name, convert(part, ty)));
+            out.push((name, ty, part));
         }
-        Ok(())
+        Ok(out)
     }
 
     fn parse_for(&mut self) -> Result<Expr> {
@@ -1782,13 +1799,55 @@ impl<'a> Parser<'a> {
                     if !text.is_empty() {
                         args.push(Expr::Literal(Atomic::String(text)));
                     }
-                    let mut inner = Parser::new(&source)?;
-                    if !inner.is_eof() {
-                        let value = inner.parse_expr()?;
-                        if !inner.is_eof() {
-                            return Err(self
-                                .err("unexpected token in string template"));
+                    let value = if self.is_xquery() {
+                        #[cfg(feature = "xquery")]
+                        {
+                            let mut lex = Lexer::new(&source);
+                            lex.xquery = self.lex.xquery;
+                            lex.xpath31 = self.lex.xpath31;
+                            let mut inner = Parser {
+                                lex,
+                                tokens: Vec::new(),
+                                pos: 0,
+                                lex_err: None,
+                                open_records: self.open_records,
+                                xq: self.xq.take(),
+                            };
+                            inner.fill();
+                            let parsed = if inner.is_eof() {
+                                Ok(None)
+                            } else {
+                                inner.parse_expr().and_then(|v| {
+                                    if inner.is_eof() {
+                                        Ok(Some(v))
+                                    } else {
+                                        Err(inner.err(
+                                            "unexpected token in string \
+                                             template",
+                                        ))
+                                    }
+                                })
+                            };
+                            self.xq = inner.xq;
+                            parsed?
                         }
+                        #[cfg(not(feature = "xquery"))]
+                        unreachable!()
+                    } else {
+                        let mut inner = Parser::new(&source)?;
+                        if inner.is_eof() {
+                            None
+                        } else {
+                            let value = inner.parse_expr()?;
+                            if !inner.is_eof() {
+                                return Err(self.err(
+                                    "unexpected token in string template",
+                                ));
+                            }
+                            Some(value)
+                        }
+                    };
+                    if let Some(value) = value {
                         let space = Expr::Literal(Atomic::string(" "));
                         args.push(fn_call("string-join", vec![value, space]));
                     }

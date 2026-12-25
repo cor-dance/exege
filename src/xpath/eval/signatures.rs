@@ -71,7 +71,19 @@ pub(crate) fn item_subtype(x: &ItemType, y: &ItemType) -> bool {
         (Enum(a), Enum(b)) => a.iter().all(|a| b.contains(a)),
         (Enum(_), Atomic(b)) => atomic_subtype("string", b.local()),
         (_, AnyItem) => true,
-        (Atomic(a), Atomic(b)) => atomic_subtype(a.local(), b.local()),
+        (Atomic(a), Atomic(b)) => {
+            let is_xs = |q: &QNameRef| match q {
+                QNameRef::Braced { uri, .. } => uri.as_ref() == XS_NS,
+                QNameRef::Prefixed { prefix: Some(p), .. } => {
+                    p.as_ref() == "xs"
+                }
+                _ => false,
+            };
+            a == b
+                || (is_xs(a)
+                    && is_xs(b)
+                    && atomic_subtype(a.local(), b.local()))
+        }
         (Node(_), Node(NodeTest::AnyNode)) => true,
         (Map { .. } | Record { .. }, AnyMap) | (Array(_), AnyArray) => true,
         (
@@ -204,8 +216,8 @@ pub(super) fn matches(
                 f.downcast_ref().unwrap();
             let default = any();
             let (actual, r) = f.signature();
-            return Ok(actual.iter().zip(params).all(|((_, a), b)| {
-                fits(b, a.as_ref().unwrap_or(&default), ctx)
+            return Ok(actual.iter().zip(params).all(|(p, b)| {
+                fits(b, p.ty.as_ref().unwrap_or(&default), ctx)
             }) && subtype(r.unwrap_or(&default), ret));
         }
         Item::Function(f) => match f.downcast_ref::<Callable>() {

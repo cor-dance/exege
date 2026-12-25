@@ -913,7 +913,9 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
         let ctx = if e.namespaces.is_empty() {
             outer
         } else {
-            changed = outer.clone().with_static_rc(&e.scope.statics);
+            let mut sc = e.scope.statics.as_ref().clone();
+            sc.copy_host_tables(outer.static_context());
+            changed = outer.clone().with_static(sc);
             &changed
         };
         let mut open =

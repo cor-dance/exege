@@ -178,7 +178,7 @@ impl<'a> Lexer<'a> {
 
     /// Whether tokens of XPath 4.0 are known here.
     fn is_xpath40(&self) -> bool {
-        !self.xquery && !self.xpath31
+        !self.xpath31
     }
 
     pub(crate) fn rest(&self) -> &'a str {
@@ -417,6 +417,10 @@ impl<'a> Lexer<'a> {
                 self.pos += 2;
                 TokenKind::Name("\u{f7}".into())
             }
+            '`' if self.xquery && self.rest().starts_with("``[") => {
+                self.pos += 3;
+                TokenKind::StringConstructor
+            }
             '`' if self.is_xpath40() => self.lex_template()?,
             ';' => {
                 self.pos += 1;
@@ -425,10 +429,6 @@ impl<'a> Lexer<'a> {
             '%' if self.xquery => {
                 self.pos += 1;
                 TokenKind::Percent
-            }
-            '`' if self.xquery && self.rest().starts_with("``[") => {
-                self.pos += 3;
-                TokenKind::StringConstructor
             }
             c if is_ncname_start(c) => self.lex_name_or_braced()?,
             c => {

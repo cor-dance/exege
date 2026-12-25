@@ -48,6 +48,20 @@ pub(super) fn navigates(e: &Expr) -> bool {
         Expr::Let { body, .. }
         | Expr::For { body, .. }
         | Expr::ForEach { body, .. } => navigates(body),
+        #[cfg(feature = "xquery")]
+        Expr::XQuery(xq) => match xq.as_ref() {
+            crate::xquery::ast::XQExpr::Flwor { ret, .. } => navigates(ret),
+            crate::xquery::ast::XQExpr::TryCatch { body, catches, .. } => {
+                navigates(body) && catches.iter().all(|(_, h)| navigates(h))
+            }
+            crate::xquery::ast::XQExpr::Switch { cases, default, .. } => {
+                cases.iter().all(|(_, b)| navigates(b)) && navigates(default)
+            }
+            crate::xquery::ast::XQExpr::Typeswitch { cases, .. } => {
+                cases.iter().all(|c| navigates(&c.body))
+            }
+            _ => false,
+        },
         _ => false,
     }
 }

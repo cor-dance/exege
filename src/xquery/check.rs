@@ -41,9 +41,10 @@ fn cast_target(name: &OwnedName) -> Result<()> {
         (XS_NS, "anySimpleType" | "anyAtomicType" | "NOTATION") => {
             Err(error(ErrorCode::Xpst0080, "not a type to cast to"))
         }
-        (XS_NS, "NMTOKENS" | "IDREFS" | "ENTITIES" | "dateTimeStamp") => {
-            Ok(())
-        }
+        (
+            XS_NS,
+            "NMTOKENS" | "IDREFS" | "ENTITIES" | "dateTimeStamp" | "error",
+        ) => Ok(()),
         (XS_NS, local) if function_available(XS_NS, local, 1) => Ok(()),
         _ => Err(error(ErrorCode::Xqst0052, "unknown type in a cast")),
     }
@@ -64,11 +65,14 @@ impl Checker<'_> {
         ty.map_or(Ok(()), |t| validate_type(t, self.statics))
     }
 
-    fn call(&self, name: &QNameRef, arity: usize) -> Result<()> {
-        let name = owned(name);
-        let n = name.as_name();
-        if function_available(n.uri(), n.local_name(), arity)
-            || (self.function)(&name, arity)
+    fn call_arity(&self, name: &QNameRef, arity: usize) -> Result<()> {
+        let resolved = self
+            .statics
+            .resolve_call(name, arity)
+            .unwrap_or_else(|_| owned(name));
+        let n = resolved.as_name();
+        if self.statics.function_exists(&resolved, arity)
+            || (self.function)(&resolved, arity)
         {
             return Ok(());
         }
@@ -78,6 +82,39 @@ impl Checker<'_> {
                 "unknown function Q{{{}}}{}#{arity}",
                 n.uri(),
                 n.local_name()
+            ),
+        ))
+    }
+
+    fn call_with_args(&self, name: &QNameRef, args: &[Expr]) -> Result<()> {
+        let resolved = self
+            .statics
+            .resolve_call(name, args.len())
+            .unwrap_or_else(|_| owned(name));
+        let bare = owned(name);
+        let n = resolved.as_name();
+        let has_kw = args.iter().any(|a| matches!(a, Expr::Argument { .. }));
+        if has_kw
+            && (crate::xpath::eval::library::is_known(n.uri(), n.local_name())
+                || (args.len()..=64).any(|k| {
+                    (self.function)(&resolved, k) || (self.function)(&bare, k)
+                }))
+        {
+            return Ok(());
+        }
+        if self.statics.function_exists(&resolved, args.len())
+            || (self.function)(&resolved, args.len())
+            || (self.function)(&bare, args.len())
+        {
+            return Ok(());
+        }
+        Err(Error::new(
+            ErrorCode::Xpst0017,
+            format!(
+                "unknown function Q{{{}}}{}#{}",
+                n.uri(),
+                n.local_name(),
+                args.len()
             ),
         ))
     }
@@ -133,13 +170,15 @@ impl Checker<'_> {
             }
             Expr::XQuery(e) => self.xq(e),
             Expr::VarRef(q) => self.bound(&owned(q)),
-            Expr::NamedFunctionRef { name, arity } => self.call(name, *arity),
+            Expr::NamedFunctionRef { name, arity } => {
+                self.call_arity(name, *arity)
+            }
             Expr::FunctionCall { name, args } => {
-                self.call(name, args.len())?;
+                self.call_with_args(name, args)?;
                 self.all(args)
             }
             Expr::Arrow { base, name, args } => {
-                self.call(name, args.len() + 1)?;
+                self.call_arity(name, args.len() + 1)?;
                 self.expr(base)?;
                 self.all(args)
             }
@@ -204,7 +243,10 @@ impl Checker<'_> {
             }
             Expr::CastableAs { expr, ty } | Expr::CastAs { expr, ty } => {
                 if ty.item.is_none() {
-                    cast_target(&owned(&ty.name))?;
+                    let target = owned(&ty.name);
+                    if self.statics.named_type(&target).is_none() {
+                        cast_target(&target)?;
+                    }
                 }
                 self.expr(expr)
             }
@@ -277,7 +319,7 @@ impl Checker<'_> {
                 }
                 self.expr(default)
             }
-            XQExpr::TryCatch { body, catches } => {
+            XQExpr::TryCatch { body, catches, finally } => {
                 self.expr(body)?;
                 for (_, handler) in catches {
                     self.scoped(|c| {
@@ -286,8 +328,17 @@ impl Checker<'_> {
                                 OwnedName::new(super::eval::ERR_NS, n)
                             }),
                         );
+                        if !c.statics.is_xpath31() {
+                            c.scope.push(OwnedName::new(
+                                super::eval::ERR_NS,
+                                "map",
+                            ));
+                        }
                         c.expr(handler)
                     })?;
+                }
+                if let Some(finally) = finally {
+                    self.expr(finally)?;
                 }
                 Ok(())
             }
@@ -331,6 +382,20 @@ impl Checker<'_> {
                 self.scope.push(var.clone());
                 self.scope.extend(at.clone());
             }
+            FlworClause::ForMember { var, ty, at, expr } => {
+                self.ty(ty.as_ref())?;
+                self.expr(expr)?;
+                self.scope.push(var.clone());
+                self.scope.extend(at.clone());
+            }
+            FlworClause::ForMap { key, key_ty, value, value_ty, at, expr } => {
+                self.ty(key_ty.as_ref())?;
+                self.ty(value_ty.as_ref())?;
+                self.expr(expr)?;
+                self.scope.extend(key.clone());
+                self.scope.extend(value.clone());
+                self.scope.extend(at.clone());
+            }
             FlworClause::Let { var, ty, expr } => {
                 self.ty(ty.as_ref())?;
                 self.expr(expr)?;
@@ -347,7 +412,13 @@ impl Checker<'_> {
                 }
                 self.scope.push(w.var.clone());
             }
-            FlworClause::Where(e) => self.expr(e)?,
+            FlworClause::Where(e) | FlworClause::While(e) => self.expr(e)?,
+            FlworClause::Trace { value, label } => {
+                self.expr(value)?;
+                if let Some(label) = label {
+                    self.expr(label)?;
+                }
+            }
             FlworClause::Count(var) => self.scope.push(var.clone()),
             FlworClause::GroupBy(keys) => {
                 for key in keys {

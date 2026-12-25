@@ -180,7 +180,7 @@ fn scope() -> StaticContext {
 pub(super) use self::dates::zone;
 
 /// Whether the name is that of a built-in function, of any arity.
-pub(super) fn is_known(uri: &str, local: &str) -> bool {
+pub(crate) fn is_known(uri: &str, local: &str) -> bool {
     row(uri, local).is_some()
 }
 

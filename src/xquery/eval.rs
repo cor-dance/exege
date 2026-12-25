@@ -23,7 +23,7 @@ use exi::OwnedName;
 use super::ast::*;
 use super::flwor;
 use super::parser::error;
-use crate::xdm::{Atomic, Sequence};
+use crate::xdm::{Atomic, Sequence, XdmMap};
 use crate::xpath::eval::build::{self, Host, joined, optional_atomic};
 use crate::xpath::eval::{
     Collated, equal_values, eval_expr, function_conversion,
@@ -95,17 +95,29 @@ pub(crate) fn eval<'g>(
         XQExpr::Switch { operand, cases, default } => {
             let value = optional_atomic(&eval_expr(operand, ctx, host)?, ctx)?;
             let collated = Collated::new(None, ctx)?;
+            let xpath31 = ctx.static_context().is_xpath31();
+            let eq = |a: &Atomic, b: &Atomic| match collated.compare(a, b) {
+                Some(order) => order.is_eq(),
+                None => equal_values(a, b),
+            };
             for (options, body) in cases {
                 for option in options {
                     let option = eval_expr(option, ctx, host)?;
-                    let option = optional_atomic(&option, ctx)?;
-                    let same = match (&value, &option) {
-                        (None, None) => true,
-                        (Some(a), Some(b)) => match collated.compare(a, b) {
-                            Some(order) => order.is_eq(),
-                            None => equal_values(a, b),
-                        },
-                        _ => false,
+                    let same = if xpath31 {
+                        let option = optional_atomic(&option, ctx)?;
+                        match (&value, &option) {
+                            (None, None) => true,
+                            (Some(a), Some(b)) => eq(a, b),
+                            _ => false,
+                        }
+                    } else {
+                        let atoms = ctx
+                            .docs()
+                            .atomize_sequence(&option, ctx.atomization())?;
+                        match &value {
+                            None => atoms.is_empty(),
+                            Some(a) => atoms.iter().any(|b| eq(a, b)),
+                        }
                     };
                     if same {
                         return eval_expr(body, ctx, host);
@@ -114,8 +126,8 @@ pub(crate) fn eval<'g>(
             }
             eval_expr(default, ctx, host)
         }
-        XQExpr::TryCatch { body, catches } => {
-            try_catch(body, catches, ctx, host)
+        XQExpr::TryCatch { body, catches, finally } => {
+            try_catch(body, catches, finally.as_ref(), ctx, host)
         }
         XQExpr::StringConstructor(p) => {
             Ok(Sequence::from(Atomic::string(&parts(p, ctx, host)?)))
@@ -173,29 +185,68 @@ fn catches_name(test: &NameTest, name: &OwnedName) -> bool {
 fn try_catch<'g>(
     body: &Expr,
     catches: &[(alloc::vec::Vec<NameTest>, Expr)],
+    finally: Option<&Expr>,
     ctx: &DynamicContext<'_, 'g>,
     host: Host<'_, 'g>,
 ) -> Result<Sequence> {
-    let e = match eval_expr(body, ctx, host) {
-        Err(e) if e.code() != ErrorCode::LimitExceeded => e,
-        other => return other,
+    let result = match eval_expr(body, ctx, host) {
+        Err(e) if e.code() != ErrorCode::LimitExceeded => {
+            let name = e.qname();
+            match catches.iter().find(|(tests, _)| {
+                tests.iter().any(|t| catches_name(t, &name))
+            }) {
+                Some((_, handler)) => {
+                    let mut inner = ctx.clone();
+                    let err_val = ctx.take_error_value();
+                    for var in CATCH_VARS {
+                        let value = match var {
+                            "code" => {
+                                Sequence::from(Atomic::QName(name.clone()))
+                            }
+                            "description" => {
+                                Sequence::from(Atomic::string(e.detail()))
+                            }
+                            "value" => err_val.clone(),
+                            _ => Sequence::empty(),
+                        };
+                        inner.bind_var(OwnedName::new(ERR_NS, var), value);
+                    }
+                    if !ctx.static_context().is_xpath31() {
+                        let mut map = XdmMap::new();
+                        for var in CATCH_VARS {
+                            let v = match var {
+                                "code" => {
+                                    Sequence::from(Atomic::QName(name.clone()))
+                                }
+                                "description" => {
+                                    Sequence::from(Atomic::string(e.detail()))
+                                }
+                                "value" => err_val.clone(),
+                                _ => Sequence::empty(),
+                            };
+                            map.insert(Atomic::string(var), v);
+                        }
+                        inner.bind_var(
+                            OwnedName::new(ERR_NS, "map"),
+                            Sequence::from(crate::xdm::Item::from(map)),
+                        );
+                    }
+                    eval_expr(handler, &inner, host)
+                }
+                None => Err(e),
+            }
+        }
+        other => other,
     };
-    let name = e.qname();
-    let Some((_, handler)) = catches
-        .iter()
-        .find(|(tests, _)| tests.iter().any(|t| catches_name(t, &name)))
-    else {
-        return Err(e);
-    };
-    let mut inner = ctx.clone();
-    for var in CATCH_VARS {
-        let value = match var {
-            "code" => Sequence::from(Atomic::QName(name.clone())),
-            "description" => Sequence::from(Atomic::string(e.detail())),
-            "value" => ctx.take_error_value(),
-            _ => Sequence::empty(),
-        };
-        inner.bind_var(OwnedName::new(ERR_NS, var), value);
+    if matches!(&result, Err(e) if e.code() == ErrorCode::LimitExceeded) {
+        return result;
     }
-    eval_expr(handler, &inner, host)
+    if let Some(finally) = finally {
+        let saved = result.is_err().then(|| ctx.take_error_value());
+        eval_expr(finally, ctx, host)?;
+        if let Some(saved) = saved {
+            ctx.set_error_value(saved);
+        }
+    }
+    result
 }

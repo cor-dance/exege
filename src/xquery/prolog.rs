@@ -38,7 +38,7 @@ const OUTPUT_NS: &str = "http://www.w3.org/2010/xslt-xquery-serialization";
 const XSI_NS: &str = "http://www.w3.org/2001/XMLSchema-instance";
 
 /// The words that follow `declare`.
-const DECLARATIONS: [&str; 13] = [
+const DECLARATIONS: [&str; 15] = [
     "base-uri",
     "boundary-space",
     "construction",
@@ -50,7 +50,9 @@ const DECLARATIONS: [&str; 13] = [
     "namespace",
     "option",
     "ordering",
+    "record",
     "revalidation",
+    "type",
     "variable",
 ];
 
@@ -68,8 +70,23 @@ pub(super) fn reserved(uri: &str) -> bool {
         )
 }
 
-/// A function's parameters, with the types they declare.
-pub(crate) type Params = Vec<(OwnedName, Option<SequenceType>)>;
+/// A declared parameter of an XQuery function.
+#[derive(Debug)]
+pub(crate) struct Param {
+    pub(crate) name: OwnedName,
+    pub(crate) ty: Option<SequenceType>,
+    pub(crate) default: Option<Expr>,
+}
+
+/// A function's parameters, with the types and defaults they declare.
+pub(crate) type Params = Vec<Param>;
+
+/// A synthetic constructor for a `declare type` or `declare record`.
+#[derive(Clone, Debug)]
+pub(crate) enum Ctor {
+    Record(OwnedName),
+    Type(crate::xpath::ItemType),
+}
 
 /// A `declare function` declaration.
 #[derive(Debug)]
@@ -79,8 +96,22 @@ pub(crate) struct Function {
     pub(crate) ret: Option<SequenceType>,
     /// `None` for an external function.
     pub(crate) body: Option<Expr>,
+    pub(crate) ctor: Option<Ctor>,
     pub(crate) private: bool,
     pub(crate) statics: alloc::sync::Arc<StaticContext>,
+}
+
+impl Function {
+    pub(crate) fn min_arity(&self) -> usize {
+        self.params
+            .iter()
+            .rposition(|p| p.default.is_none())
+            .map_or(0, |i| i + 1)
+    }
+
+    pub(crate) fn max_arity(&self) -> usize {
+        self.params.len()
+    }
 }
 
 /// A `declare variable` declaration.
@@ -94,10 +125,11 @@ pub(crate) struct Variable {
     pub(crate) statics: alloc::sync::Arc<StaticContext>,
 }
 
-/// A `declare context item` declaration.
+/// A `declare context item` or `declare context value` declaration.
 #[derive(Debug)]
 pub(crate) struct ContextItem {
     pub(crate) ty: Option<SequenceType>,
+    pub(crate) sequence: bool,
     pub(crate) external: bool,
     pub(crate) value: Option<Expr>,
     pub(crate) statics: alloc::sync::Arc<StaticContext>,
@@ -109,6 +141,35 @@ pub(crate) struct Import {
     pub(crate) hints: Vec<Box<str>>,
 }
 
+/// A `declare type` declaration (XQuery 4.0 §5.17).
+#[derive(Debug)]
+pub(crate) struct TypeDecl {
+    pub(crate) name: OwnedName,
+    pub(crate) ty: crate::xpath::ItemType,
+    pub(crate) private: bool,
+    pub(crate) statics: alloc::sync::Arc<StaticContext>,
+}
+
+/// One field of a `declare record` declaration.
+#[derive(Clone, Debug)]
+pub(crate) struct RecordFieldDecl {
+    pub(crate) name: Box<str>,
+    pub(crate) ty: SequenceType,
+    pub(crate) default: Option<Expr>,
+    pub(crate) fixed: bool,
+}
+
+/// A `declare record` declaration (XQuery 4.0 §5.18).
+#[derive(Debug)]
+pub(crate) struct RecordDecl {
+    pub(crate) name: OwnedName,
+    pub(crate) base: Option<OwnedName>,
+    pub(crate) fields: Vec<RecordFieldDecl>,
+    pub(crate) checks: Vec<Expr>,
+    pub(crate) private: bool,
+    pub(crate) statics: alloc::sync::Arc<StaticContext>,
+}
+
 /// A parsed module.
 pub(crate) struct Module {
     /// The target namespace of a library module.
@@ -116,6 +177,8 @@ pub(crate) struct Module {
     pub(crate) statics: alloc::sync::Arc<StaticContext>,
     pub(crate) functions: Vec<Function>,
     pub(crate) variables: Vec<Variable>,
+    pub(crate) types: Vec<TypeDecl>,
+    pub(crate) records: Vec<RecordDecl>,
     pub(crate) context_item: Option<ContextItem>,
     pub(crate) imports: Vec<Import>,
     pub(crate) output: Output,
@@ -160,9 +223,17 @@ pub(crate) fn parse(source: &str, statics: &StaticContext) -> Result<Module> {
             sc.bind_namespace(p, uri);
         }
     }
+    if !sc.is_xpath31() {
+        for (p, uri) in [("output", OUTPUT_NS), ("err", super::eval::ERR_NS)] {
+            if sc.namespace_uri(p).is_none() {
+                sc.bind_namespace(p, uri);
+            }
+        }
+    }
     let sc = alloc::sync::Arc::new(sc);
     let mut lex = Lexer::new(source);
     lex.xquery = true;
+    lex.xpath31 = statics.is_xpath31();
     let mut p = Parser {
         lex,
         tokens: Vec::new(),
@@ -186,6 +257,8 @@ pub(crate) fn parse(source: &str, statics: &StaticContext) -> Result<Module> {
         statics: sc,
         functions: Vec::new(),
         variables: Vec::new(),
+        types: Vec::new(),
+        records: Vec::new(),
         context_item: None,
         imports: Vec::new(),
         output: Output::default(),
@@ -418,6 +491,12 @@ impl Parser<'_> {
             };
             let private = named("private") > 0;
             let twice = named("private") + named("public") > 1;
+            if named("fixed") > 0 {
+                return Err(error(
+                    ErrorCode::Xqst0045,
+                    "%fixed is only allowed on record fields",
+                ));
+            }
             if self.eat_kw("function") {
                 if twice {
                     return Err(error(
@@ -426,6 +505,22 @@ impl Parser<'_> {
                     ));
                 }
                 self.function(m, private)?;
+            } else if !self.state().sc.is_xpath31() && self.eat_kw("type") {
+                if twice {
+                    return Err(error(
+                        ErrorCode::Xqst0106,
+                        "conflicting annotations",
+                    ));
+                }
+                self.type_decl(m, private)?;
+            } else if !self.state().sc.is_xpath31() && self.eat_kw("record") {
+                if twice {
+                    return Err(error(
+                        ErrorCode::Xqst0106,
+                        "conflicting annotations",
+                    ));
+                }
+                self.record_decl(m, private)?;
             } else {
                 self.expect_kw("variable")?;
                 if twice {
@@ -442,10 +537,21 @@ impl Parser<'_> {
         match kw.as_ref() {
             "function" => self.function(m, false)?,
             "variable" => self.variable(m, false)?,
+            "type" if !self.state().sc.is_xpath31() => {
+                self.type_decl(m, false)?
+            }
+            "record" if !self.state().sc.is_xpath31() => {
+                self.record_decl(m, false)?
+            }
             "option" => self.option(m, seen)?,
             "context" => {
-                self.expect_kw("item")?;
-                self.context_item(m)?;
+                let sequence = if self.state().sc.is_xpath31() {
+                    self.expect_kw("item")?;
+                    false
+                } else {
+                    self.either("value", "item")?
+                };
+                self.context_item(m, sequence)?;
             }
             _ => {
                 self.setter(&kw, seen)?;
@@ -645,15 +751,22 @@ impl Parser<'_> {
         self.expect(&TokenKind::LParen, "'('")?;
         let mut params: Params = Vec::new();
         while self.peek_kind() == Some(&TokenKind::Dollar) {
-            let param = self.dollar_name()?;
+            let name = self.dollar_name()?;
             let ty = self.declared_type()?;
-            if params.iter().any(|(n, _)| n == &param) {
+            let default = if !self.state().sc.is_xpath31()
+                && self.eat(&TokenKind::ColonEq)
+            {
+                Some(self.parse_expr_single()?)
+            } else {
+                None
+            };
+            if params.iter().any(|p| p.name == name) {
                 return Err(error(
                     ErrorCode::Xqst0039,
                     "duplicate function parameter",
                 ));
             }
-            params.push((param, ty));
+            params.push(Param { name, ty, default });
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
@@ -668,7 +781,7 @@ impl Parser<'_> {
         } else {
             Some(self.enclosed()?.unwrap_or(Expr::Sequence(Vec::new())))
         };
-        if name.as_name().uri().is_empty() {
+        if self.state().sc.is_xpath31() && name.as_name().uri().is_empty() {
             return Err(error(
                 ErrorCode::Xqst0060,
                 "a function needs a namespace",
@@ -681,6 +794,7 @@ impl Parser<'_> {
             params,
             ret,
             body,
+            ctor: None,
             private,
             statics,
         });
@@ -721,13 +835,109 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn context_item(&mut self, m: &mut Module) -> Result<()> {
+    fn type_decl(&mut self, m: &mut Module, private: bool) -> Result<()> {
+        let q = self.parse_qname()?;
+        let name = owned(&self.state().resolve(q, NameUse::Element)?);
+        self.check_name(m, &name)?;
+        self.expect_kw("as")?;
+        let ty = self.parse_item_type()?;
+        let statics = self.state().sc.clone();
+        m.types.push(TypeDecl { name, ty, private, statics });
+        Ok(())
+    }
+
+    fn record_decl(&mut self, m: &mut Module, private: bool) -> Result<()> {
+        let q = self.parse_qname()?;
+        let name = owned(&self.state().resolve(q, NameUse::Element)?);
+        self.check_name(m, &name)?;
+        let base = if self.eat_kw("extends") {
+            let bq = self.parse_qname()?;
+            Some(owned(&self.state().resolve(bq, NameUse::Element)?))
+        } else {
+            None
+        };
+        self.expect(&TokenKind::LParen, "'('")?;
+        let mut fields: Vec<RecordFieldDecl> = Vec::new();
+        if self.peek_kind() != Some(&TokenKind::RParen) {
+            loop {
+                let mut fixed = false;
+                if self.peek_kind() == Some(&TokenKind::Percent) {
+                    let anns = self.parse_annotations()?;
+                    for a in &anns {
+                        if a.as_name().is(ANNOTATIONS, "fixed") {
+                            fixed = true;
+                        } else if a.as_name().is(ANNOTATIONS, "public")
+                            || a.as_name().is(ANNOTATIONS, "private")
+                        {
+                            return Err(error(
+                                ErrorCode::Xqst0045,
+                                "annotation not allowed on record field",
+                            ));
+                        }
+                    }
+                }
+                let fname = self.ncname()?;
+                if fields.iter().any(|f| f.name == fname) {
+                    return Err(error(
+                        ErrorCode::Xpst0021,
+                        "duplicate record field name",
+                    ));
+                }
+                let ty =
+                    self.declared_type()?.unwrap_or(SequenceType::Items {
+                        item: crate::xpath::ItemType::AnyItem,
+                        occurrence: crate::xpath::Occurrence::ZeroOrMore,
+                    });
+                let default = if self.eat(&TokenKind::ColonEq) {
+                    Some(self.parse_expr_single()?)
+                } else {
+                    None
+                };
+                if fixed && default.is_none() {
+                    return Err(error(
+                        ErrorCode::Xpst0003,
+                        "a %fixed field requires a default value",
+                    ));
+                }
+                fields.push(RecordFieldDecl {
+                    name: fname,
+                    ty,
+                    default,
+                    fixed,
+                });
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(&TokenKind::RParen, "')'")?;
+        let mut checks = Vec::new();
+        if self.eat_kw("where") {
+            checks.push(self.parse_expr_single()?);
+        }
+        let statics = self.state().sc.clone();
+        m.records.push(RecordDecl {
+            name,
+            base,
+            fields,
+            checks,
+            private,
+            statics,
+        });
+        Ok(())
+    }
+
+    fn context_item(&mut self, m: &mut Module, sequence: bool) -> Result<()> {
         let ty = if self.eat_kw("as") {
-            let item = self.parse_item_type()?;
-            Some(SequenceType::Items {
-                item,
-                occurrence: crate::xpath::Occurrence::One,
-            })
+            if sequence {
+                Some(self.parse_sequence_type()?)
+            } else {
+                let item = self.parse_item_type()?;
+                Some(SequenceType::Items {
+                    item,
+                    occurrence: crate::xpath::Occurrence::One,
+                })
+            }
         } else {
             None
         };
@@ -745,7 +955,8 @@ impl Parser<'_> {
             ));
         }
         let statics = self.state().sc.clone();
-        m.context_item = Some(ContextItem { ty, external, value, statics });
+        m.context_item =
+            Some(ContextItem { ty, sequence, external, value, statics });
         Ok(())
     }
 }

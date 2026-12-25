@@ -21,23 +21,480 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::rc::{Rc, Weak};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use exi::OwnedName;
 
 use super::check::Checker;
 use super::eval::check_type;
 use super::parser::error;
-use super::prolog::{self, ContextItem, Function, Module, Variable};
+use super::prolog::{
+    self, ContextItem, Ctor, Function, Module, Param, RecordFieldDecl,
+    Variable,
+};
 use super::{ModuleResolver, ModuleSource};
 use crate::xdm::{Atomic, Item, Sequence, XdmFunction, XdmMap};
+use crate::xpath::ast::RecordField;
 use crate::xpath::eval::serialize::Output;
-use crate::xpath::eval::{eval_expr, function_conversion, single_atomic};
+use crate::xpath::eval::{
+    BareFunctions, NamedType, cast_to_item_type, eval_expr,
+    function_conversion, relabel_record, single_atomic,
+};
 use crate::xpath::{
-    DynamicContext, Expr, HostFunctions, SequenceType, StaticContext,
+    DynamicContext, Expr, HostFunctions, ItemType, Occurrence, QNameRef,
+    SequenceType, StaticContext,
 };
 use crate::{ErrorCode, Result};
+
+static NEXT_RECORD_ID: AtomicU64 = AtomicU64::new(1);
+
+fn braced_qname(name: &OwnedName) -> QNameRef {
+    QNameRef::Braced {
+        uri: name.as_name().uri().into(),
+        local: name.as_name().local_name().into(),
+    }
+}
+
+fn is_atomic_ctor_type(item: &ItemType) -> bool {
+    match item {
+        ItemType::Atomic(_) | ItemType::Enum(_) => true,
+        ItemType::Choice(types) => types.iter().all(is_atomic_ctor_type),
+        _ => false,
+    }
+}
+
+fn is_record_ref(name: &Key, visible_records: &[Key]) -> bool {
+    visible_records.contains(name)
+}
+
+enum VisibleEntry<'a> {
+    Type(&'a prolog::TypeDecl),
+    Record(&'a prolog::RecordDecl, u64),
+}
+
+fn resolve_alias_item(
+    ty: &ItemType,
+    sc: &StaticContext,
+    visible: &BTreeMap<Key, VisibleEntry<'_>>,
+    record_keys: &[Key],
+    visiting: &mut Vec<Key>,
+) -> Result<ItemType> {
+    Ok(match ty {
+        ItemType::Atomic(q) => {
+            let name = sc.resolve_element_name(q)?;
+            let k = key(&name);
+            if is_record_ref(&k, record_keys) {
+                return Ok(ItemType::Atomic(braced_qname(&name)));
+            }
+            if let Some(VisibleEntry::Type(td)) = visible.get(&k) {
+                if visiting.contains(&k) {
+                    return Err(error(
+                        ErrorCode::Xqst0140,
+                        "a type refers to itself",
+                    ));
+                }
+                visiting.push(k);
+                let expanded = resolve_alias_item(
+                    &td.ty,
+                    &td.statics,
+                    visible,
+                    record_keys,
+                    visiting,
+                )?;
+                visiting.pop();
+                return Ok(expanded);
+            }
+            ItemType::Atomic(braced_qname(&name))
+        }
+        ItemType::Map { key, value } => ItemType::Map {
+            key: Box::new(resolve_alias_item(
+                key,
+                sc,
+                visible,
+                record_keys,
+                visiting,
+            )?),
+            value: Box::new(resolve_alias_seq(
+                value,
+                sc,
+                visible,
+                record_keys,
+                visiting,
+            )?),
+        },
+        ItemType::Array(member) => ItemType::Array(Box::new(
+            resolve_alias_seq(member, sc, visible, record_keys, visiting)?,
+        )),
+        ItemType::Choice(types) => ItemType::Choice(
+            types
+                .iter()
+                .map(|t| {
+                    resolve_alias_item(t, sc, visible, record_keys, visiting)
+                })
+                .collect::<Result<_>>()?,
+        ),
+        ItemType::Record { fields, extensible } => ItemType::Record {
+            fields: fields
+                .iter()
+                .map(|f| {
+                    let mut f = f.clone();
+                    f.ty = resolve_alias_seq(
+                        &f.ty,
+                        sc,
+                        visible,
+                        record_keys,
+                        visiting,
+                    )?;
+                    Ok(f)
+                })
+                .collect::<Result<_>>()?,
+            extensible: *extensible,
+        },
+        ItemType::Function { params, ret } => ItemType::Function {
+            params: params
+                .iter()
+                .map(|t| {
+                    resolve_alias_seq(t, sc, visible, record_keys, visiting)
+                })
+                .collect::<Result<_>>()?,
+            ret: Box::new(resolve_alias_seq(
+                ret,
+                sc,
+                visible,
+                record_keys,
+                visiting,
+            )?),
+        },
+        ItemType::Node(crate::xpath::NodeTest::Element(Some(
+            crate::xpath::NameTest::Name(q),
+        ))) => {
+            let name = sc.resolve_element_name(q)?;
+            ItemType::Node(crate::xpath::NodeTest::Element(Some(
+                crate::xpath::NameTest::Name(braced_qname(&name)),
+            )))
+        }
+        other => other.clone(),
+    })
+}
+
+fn resolve_alias_seq(
+    ty: &SequenceType,
+    sc: &StaticContext,
+    visible: &BTreeMap<Key, VisibleEntry<'_>>,
+    record_keys: &[Key],
+    visiting: &mut Vec<Key>,
+) -> Result<SequenceType> {
+    Ok(match ty {
+        SequenceType::Items { item, occurrence } => SequenceType::Items {
+            item: resolve_alias_item(
+                item,
+                sc,
+                visible,
+                record_keys,
+                visiting,
+            )?,
+            occurrence: *occurrence,
+        },
+        SequenceType::Empty => SequenceType::Empty,
+    })
+}
+
+fn collect_record_chain(
+    rec_key: &Key,
+    visible: &BTreeMap<Key, VisibleEntry<'_>>,
+    visiting: &mut Vec<Key>,
+) -> Result<(Vec<OwnedName>, Vec<RecordFieldDecl>, Vec<Expr>)> {
+    if visiting.contains(rec_key) {
+        return Err(error(
+            ErrorCode::Xqst0140,
+            "a record type extends itself",
+        ));
+    }
+    let Some(VisibleEntry::Record(rec, _)) = visible.get(rec_key) else {
+        return Err(error(ErrorCode::Xpst0051, "unknown base record type"));
+    };
+    let mut parents = Vec::new();
+    let mut merged: Vec<RecordFieldDecl> = Vec::new();
+    let mut checks = Vec::new();
+    if let Some(base) = &rec.base {
+        let bk = key(base);
+        visiting.push(rec_key.clone());
+        let (bp, bf, bc) = collect_record_chain(&bk, visible, visiting)?;
+        visiting.pop();
+        parents.push(base.clone());
+        parents.extend(bp);
+        merged.extend(bf);
+        checks.extend(bc);
+    }
+    for f in &rec.fields {
+        if let Some(existing) = merged.iter_mut().find(|m| m.name == f.name) {
+            *existing = f.clone();
+        } else {
+            merged.push(f.clone());
+        }
+    }
+    checks.extend(rec.checks.iter().cloned());
+    Ok((parents, merged, checks))
+}
+
+fn insert_type<'a>(
+    visible: &mut BTreeMap<Key, VisibleEntry<'a>>,
+    record_keys: &mut Vec<Key>,
+    k: Key,
+    entry: VisibleEntry<'a>,
+) -> Result<()> {
+    if matches!(entry, VisibleEntry::Record(..)) {
+        record_keys.push(k.clone());
+    }
+    if visible.insert(k, entry).is_some() {
+        return Err(error(
+            ErrorCode::Xqst0146,
+            "a type or record is declared twice",
+        ));
+    }
+    Ok(())
+}
+
+type RecordCheck = (usize, Vec<RecordFieldDecl>, Vec<Expr>);
+
+fn link_types_and_ctors(modules: &mut [Module]) -> Result<Vec<RecordCheck>> {
+    // Assign unique nominal IDs to every declared record across
+    // modules.
+    let mut record_ids: Vec<Vec<u64>> = Vec::with_capacity(modules.len());
+    for m in modules.iter() {
+        let ids: Vec<u64> = m
+            .records
+            .iter()
+            .map(|_| NEXT_RECORD_ID.fetch_add(1, Ordering::Relaxed))
+            .collect();
+        record_ids.push(ids);
+    }
+
+    let mut module_types: Vec<Arc<Vec<NamedType>>> =
+        Vec::with_capacity(modules.len());
+    let mut module_ctors: Vec<Vec<Function>> =
+        Vec::with_capacity(modules.len());
+    let mut record_checks: Vec<(usize, Vec<RecordFieldDecl>, Vec<Expr>)> =
+        Vec::new();
+
+    for (mi, m) in modules.iter().enumerate() {
+        let mut visible: BTreeMap<Key, VisibleEntry<'_>> = BTreeMap::new();
+        let mut record_keys: Vec<Key> = Vec::new();
+        for td in &m.types {
+            insert_type(
+                &mut visible,
+                &mut record_keys,
+                key(&td.name),
+                VisibleEntry::Type(td),
+            )?;
+        }
+        for (ri, rd) in m.records.iter().enumerate() {
+            insert_type(
+                &mut visible,
+                &mut record_keys,
+                key(&rd.name),
+                VisibleEntry::Record(rd, record_ids[mi][ri]),
+            )?;
+        }
+        for (oi, other) in modules.iter().enumerate() {
+            if oi == mi {
+                continue;
+            }
+            for td in other.types.iter().filter(|t| !t.private) {
+                let imported = m
+                    .imports
+                    .iter()
+                    .any(|i| i.uri.as_ref() == td.name.as_name().uri());
+                if imported {
+                    insert_type(
+                        &mut visible,
+                        &mut record_keys,
+                        key(&td.name),
+                        VisibleEntry::Type(td),
+                    )?;
+                }
+            }
+            for (ri, rd) in other.records.iter().enumerate() {
+                if rd.private {
+                    continue;
+                }
+                let imported = m
+                    .imports
+                    .iter()
+                    .any(|i| i.uri.as_ref() == rd.name.as_name().uri());
+                if imported {
+                    insert_type(
+                        &mut visible,
+                        &mut record_keys,
+                        key(&rd.name),
+                        VisibleEntry::Record(rd, record_ids[oi][ri]),
+                    )?;
+                }
+            }
+        }
+
+        let mut named_types = Vec::new();
+        let mut ctors = Vec::new();
+        for (k, entry) in &visible {
+            match entry {
+                VisibleEntry::Type(td) => {
+                    let mut visiting = alloc::vec![k.clone()];
+                    let ty = resolve_alias_item(
+                        &td.ty,
+                        &td.statics,
+                        &visible,
+                        &record_keys,
+                        &mut visiting,
+                    )?;
+                    named_types.push(NamedType {
+                        name: td.name.clone(),
+                        ty,
+                        fields: Vec::new(),
+                        checks: Vec::new(),
+                        scope: Some(td.statics.clone()),
+                        labeled: false,
+                        id: 0,
+                        parents: Vec::new(),
+                    });
+                }
+                VisibleEntry::Record(rd, id) => {
+                    let mut visiting = Vec::new();
+                    let (parents, merged, checks) =
+                        collect_record_chain(k, &visible, &mut visiting)?;
+                    let mut fields = Vec::with_capacity(merged.len());
+                    let mut inits = Vec::new();
+                    for f in &merged {
+                        let mut v = Vec::new();
+                        let expanded_ty = resolve_alias_seq(
+                            &f.ty,
+                            &rd.statics,
+                            &visible,
+                            &record_keys,
+                            &mut v,
+                        )?;
+                        let optional = matches!(
+                            expanded_ty,
+                            SequenceType::Empty
+                                | SequenceType::Items {
+                                    occurrence: Occurrence::ZeroOrOne
+                                        | Occurrence::ZeroOrMore,
+                                    ..
+                                }
+                        );
+                        fields.push(RecordField {
+                            name: f.name.clone(),
+                            ty: expanded_ty,
+                            optional,
+                        });
+                        if let Some(def) = &f.default {
+                            inits.push((f.name.clone(), def.clone(), f.fixed));
+                        }
+                    }
+                    named_types.push(NamedType {
+                        name: rd.name.clone(),
+                        ty: ItemType::Record { fields, extensible: false },
+                        fields: inits,
+                        checks,
+                        scope: Some(rd.statics.clone()),
+                        labeled: true,
+                        id: *id,
+                        parents,
+                    });
+                }
+            }
+        }
+
+        let item_types = Arc::new(named_types);
+        for td in &m.types {
+            let Some(nt) = item_types
+                .iter()
+                .find(|t| t.name.as_name() == td.name.as_name())
+            else {
+                continue;
+            };
+            if is_atomic_ctor_type(&nt.ty) {
+                let mut sc = td.statics.as_ref().clone();
+                sc.set_item_types(item_types.clone());
+                ctors.push(Function {
+                    name: td.name.clone(),
+                    params: alloc::vec![Param {
+                        name: OwnedName::new("", "value"),
+                        ty: None,
+                        default: Some(Expr::ContextItem),
+                    }],
+                    ret: None,
+                    body: Some(Expr::Sequence(Vec::new())),
+                    ctor: Some(Ctor::Type(nt.ty.clone())),
+                    private: td.private,
+                    statics: Arc::new(sc),
+                });
+            }
+        }
+        for rd in &m.records {
+            let mut visiting = Vec::new();
+            let (_, merged, checks) =
+                collect_record_chain(&key(&rd.name), &visible, &mut visiting)?;
+            record_checks.push((mi, merged.clone(), checks));
+            let params: Vec<Param> = merged
+                .into_iter()
+                .filter(|f| !f.fixed)
+                .map(|f| Param {
+                    name: OwnedName::new("", &f.name),
+                    ty: Some(f.ty),
+                    default: f.default,
+                })
+                .collect();
+            let mut sc = rd.statics.as_ref().clone();
+            sc.set_item_types(item_types.clone());
+            ctors.push(Function {
+                name: rd.name.clone(),
+                params,
+                ret: None,
+                body: Some(Expr::Sequence(Vec::new())),
+                ctor: Some(Ctor::Record(rd.name.clone())),
+                private: rd.private,
+                statics: Arc::new(sc),
+            });
+        }
+        module_types.push(item_types);
+        module_ctors.push(ctors);
+    }
+
+    for (mi, m) in modules.iter_mut().enumerate() {
+        m.functions.extend(module_ctors.remove(0));
+        let types = module_types[mi].clone();
+        let mut bare: BareFunctions = Vec::new();
+        for f in &m.functions {
+            if f.name.as_name().uri().is_empty() {
+                bare.push((
+                    f.name.as_name().local_name().into(),
+                    f.min_arity()..=f.max_arity(),
+                ));
+            }
+        }
+        let bare = Arc::new(bare);
+        let apply = |sc: &mut Arc<StaticContext>| {
+            let mut copy = sc.as_ref().clone();
+            copy.set_item_types(types.clone());
+            copy.set_bare_functions(bare.clone());
+            *sc = Arc::new(copy);
+        };
+        apply(&mut m.statics);
+        for f in &mut m.functions {
+            apply(&mut f.statics);
+        }
+        for v in &mut m.variables {
+            apply(&mut v.statics);
+        }
+        if let Some(c) = &mut m.context_item {
+            apply(&mut c.statics);
+        }
+    }
+    Ok(record_checks)
+}
 
 type Key = (Box<str>, Box<str>);
 
@@ -138,16 +595,20 @@ fn link(
         next += 1;
     }
 
+    let record_checks = link_types_and_ctors(&mut modules)?;
+
     let mut functions: BTreeMap<(Key, usize), &Function> = BTreeMap::new();
     let mut variables: BTreeMap<Key, &Variable> = BTreeMap::new();
     for m in &modules {
         for f in &m.functions {
-            let key = (key(&f.name), f.params.len());
-            if functions.insert(key, f).is_some() {
-                return Err(error(
-                    ErrorCode::Xqst0034,
-                    "a function is declared twice",
-                ));
+            for arity in f.min_arity()..=f.max_arity() {
+                let key = (key(&f.name), arity);
+                if functions.insert(key, f).is_some() {
+                    return Err(error(
+                        ErrorCode::Xqst0034,
+                        "a function is declared twice",
+                    ));
+                }
             }
         }
         for v in &m.variables {
@@ -188,14 +649,34 @@ fn link(
         };
         for f in &m.functions {
             checker.ty(f.ret.as_ref())?;
-            for (_, ty) in &f.params {
-                checker.ty(ty.as_ref())?;
+            for p in &f.params {
+                checker.ty(p.ty.as_ref())?;
+                if let Some(default) = &p.default {
+                    if f.ctor.is_none() {
+                        checker.expr(default)?;
+                    }
+                }
             }
-            checker.scope = f.params.iter().map(|(n, _)| n.clone()).collect();
+            checker.scope = f.params.iter().map(|p| p.name.clone()).collect();
             if let Some(body) = &f.body {
-                checker.expr(body)?;
+                if f.ctor.is_none() {
+                    checker.expr(body)?;
+                }
             }
             checker.scope.clear();
+        }
+        for (mi, fields, checks) in &record_checks {
+            if core::ptr::eq(&modules[*mi], m) {
+                for f in fields {
+                    checker.ty(Some(&f.ty))?;
+                    if let Some(def) = &f.default {
+                        checker.expr(def)?;
+                    }
+                }
+                for c in checks {
+                    checker.expr(c)?;
+                }
+            }
         }
         for v in &m.variables {
             checker.ty(v.ty.as_ref())?;
@@ -242,8 +723,12 @@ fn link(
     for m in modules {
         program.context_items.extend(m.context_item);
         for f in m.functions {
-            let key = (key(&f.name), f.params.len());
-            program.functions.insert(key, Rc::new(f));
+            let range = f.min_arity()..=f.max_arity();
+            let f = Rc::new(f);
+            for arity in range {
+                let key = (key(&f.name), arity);
+                program.functions.insert(key, f.clone());
+            }
         }
         for v in m.variables {
             program
@@ -268,12 +753,18 @@ enum Global {
     Ready(Sequence),
 }
 
+enum ContextState {
+    Pending,
+    Running,
+    Ready(Option<Sequence>),
+}
+
 /// One evaluation of a program.
 pub(crate) struct Instance {
     program: Rc<Program>,
     globals: RefCell<Vec<Global>>,
     external: Vec<(OwnedName, Sequence)>,
-    context: RefCell<Global>,
+    context: RefCell<ContextState>,
     /// Whether the code may read what its caller may.
     trusted: bool,
     me: Weak<Instance>,
@@ -308,7 +799,7 @@ impl Instance {
             globals: RefCell::new(
                 program.variables.iter().map(|_| Global::Pending).collect(),
             ),
-            context: RefCell::new(Global::Pending),
+            context: RefCell::new(ContextState::Pending),
             program,
             external,
             me: me.clone(),
@@ -342,31 +833,36 @@ impl Instance {
         if !self.trusted {
             out = out.sandbox();
         }
-        let supplied = ctx.context_item().cloned();
+        let supplied = ctx.context_value();
         let value = self.program.context_items.iter().find(|c| {
             c.value.is_some() && (!c.external || supplied.is_none())
         });
-        *self.context.borrow_mut() = Global::Running;
+        *self.context.borrow_mut() = ContextState::Running;
         let item = match value.and_then(|c| Some((c, c.value.as_ref()?))) {
             Some((c, expr)) => {
                 let inner = out.without_focus().with_static_rc(&c.statics);
                 let v = eval_expr(expr, &inner, Some(self))?;
-                if v.len() != 1 {
+                if !c.sequence && v.len() != 1 {
                     return Err(error(
                         ErrorCode::Xpty0004,
                         "the context item is one item",
                     ));
                 }
-                v.first().cloned()
+                Some(v)
             }
             None => supplied,
         };
         for c in &self.program.context_items {
             match &item {
-                Some(item) => {
-                    let v = Sequence::one(item.clone());
+                Some(v) => {
+                    if !c.sequence && v.len() != 1 {
+                        return Err(error(
+                            ErrorCode::Xpty0004,
+                            "the context item is one item",
+                        ));
+                    }
                     if let Some(ty) = &c.ty {
-                        check_type(&v, ty, &out)?;
+                        check_type(v, ty, &out)?;
                     }
                 }
                 None if c.external => {
@@ -378,10 +874,9 @@ impl Instance {
                 None => {}
             }
         }
-        *self.context.borrow_mut() =
-            Global::Ready(item.iter().cloned().collect());
+        *self.context.borrow_mut() = ContextState::Ready(item.clone());
         Ok(match item {
-            Some(item) => out.with_context_item(item),
+            Some(v) => out.with_context_value(v),
             None => out.without_focus(),
         })
     }
@@ -418,10 +913,8 @@ impl Instance {
     ) -> Result<Sequence> {
         let mut inner = ctx.without_focus().with_static_rc(&var.statics);
         inner.clear_vars();
-        if let Global::Ready(item) = &*self.context.borrow() {
-            if let Some(item) = item.first() {
-                inner = inner.with_context_item(item.clone());
-            }
+        if let ContextState::Ready(Some(v)) = &*self.context.borrow() {
+            inner = inner.with_context_value(v.clone());
         }
         let supplied = var
             .external
@@ -451,7 +944,8 @@ impl Instance {
     fn invoke(
         &self,
         f: &Function,
-        args: &[Sequence],
+        args: &[Option<Sequence>],
+        default_focus: Option<&Option<(Sequence, usize, usize)>>,
         ctx: &DynamicContext<'_, '_>,
     ) -> Result<Sequence> {
         let Some(body) = &f.body else {
@@ -465,24 +959,101 @@ impl Instance {
         if !self.trusted {
             inner = inner.sandbox();
         }
-        for ((name, ty), arg) in f.params.iter().zip(args) {
-            let value = function_conversion(arg, ty.as_ref(), &inner)?;
-            inner.bind_var(name.clone(), value);
+        let mut default_ctx = match default_focus {
+            Some(snap) => ctx.with_focus_snapshot(snap.clone()),
+            None => ctx.clone(),
+        }
+        .with_static_rc(&f.statics);
+        default_ctx.clear_vars();
+        if !self.trusted {
+            default_ctx = default_ctx.sandbox();
+        }
+        if let Some(ctor) = &f.ctor {
+            return match ctor {
+                Ctor::Type(ty) => {
+                    let raw = match args.first().and_then(|a| a.as_ref()) {
+                        Some(v) => v.clone(),
+                        None => match &f.params[0].default {
+                            Some(expr) => {
+                                eval_expr(expr, &default_ctx, Some(self))?
+                            }
+                            None => Sequence::empty(),
+                        },
+                    };
+                    cast_to_item_type(&raw, ty, ctx)
+                }
+                Ctor::Record(rec_name) => {
+                    let mut map = XdmMap::new();
+                    for (i, p) in f.params.iter().enumerate() {
+                        let raw = match args.get(i).and_then(|a| a.as_ref()) {
+                            Some(v) => v.clone(),
+                            None => match &p.default {
+                                Some(expr) => {
+                                    eval_expr(expr, &default_ctx, Some(self))?
+                                }
+                                None => {
+                                    return Err(error(
+                                        ErrorCode::Xpty0004,
+                                        "wrong number of arguments",
+                                    ));
+                                }
+                            },
+                        };
+                        let value =
+                            function_conversion(&raw, p.ty.as_ref(), &inner)?;
+                        map.insert(
+                            Atomic::string(p.name.as_name().local_name()),
+                            value,
+                        );
+                    }
+                    let labeled =
+                        relabel_record(map, rec_name, &inner, Some(self))?;
+                    Ok(Sequence::one(labeled))
+                }
+            };
+        }
+        for (i, p) in f.params.iter().enumerate() {
+            let raw = match args.get(i).and_then(|a| a.as_ref()) {
+                Some(v) => v.clone(),
+                None => match &p.default {
+                    Some(expr) => eval_expr(expr, &default_ctx, Some(self))?,
+                    None => {
+                        return Err(error(
+                            ErrorCode::Xpty0004,
+                            "wrong number of arguments",
+                        ));
+                    }
+                },
+            };
+            let value = function_conversion(&raw, p.ty.as_ref(), &inner)?;
+            inner.bind_var(p.name.clone(), value);
         }
         let result = eval_expr(body, &inner, Some(self))?;
         function_conversion(&result, f.ret.as_ref(), &inner)
     }
 
-    fn item(&self, f: &Rc<Function>) -> Item {
+    fn item_arity(
+        &self,
+        f: &Rc<Function>,
+        arity: usize,
+        focus: Option<(Sequence, usize, usize)>,
+    ) -> Item {
         let declared = DeclaredFunction {
             instance: self.me.upgrade().expect("a running query"),
             function: f.clone(),
+            arity,
+            focus,
         };
-        Item::Function(XdmFunction::new(
-            Some(f.name.clone()),
-            f.params.len(),
-            declared,
-        ))
+        Item::Function(XdmFunction::new(Some(f.name.clone()), arity, declared))
+    }
+
+    fn find_for_kw(&self, name: &OwnedName) -> Option<&Rc<Function>> {
+        let k = key(name);
+        self.program
+            .functions
+            .iter()
+            .find(|((n, _), _)| n == &k)
+            .map(|(_, f)| f)
     }
 }
 
@@ -494,7 +1065,11 @@ impl<'g> HostFunctions<'g> for Instance {
         ctx: &DynamicContext<'_, 'g>,
     ) -> Option<Result<Sequence>> {
         let f = self.program.functions.get(&(key(name), args.len()))?;
-        Some(ctx.enter_call().and_then(|ctx| self.invoke(f, args, &ctx)))
+        let opts: Vec<Option<Sequence>> =
+            args.iter().cloned().map(Some).collect();
+        Some(
+            ctx.enter_call().and_then(|ctx| self.invoke(f, &opts, None, &ctx)),
+        )
     }
 
     fn variable(
@@ -516,7 +1091,50 @@ impl<'g> HostFunctions<'g> for Instance {
 
     fn function(&self, name: &OwnedName, arity: usize) -> Option<Item> {
         let f = self.program.functions.get(&(key(name), arity))?;
-        Some(self.item(f))
+        Some(self.item_arity(f, arity, None))
+    }
+
+    fn function_in(
+        &self,
+        name: &OwnedName,
+        arity: usize,
+        ctx: &DynamicContext<'_, 'g>,
+    ) -> Option<Item> {
+        let f = self.program.functions.get(&(key(name), arity))?;
+        Some(self.item_arity(f, arity, ctx.focus_snapshot()))
+    }
+
+    fn parameter_info(
+        &self,
+        name: &OwnedName,
+        arg_count: usize,
+        _sc: &StaticContext,
+    ) -> Option<Vec<(OwnedName, bool)>> {
+        let f = self
+            .program
+            .functions
+            .get(&(key(name), arg_count))
+            .or_else(|| self.find_for_kw(name))?;
+        Some(
+            f.params
+                .iter()
+                .map(|p| (p.name.clone(), p.default.is_some()))
+                .collect(),
+        )
+    }
+
+    fn call_with_defaults(
+        &self,
+        name: &OwnedName,
+        args: &[Option<Sequence>],
+        ctx: &DynamicContext<'_, 'g>,
+    ) -> Option<Result<Sequence>> {
+        let f = self
+            .program
+            .functions
+            .get(&(key(name), args.len()))
+            .or_else(|| self.find_for_kw(name))?;
+        Some(ctx.enter_call().and_then(|ctx| self.invoke(f, args, None, &ctx)))
     }
 }
 
@@ -524,6 +1142,8 @@ impl<'g> HostFunctions<'g> for Instance {
 pub(crate) struct DeclaredFunction {
     instance: Rc<Instance>,
     function: Rc<Function>,
+    arity: usize,
+    focus: Option<(Sequence, usize, usize)>,
 }
 
 impl DeclaredFunction {
@@ -532,19 +1152,29 @@ impl DeclaredFunction {
         args: &[Sequence],
         ctx: &DynamicContext<'_, '_>,
     ) -> Result<Sequence> {
-        if args.len() != self.function.params.len() {
+        if args.len() != self.arity {
             return Err(error(
                 ErrorCode::Xpty0004,
                 "wrong number of arguments",
             ));
         }
-        self.instance.invoke(&self.function, args, ctx)
+        let opts: Vec<Option<Sequence>> =
+            args.iter().cloned().map(Some).collect();
+        self.instance.invoke(&self.function, &opts, Some(&self.focus), ctx)
     }
 
     pub(crate) fn signature(
         &self,
     ) -> (&prolog::Params, Option<&SequenceType>) {
         (&self.function.params, self.function.ret.as_ref())
+    }
+
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.instance, &other.instance)
+            && Rc::ptr_eq(&self.function, &other.function)
+            && self.arity == other.arity
+            && (self.arity == self.function.params.len()
+                || self.focus == other.focus)
     }
 }
 
@@ -681,9 +1311,13 @@ pub(crate) fn load_module(
     }
     let program = Rc::new(program);
     let instance = Instance::with_trust(program.clone(), external, trusted);
-    let start = match option("context-item").and_then(Sequence::first) {
-        Some(item) => ctx.clone().with_context_item(item.clone()),
-        None => ctx.without_focus(),
+    let start = match (
+        option("context-value").filter(|_| !xpath31),
+        option("context-item").and_then(Sequence::first),
+    ) {
+        (Some(v), _) => ctx.clone().with_context_value(v.clone()),
+        (_, Some(item)) => ctx.clone().with_context_item(item.clone()),
+        _ => ctx.without_focus(),
     };
     let typed = |e: crate::Error| match e.code() {
         ErrorCode::Xpty0004 => {
@@ -702,7 +1336,7 @@ pub(crate) fn load_module(
         variables.insert(Atomic::QName(v.name.clone()), value);
     }
     let mut functions = XdmMap::new();
-    for f in program.functions.values() {
+    for ((_, arity), f) in &program.functions {
         if f.private || f.name.as_name().uri() != uri {
             continue;
         }
@@ -714,8 +1348,8 @@ pub(crate) fn load_module(
             .cloned()
             .unwrap_or_default();
         arities.insert(
-            Atomic::integer(f.params.len() as i64),
-            Sequence::one(instance.item(f)),
+            Atomic::integer(*arity as i64),
+            Sequence::one(instance.item_arity(f, *arity, None)),
         );
         functions.insert(name, Sequence::one(Item::from(arities)));
     }

@@ -27,13 +27,19 @@ use super::ast::*;
 use super::eval::check_type;
 use super::parser::error;
 use crate::xdm::{Atomic, Item, Sequence};
+use core::ops::ControlFlow;
+
 use crate::xpath::eval::build::{Host, optional_atomic};
-use crate::xpath::eval::{Collated, compare_atomic, equal_values, eval_expr};
+use crate::xpath::eval::{
+    Collated, compare_atomic, equal_values, eval_expr, jvalues,
+};
 use crate::xpath::{DynamicContext, Expr};
 use crate::{ErrorCode, Result};
 
+type Flow = ControlFlow<()>;
+
 type Emit<'a, 'd, 'g> =
-    &'a mut dyn FnMut(&DynamicContext<'d, 'g>) -> Result<()>;
+    &'a mut dyn FnMut(&DynamicContext<'d, 'g>) -> Result<Flow>;
 
 pub(super) fn eval<'g>(
     clauses: &[FlworClause],
@@ -42,10 +48,10 @@ pub(super) fn eval<'g>(
     host: Host<'_, 'g>,
 ) -> Result<Sequence> {
     let mut out = Sequence::empty();
-    tuples(clauses, ctx, host, &mut |tuple| {
+    let _ = tuples(clauses, ctx, host, &mut |tuple| {
         let value = eval_expr(ret, tuple, host)?;
         out = core::mem::take(&mut out).concat(value);
-        Ok(())
+        Ok(Flow::Continue(()))
     })?;
     Ok(out)
 }
@@ -56,7 +62,7 @@ fn tuples<'d, 'g>(
     ctx: &DynamicContext<'d, 'g>,
     host: Host<'_, 'g>,
     emit: Emit<'_, 'd, 'g>,
-) -> Result<()> {
+) -> Result<Flow> {
     let blocking = |c: &FlworClause| {
         matches!(c, FlworClause::GroupBy(_) | FlworClause::OrderBy(_))
     };
@@ -65,9 +71,9 @@ fn tuples<'d, 'g>(
         return stream(clauses, &counts, ctx, host, emit);
     };
     let mut all = Vec::new();
-    tuples(&clauses[..k], ctx, host, &mut |tuple| {
+    let _ = tuples(&clauses[..k], ctx, host, &mut |tuple| {
         all.push(tuple.clone());
-        Ok(())
+        Ok(Flow::Continue(()))
     })?;
     let all = match &clauses[k] {
         FlworClause::GroupBy(keys) => {
@@ -79,9 +85,11 @@ fn tuples<'d, 'g>(
     let rest = &clauses[k + 1..];
     let counts: Vec<_> = rest.iter().map(|_| Cell::new(0)).collect();
     for tuple in all {
-        stream(rest, &counts, &tuple, host, emit)?;
+        if stream(rest, &counts, &tuple, host, emit)?.is_break() {
+            return Ok(Flow::Break(()));
+        }
     }
-    Ok(())
+    Ok(Flow::Continue(()))
 }
 
 fn typed(
@@ -105,7 +113,7 @@ fn stream<'d, 'g>(
     ctx: &DynamicContext<'d, 'g>,
     host: Host<'_, 'g>,
     emit: Emit<'_, 'd, 'g>,
-) -> Result<()> {
+) -> Result<Flow> {
     let Some((clause, rest)) = clauses.split_first() else {
         return emit(ctx);
     };
@@ -126,9 +134,71 @@ fn stream<'d, 'g>(
                 return bind(Sequence::empty(), 0);
             }
             for (i, item) in seq.into_iter().enumerate() {
-                bind(Sequence::one(item), i + 1)?;
+                if bind(Sequence::one(item), i + 1)?.is_break() {
+                    return Ok(Flow::Break(()));
+                }
             }
-            Ok(())
+            Ok(Flow::Continue(()))
+        }
+        FlworClause::ForMember { var, ty, at, expr } => {
+            let seq = eval_expr(expr, ctx, host)?;
+            let mut pos = 0;
+            for item in seq.iter().flat_map(jvalues) {
+                let Item::Array(arr) = item else {
+                    return Err(error(
+                        ErrorCode::Xpty0004,
+                        "for member expects arrays",
+                    ));
+                };
+                for member in arr.members() {
+                    pos += 1;
+                    let mut tuple = ctx.clone();
+                    let value = typed(member.clone(), ty.as_ref(), ctx)?;
+                    tuple.bind_var(var.clone(), value);
+                    if let Some(at) = at {
+                        tuple.bind_var(at.clone(), integer(pos));
+                    }
+                    if stream(rest, left, &tuple, host, emit)?.is_break() {
+                        return Ok(Flow::Break(()));
+                    }
+                }
+            }
+            Ok(Flow::Continue(()))
+        }
+        FlworClause::ForMap { key, key_ty, value, value_ty, at, expr } => {
+            let seq = eval_expr(expr, ctx, host)?;
+            let mut pos = 0;
+            for item in seq.iter().flat_map(jvalues) {
+                let Item::Map(map) = item else {
+                    return Err(error(
+                        ErrorCode::Xpty0004,
+                        "for key/value expects maps",
+                    ));
+                };
+                for (k, v) in map.entries() {
+                    pos += 1;
+                    let mut tuple = ctx.clone();
+                    if let Some(key) = key {
+                        let kv = typed(
+                            Sequence::from(k.clone()),
+                            key_ty.as_ref(),
+                            ctx,
+                        )?;
+                        tuple.bind_var(key.clone(), kv);
+                    }
+                    if let Some(value) = value {
+                        let vv = typed(v.clone(), value_ty.as_ref(), ctx)?;
+                        tuple.bind_var(value.clone(), vv);
+                    }
+                    if let Some(at) = at {
+                        tuple.bind_var(at.clone(), integer(pos));
+                    }
+                    if stream(rest, left, &tuple, host, emit)?.is_break() {
+                        return Ok(Flow::Break(()));
+                    }
+                }
+            }
+            Ok(Flow::Continue(()))
         }
         FlworClause::Let { var, ty, expr } => {
             let value = typed(eval_expr(expr, ctx, host)?, ty.as_ref(), ctx)?;
@@ -140,7 +210,20 @@ fn stream<'d, 'g>(
             if eval_expr(cond, ctx, host)?.effective_boolean_value()? {
                 return stream(rest, left, ctx, host, emit);
             }
-            Ok(())
+            Ok(Flow::Continue(()))
+        }
+        FlworClause::While(cond) => {
+            if eval_expr(cond, ctx, host)?.effective_boolean_value()? {
+                return stream(rest, left, ctx, host, emit);
+            }
+            Ok(Flow::Break(()))
+        }
+        FlworClause::Trace { value, label } => {
+            let _ = eval_expr(value, ctx, host)?;
+            if let Some(label) = label {
+                let _ = eval_expr(label, ctx, host)?;
+            }
+            stream(rest, left, ctx, host, emit)
         }
         FlworClause::Count(var) => {
             counts[0].set(counts[0].get() + 1);
@@ -189,7 +272,7 @@ fn window<'d, 'g>(
     ctx: &DynamicContext<'d, 'g>,
     host: Host<'_, 'g>,
     emit: Emit<'_, 'd, 'g>,
-) -> Result<()> {
+) -> Result<Flow> {
     let items: Vec<Item> =
         eval_expr(&w.expr, ctx, host)?.into_iter().collect();
     let mut i = 0;
@@ -229,11 +312,13 @@ fn window<'d, 'g>(
             let value = items[i..end].iter().cloned().collect();
             let value = typed(value, w.ty.as_ref(), ctx)?;
             tuple.bind_var(w.var.clone(), value);
-            emit(&tuple)?;
+            if emit(&tuple)?.is_break() {
+                return Ok(Flow::Break(()));
+            }
         }
         i = if w.sliding { i + 1 } else { end };
     }
-    Ok(())
+    Ok(Flow::Continue(()))
 }
 
 /// The variables `clauses` bind.
@@ -241,8 +326,14 @@ fn bound(clauses: &[FlworClause]) -> Vec<&OwnedName> {
     let mut names = Vec::new();
     for clause in clauses {
         match clause {
-            FlworClause::For { var, at, .. } => {
+            FlworClause::For { var, at, .. }
+            | FlworClause::ForMember { var, at, .. } => {
                 names.push(var);
+                names.extend(at);
+            }
+            FlworClause::ForMap { key, value, at, .. } => {
+                names.extend(key);
+                names.extend(value);
                 names.extend(at);
             }
             FlworClause::Let { var, .. } | FlworClause::Count(var) => {
@@ -259,7 +350,10 @@ fn bound(clauses: &[FlworClause]) -> Vec<&OwnedName> {
             FlworClause::GroupBy(keys) => {
                 names.extend(keys.iter().map(|k| &k.var));
             }
-            FlworClause::Where(_) | FlworClause::OrderBy(_) => {}
+            FlworClause::Where(_)
+            | FlworClause::While(_)
+            | FlworClause::Trace { .. }
+            | FlworClause::OrderBy(_) => {}
         }
     }
     names

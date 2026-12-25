@@ -250,6 +250,36 @@ pub trait HostFunctions<'g> {
         None
     }
 
+    #[doc(hidden)]
+    fn function_in(
+        &self,
+        name: &OwnedName,
+        arity: usize,
+        _ctx: &DynamicContext<'_, 'g>,
+    ) -> Option<Item> {
+        self.function(name, arity)
+    }
+
+    #[doc(hidden)]
+    fn parameter_info(
+        &self,
+        _name: &OwnedName,
+        _arg_count: usize,
+        _sc: &StaticContext,
+    ) -> Option<Vec<(OwnedName, bool)>> {
+        None
+    }
+
+    #[doc(hidden)]
+    fn call_with_defaults(
+        &self,
+        _name: &OwnedName,
+        _args: &[Option<Sequence>],
+        _ctx: &DynamicContext<'_, 'g>,
+    ) -> Option<Result<Sequence>> {
+        None
+    }
+
     /// Parameter names in declaration order for keyword arguments.
     ///
     /// ```
@@ -392,9 +422,10 @@ pub trait TextResolver {
     }
 }
 
-/// An item type with a name: `xsl:item-type` or `xsl:record-type`.
+/// An item type with a name: `xsl:item-type`, `xsl:record-type`,
+/// `declare type`, or `declare record`.
 #[derive(Clone, Debug)]
-#[cfg_attr(not(feature = "xslt"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "xslt", feature = "xquery")), allow(dead_code))]
 pub(crate) struct NamedType {
     pub name: OwnedName,
     pub ty: ItemType,
@@ -405,10 +436,17 @@ pub(crate) struct NamedType {
     pub checks: Vec<Expr>,
     /// The static context of the declaration.
     pub scope: Option<alloc::sync::Arc<StaticContext>>,
+    /// Whether this is a nominal labeled record type (`declare
+    /// record`).
+    pub labeled: bool,
+    /// Unique nominal identity (`0` for structural/built-in types).
+    pub id: u64,
+    /// Supertype names declared with `extends`.
+    pub parents: Vec<OwnedName>,
 }
 
 /// Functions in no namespace, with their arities.
-#[cfg(feature = "xslt")]
+#[cfg(any(feature = "xslt", feature = "xquery"))]
 pub(crate) type BareFunctions =
     Vec<(Box<str>, core::ops::RangeInclusive<usize>)>;
 
@@ -443,8 +481,9 @@ pub struct StaticContext {
     item_types: alloc::sync::Arc<Vec<NamedType>>,
     /// Imported XSD schema grammars for schema-aware checks and casts.
     schema: Option<alloc::sync::Arc<exi::grammar::GrammarSet>>,
-    /// The stylesheet functions in no namespace, and their arities.
-    #[cfg(feature = "xslt")]
+    /// The stylesheet or query functions in no namespace, and their
+    /// arities.
+    #[cfg(any(feature = "xslt", feature = "xquery"))]
     bare_functions: alloc::sync::Arc<BareFunctions>,
     /// The XSLT package this belongs to.
     #[cfg(feature = "xslt")]
@@ -505,7 +544,7 @@ impl StaticContext {
             base_uri: None,
             item_types: Arc::default(),
             schema: None,
-            #[cfg(feature = "xslt")]
+            #[cfg(any(feature = "xslt", feature = "xquery"))]
             bare_functions: Arc::default(),
             #[cfg(feature = "xslt")]
             package: 0,
@@ -516,12 +555,22 @@ impl StaticContext {
 
     /// Declares the item types that types can use by name. Each must
     /// come from [`StaticContext::expand_type`].
-    #[cfg(feature = "xslt")]
+    #[cfg(any(feature = "xslt", feature = "xquery"))]
     pub(crate) fn set_item_types(
         &mut self,
         types: alloc::sync::Arc<Vec<NamedType>>,
     ) {
         self.item_types = types;
+    }
+
+    #[cfg(feature = "xquery")]
+    pub(crate) fn copy_host_tables(&mut self, other: &StaticContext) {
+        if self.item_types.is_empty() && !other.item_types.is_empty() {
+            self.item_types = other.item_types.clone();
+        }
+        if self.bare_functions.is_empty() && !other.bare_functions.is_empty() {
+            self.bare_functions = other.bare_functions.clone();
+        }
     }
 
     /// Attaches an [`exi::grammar::GrammarSet`] for schema-aware type
@@ -560,7 +609,7 @@ impl StaticContext {
 
     /// Declares the functions that calls without a prefix prefer
     /// (XSLT 4.0 §10.3.1).
-    #[cfg(feature = "xslt")]
+    #[cfg(any(feature = "xslt", feature = "xquery"))]
     pub(crate) fn set_bare_functions(
         &mut self,
         names: alloc::sync::Arc<BareFunctions>,
@@ -580,7 +629,7 @@ impl StaticContext {
         q: &QNameRef,
         arity: usize,
     ) -> Result<OwnedName> {
-        #[cfg(feature = "xslt")]
+        #[cfg(any(feature = "xslt", feature = "xquery"))]
         if let QNameRef::Prefixed { prefix: None, local } = q {
             let own = self
                 .bare_functions
@@ -595,7 +644,7 @@ impl StaticContext {
     }
 
     /// The declaration of the item type `name`.
-    #[cfg(feature = "xslt")]
+    #[cfg(any(feature = "xslt", feature = "xquery"))]
     pub(crate) fn named_type(&self, name: &OwnedName) -> Option<&NamedType> {
         self.item_types.iter().find(|t| t.name.as_name() == name.as_name())
     }
@@ -605,9 +654,9 @@ impl StaticContext {
     /// fields keep the names, since a record type may contain itself.
     pub(crate) fn expand_type(&self, ty: &ItemType) -> Result<ItemType> {
         Ok(match ty {
-            ItemType::Atomic(q) => match self.item_type(q) {
-                Some(ty) => ty.clone(),
-                None => {
+            ItemType::Atomic(q) => match self.type_named(q) {
+                Some(named) if !named.labeled => named.ty.clone(),
+                _ => {
                     // A name keeps its meaning wherever it is used.
                     let name = self.resolve_element_name(q)?;
                     let q = name.as_name();
@@ -664,7 +713,10 @@ impl StaticContext {
         })
     }
 
-    fn expand_sequence_type(&self, ty: &SequenceType) -> Result<SequenceType> {
+    pub(crate) fn expand_sequence_type(
+        &self,
+        ty: &SequenceType,
+    ) -> Result<SequenceType> {
         Ok(match ty {
             SequenceType::Items { item, occurrence } => SequenceType::Items {
                 item: self.expand_type(item)?,
@@ -750,7 +802,11 @@ impl StaticContext {
             && matches!(q, QNameRef::Prefixed { prefix: None, .. })
     }
 
-    fn function_exists(&self, name: &OwnedName, arity: usize) -> bool {
+    pub(crate) fn function_exists(
+        &self,
+        name: &OwnedName,
+        arity: usize,
+    ) -> bool {
         let q = name.as_name();
         let (uri, local) = (q.uri(), q.local_name());
         if self.xpath31 {
@@ -1829,7 +1885,7 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
     }
 
     /// A copy whose context value is all of `value`: a fixed focus.
-    fn with_context_value(&self, value: Sequence) -> Self {
+    pub(crate) fn with_context_value(&self, value: Sequence) -> Self {
         if let (1, Some(item)) = (value.len(), value.first()) {
             return self.with_focus(item.clone(), 1, 1);
         }
@@ -1838,6 +1894,39 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
         c.position = 1;
         c.size = 1;
         c
+    }
+
+    #[cfg(feature = "xquery")]
+    pub(crate) fn context_value(&self) -> Option<Sequence> {
+        self.context_value
+            .clone()
+            .or_else(|| self.context_item.clone().map(Sequence::one))
+    }
+
+    #[cfg(feature = "xquery")]
+    pub(crate) fn focus_snapshot(&self) -> Option<(Sequence, usize, usize)> {
+        self.context_value().map(|value| (value, self.position, self.size))
+    }
+
+    #[cfg(feature = "xquery")]
+    pub(crate) fn with_focus_snapshot(
+        &self,
+        focus: Option<(Sequence, usize, usize)>,
+    ) -> Self {
+        match focus {
+            Some((value, pos, size)) => {
+                let mut c = self.without_focus();
+                if let (1, Some(item)) = (value.len(), value.first()) {
+                    c.context_item = Some(item.clone());
+                } else {
+                    c.context_value = Some(value);
+                }
+                c.position = pos;
+                c.size = size;
+                c
+            }
+            None => self.without_focus(),
+        }
     }
 
     fn require_context_value(&self) -> Result<Sequence> {
@@ -1864,6 +1953,11 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
     #[cfg(any(feature = "xquery", feature = "xslt"))]
     pub(crate) fn take_error_value(&self) -> Sequence {
         self.error_value.take()
+    }
+
+    #[cfg(feature = "xquery")]
+    pub(crate) fn set_error_value(&self, value: Sequence) {
+        *self.error_value.borrow_mut() = value;
     }
 
     fn lookup_var(&self, name: &OwnedName) -> Result<Sequence> {
@@ -2251,11 +2345,28 @@ pub(crate) fn eval_expr<'g>(
                 ));
             }
             let mut out = map.clone();
-            for (key, value) in single_map(&changes)?.entries() {
+            let change_map = single_map(&changes)?;
+            if let Some(label) = map.label() {
+                let q = QNameRef::Braced {
+                    uri: label.as_name().uri().into(),
+                    local: label.as_name().local_name().into(),
+                };
+                if let Some(named) = ctx.static_ctx.type_named(&q) {
+                    for (name, _, fixed) in &named.fields {
+                        if *fixed {
+                            let key = Atomic::string(name);
+                            if change_map.get(&key).is_none() {
+                                out.remove(&key);
+                            }
+                        }
+                    }
+                }
+            }
+            for (key, value) in change_map.entries() {
                 out = out.put(key.clone(), value.clone());
             }
             Ok(Sequence::one(match map.label() {
-                Some(label) => coerce::relabel(out, label, ctx)?,
+                Some(label) => coerce::relabel(out, label, ctx, host)?,
                 None => Item::from(out),
             }))
         }
@@ -2381,7 +2492,8 @@ pub(crate) fn eval_expr<'g>(
         Expr::NamedFunctionRef { name, arity } => {
             let qn = ctx.static_ctx.resolve_call(name, *arity)?;
             let q = qn.as_name();
-            if let Some(f) = host.and_then(|h| h.function(&qn, *arity)) {
+            if let Some(f) = host.and_then(|h| h.function_in(&qn, *arity, ctx))
+            {
                 return Ok(Sequence::one(f));
             }
             // Host functions are resolved by the host on invocation.
@@ -2567,7 +2679,14 @@ pub(crate) fn eval_call_item<'g>(
                 ));
             }
             let key = single_atomic(&args[0], &call_ctx)?;
-            Ok(m.get(&key).cloned().unwrap_or_default())
+            match m.get(&key) {
+                Some(v) => Ok(v.clone()),
+                None if m.label().is_some() => Err(Error::new(
+                    ErrorCode::Xpty0004,
+                    "no such field in the record",
+                )),
+                None => Ok(Sequence::empty()),
+            }
         }
         Item::Array(a) => {
             if args.len() != 1 {
@@ -3091,6 +3210,21 @@ fn validate_atomic_type(q: &QNameRef, ctx: &StaticContext) -> Result<()> {
     ))
 }
 
+fn is_atomic_key_type(item: &ItemType, ctx: &StaticContext) -> bool {
+    match item {
+        ItemType::Enum(_) => true,
+        ItemType::Choice(types) => {
+            types.iter().all(|t| is_atomic_key_type(t, ctx))
+        }
+        ItemType::Atomic(q) => match ctx.type_named(q) {
+            Some(named) if named.labeled => false,
+            Some(named) => is_atomic_key_type(&named.ty, ctx),
+            None => true,
+        },
+        _ => false,
+    }
+}
+
 pub(crate) fn validate_type(
     ty: &SequenceType,
     ctx: &StaticContext,
@@ -3108,6 +3242,12 @@ pub(crate) fn validate_item_type(
         ItemType::Node(t) => validate_node_test(t, ctx),
         ItemType::Map { key, value } => {
             validate_item_type(key, ctx)?;
+            if !is_atomic_key_type(key, ctx) {
+                return Err(Error::new(
+                    ErrorCode::Xpst0152,
+                    "map key type must be atomic",
+                ));
+            }
             validate_type(value, ctx)
         }
         ItemType::Array(member) => validate_type(member, ctx),
@@ -3129,10 +3269,11 @@ pub(crate) fn validate_item_type(
 
 /// Gives the fields of a declared record type in `item` their initial
 /// values (XSLT 4.0 §5.4.2.1), and puts them in order.
-fn fill_record(
+fn fill_record<'g>(
     item: &Item,
     named: &NamedType,
-    ctx: &DynamicContext<'_, '_>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Item> {
     let (Item::Map(map), ItemType::Record { fields, .. }) = (item, &named.ty)
     else {
@@ -3143,6 +3284,12 @@ fn fill_record(
         let key = Atomic::string(&field.name);
         let init = named.fields.iter().find(|(n, ..)| *n == field.name);
         match (map.get(&key), init) {
+            (Some(_), Some((_, init, true))) if map.label().is_some() => {
+                out.insert(
+                    key,
+                    eval_expr(init, &record_scope(named, ctx), host)?,
+                );
+            }
             (Some(_), Some((.., true))) => {
                 return Err(Error::new(
                     ErrorCode::Xpty0004,
@@ -3153,7 +3300,10 @@ fn fill_record(
                 out.insert(key, v.clone());
             }
             (None, Some((_, init, _))) => {
-                out.insert(key, init.evaluate(&record_scope(named, ctx))?);
+                out.insert(
+                    key,
+                    eval_expr(init, &record_scope(named, ctx), host)?,
+                );
             }
             (None, None) => {}
         }
@@ -3180,14 +3330,15 @@ fn record_scope<'d, 'g>(
     scope
 }
 
-fn check_record(
+fn check_record<'g>(
     item: &Item,
     named: &NamedType,
-    ctx: &DynamicContext<'_, '_>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<()> {
     for check in &named.checks {
         let scope = record_scope(named, ctx).with_focus(item.clone(), 1, 1);
-        if !check.evaluate(&scope)?.effective_boolean_value()? {
+        if !eval_expr(check, &scope, host)?.effective_boolean_value()? {
             return Err(Error::new(
                 ErrorCode::Xpdy0157,
                 "the record does not satisfy its type",
@@ -3195,6 +3346,25 @@ fn check_record(
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "xquery")]
+pub(crate) fn relabel_record<'g>(
+    map: XdmMap,
+    name: &OwnedName,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
+) -> Result<Item> {
+    coerce::relabel(map, name, ctx, host)
+}
+
+#[cfg(feature = "xquery")]
+pub(crate) fn cast_to_item_type(
+    value: &Sequence,
+    ty: &ItemType,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Sequence> {
+    coerce::cast(value, ty, true, ctx)
 }
 
 pub(crate) fn function_conversion(
@@ -3227,11 +3397,11 @@ pub(crate) fn function_conversion(
                 }
                 let filled = value
                     .iter()
-                    .map(|item| fill_record(item, named, ctx))
+                    .map(|item| fill_record(item, named, ctx, None))
                     .collect::<Result<Sequence>>()?;
                 let out = function_conversion(&filled, Some(&ty), ctx)?;
                 for item in out.iter() {
-                    check_record(item, named, ctx)?;
+                    check_record(item, named, ctx, None)?;
                 }
                 return Ok(out);
             }
@@ -3499,8 +3669,31 @@ pub(crate) fn matches_item_type(
                 if values.iter().any(|v| **v == *a.to_xpath_string())
         )),
         ItemType::Atomic(q) => {
-            if let Some(named) = ctx.static_ctx.item_type(q) {
-                return matches_item_type(it, named, ctx);
+            if let Some(named) = ctx.static_ctx.type_named(q) {
+                if named.labeled {
+                    let Item::Map(m) = it else { return Ok(false) };
+                    let Some(label) = m.label() else { return Ok(false) };
+                    if named.id != 0 {
+                        if m.label_id() == named.id {
+                            return Ok(true);
+                        }
+                        if m.label_id() != 0 {
+                            let child = ctx
+                                .static_ctx
+                                .item_types
+                                .iter()
+                                .find(|t| t.id == m.label_id());
+                            return Ok(child.is_some_and(|c| {
+                                c.parents.iter().any(|p| {
+                                    p.as_name() == named.name.as_name()
+                                })
+                            }));
+                        }
+                        return Ok(false);
+                    }
+                    return Ok(label.as_name() == named.name.as_name());
+                }
+                return matches_item_type(it, &named.ty, ctx);
             }
             if let Item::Map(m) = it {
                 let Some(label) = m.label() else { return Ok(false) };
@@ -5451,6 +5644,65 @@ fn eval_keyword_call<'g>(
             e => (None, Some(e)),
         });
     }
+    if let Some(info) =
+        host.and_then(|h| h.parameter_info(&qn, args.len(), &ctx.static_ctx))
+    {
+        let mut ordered = vec![None; info.len()];
+        let mut places = Vec::new();
+        for (index, (key, value)) in given.iter().enumerate() {
+            let pos = if let Some(key) = key {
+                let key = ctx.static_ctx.resolve_attr_name(key)?;
+                let name = key.as_name();
+                info.iter().position(|(p, _)| {
+                    p.as_name().is(name.uri(), name.local_name())
+                })
+            } else {
+                Some(index)
+            };
+            let pos = pos.filter(|&p| p < info.len()).ok_or_else(|| {
+                Error::new(ErrorCode::Xpst0017, "unknown parameter")
+            })?;
+            if ordered[pos].replace(*value).is_some() {
+                return Err(Error::new(
+                    ErrorCode::Xpst0017,
+                    "duplicate argument",
+                ));
+            }
+            if value.is_none() {
+                places.push(pos);
+            }
+        }
+        let mut bound = Vec::with_capacity(info.len());
+        for (arg, (_, has_default)) in ordered.into_iter().zip(&info) {
+            match arg {
+                Some(Some(e)) => {
+                    bound.push(Some(Some(eval_expr(e, ctx, host)?)));
+                }
+                Some(None) => bound.push(Some(None)),
+                None if *has_default => bound.push(None),
+                None => {
+                    return Err(Error::new(
+                        ErrorCode::Xpst0017,
+                        "missing argument",
+                    ));
+                }
+            }
+        }
+        if !places.is_empty() {
+            let params: Vec<_> =
+                info.into_iter().map(|(name, _)| name).collect();
+            return Ok(reordered_kw(name, &places, &params, bound, ctx));
+        }
+        let vals: Vec<Option<Sequence>> =
+            bound.into_iter().map(|b| b.flatten()).collect();
+        if let Some(res) =
+            host.and_then(|h| h.call_with_defaults(&qn, &vals, ctx))
+        {
+            return res;
+        }
+        let plain: Vec<Sequence> = vals.into_iter().flatten().collect();
+        return eval_resolved_call(&qn, &plain, ctx, host);
+    }
     if let Some(params) =
         host.and_then(|h| h.parameter_names(&qn, args.len(), &ctx.static_ctx))
     {
@@ -5589,6 +5841,48 @@ fn reordered(
     )))
 }
 
+/// Like [`reordered`], but skips omitted defaulted parameters by
+/// emitting keyword arguments for the supplied and placeholder slots.
+fn reordered_kw(
+    name: &QNameRef,
+    places: &[usize],
+    params: &[OwnedName],
+    bound: Vec<Option<Option<Sequence>>>,
+    ctx: &DynamicContext<'_, '_>,
+) -> Sequence {
+    let mut inner = ctx.clone();
+    let mut args = Vec::new();
+    for (p, slot) in params.iter().zip(bound) {
+        let Some(slot) = slot else { continue };
+        if let Some(value) = slot {
+            inner.bind_var(p.clone(), value);
+        }
+        let qname = QNameRef::Braced {
+            uri: p.as_name().uri().into(),
+            local: p.as_name().local_name().into(),
+        };
+        args.push(Expr::Argument {
+            name: Some(qname.clone()),
+            value: Some(Box::new(Expr::VarRef(qname))),
+        });
+    }
+    let body = Rc::new(Expr::FunctionCall { name: name.clone(), args });
+    Sequence::one(Item::Function(XdmFunction::new(
+        None,
+        places.len(),
+        Callable::Inline {
+            params: places
+                .iter()
+                .map(|i| (params[*i].clone(), None))
+                .collect(),
+            ret: None,
+            body,
+            closure_vars: inner.vars.clone(),
+            static_ctx: ctx.static_ctx.clone(),
+        },
+    )))
+}
+
 /// Calls each of a sequence of functions with the same arguments
 /// (XPath 4.0 §4.6.3).
 fn call_each<'g>(
@@ -5632,7 +5926,7 @@ fn one_item(item: ItemType) -> SequenceType {
     SequenceType::Items { item, occurrence: Occurrence::One }
 }
 
-fn jvalues(item: &Item) -> Vec<Item> {
+pub(crate) fn jvalues(item: &Item) -> Vec<Item> {
     match item {
         Item::JNode(n) => n.value().iter().flat_map(jvalues).collect(),
         item => vec![item.clone()],

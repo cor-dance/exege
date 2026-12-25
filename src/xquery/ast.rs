@@ -52,6 +52,7 @@ pub enum XQExpr {
     TryCatch {
         body: Expr,
         catches: Vec<(Vec<NameTest>, Expr)>,
+        finally: Option<Expr>,
     },
     Element(DirElement),
     /// A direct comment or processing instruction, or any computed
@@ -98,6 +99,20 @@ pub enum FlworClause {
         at: Option<OwnedName>,
         expr: Expr,
     },
+    ForMember {
+        var: OwnedName,
+        ty: Option<SequenceType>,
+        at: Option<OwnedName>,
+        expr: Expr,
+    },
+    ForMap {
+        key: Option<OwnedName>,
+        key_ty: Option<SequenceType>,
+        value: Option<OwnedName>,
+        value_ty: Option<SequenceType>,
+        at: Option<OwnedName>,
+        expr: Expr,
+    },
     Let {
         var: OwnedName,
         ty: Option<SequenceType>,
@@ -105,6 +120,11 @@ pub enum FlworClause {
     },
     Window(Box<Window>),
     Where(Expr),
+    While(Expr),
+    Trace {
+        value: Expr,
+        label: Option<Expr>,
+    },
     Count(OwnedName),
     GroupBy(Vec<GroupKey>),
     OrderBy(Vec<OrderKey>),

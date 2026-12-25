@@ -147,6 +147,10 @@ pub enum ErrorCode {
     Foup0004,
     /// `err:FOUR0001`: an invalid URI.
     Four0001,
+    /// `err:XPST0152`: map key type is not atomic.
+    Xpst0152,
+    /// `err:XQST0146`: duplicate type name.
+    Xqst0146,
     /// `err:XQST0140`: a type that refers to itself.
     Xqst0140,
     /// `err:FOAR0002`: numeric overflow or underflow.
@@ -1172,6 +1176,8 @@ impl ErrorCode {
             "FOUP0003" => ErrorCode::Foup0003,
             "FOUP0004" => ErrorCode::Foup0004,
             "FOUR0001" => ErrorCode::Four0001,
+            "XPST0152" => ErrorCode::Xpst0152,
+            "XQST0146" => ErrorCode::Xqst0146,
             "XQST0140" => ErrorCode::Xqst0140,
             "FOAR0002" => ErrorCode::Foar0002,
             "FODC0002" => ErrorCode::Fodc0002,
@@ -1717,6 +1723,8 @@ impl ErrorCode {
             ErrorCode::Xpst0008 => "XPST0008",
             ErrorCode::Xpst0017 => "XPST0017",
             ErrorCode::Xpst0081 => "XPST0081",
+            ErrorCode::Xpst0152 => "XPST0152",
+            ErrorCode::Xqst0146 => "XQST0146",
             ErrorCode::Xpst0154 => "XPST0154",
             ErrorCode::Xpst0080 => "XPST0080",
             ErrorCode::Xpdy0002 => "XPDY0002",

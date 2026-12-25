@@ -55,6 +55,9 @@ pub struct XdmMap {
     store: Store,
     /// The labeled record type this is an instance of.
     label: Option<Rc<OwnedName>>,
+    /// Nominal identity of a declared record type (`0` when shared by
+    /// name alone, such as built-in records).
+    label_id: u64,
     /// Binary keys of different types differ, as in XPath 3.1.
     binary_apart: bool,
 }
@@ -464,6 +467,7 @@ impl XdmMap {
     pub fn put(&self, key: Atomic, value: Sequence) -> Self {
         let mut out = self.clone();
         out.label = None;
+        out.label_id = 0;
         out.insert(key, value);
         out
     }
@@ -479,13 +483,25 @@ impl XdmMap {
         self.label.as_deref()
     }
 
+    pub(crate) fn label_id(&self) -> u64 {
+        self.label_id
+    }
+
     pub(crate) fn without_label(mut self) -> Self {
         self.label = None;
+        self.label_id = 0;
         self
     }
 
     pub(crate) fn with_label(mut self, label: OwnedName) -> Self {
         self.label = Some(Rc::new(label));
+        self.label_id = 0;
+        self
+    }
+
+    pub(crate) fn with_label_id(mut self, label: OwnedName, id: u64) -> Self {
+        self.label = Some(Rc::new(label));
+        self.label_id = id;
         self
     }
 

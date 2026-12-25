@@ -234,3 +234,77 @@ fn sorting_uses_the_collation() {
     let array = format!("array:sort(['b', 'A', 'C'], '{uri}')?*");
     assert_eq!(text(&array).unwrap(), "A b C");
 }
+
+#[test]
+fn xquery_40_features() {
+    // 4.0 literals, thin arrow, string templates, and JNode paths.
+    assert_eq!(text("0x41 + 1_000").unwrap(), "1065");
+    assert_eq!(text("let $m := {'a': {'b': 1}} return $m/a/b").unwrap(), "1");
+    assert_eq!(
+        text("let $x := 'world' return `hi {$x}`").unwrap(),
+        "hi world"
+    );
+    assert_eq!(text("() -> base-uri()").unwrap(), "");
+
+    // FLWOR 4.0 clauses and destructuring let.
+    assert_eq!(
+        text("for member $x in [[1, 2], [3]] while $x < 3 return $x").unwrap(),
+        "1 2"
+    );
+    assert_eq!(
+        text("for key $k value $v in {'a': 1, 'b': 2} return `{$k}={$v}`")
+            .unwrap(),
+        "a=1 b=2"
+    );
+    assert_eq!(
+        text("let ${$a, $b} := {'a': 2, 'b': 3}, $[$c, $d] := [4, 5] return $a + $b + $c + $d")
+            .unwrap(),
+        "14"
+    );
+    assert_eq!(text("let $x := 3 trace 'x' return $x + 1").unwrap(), "4");
+    assert_eq!(text("try { 42 } finally { 99 }").unwrap(), "42");
+    assert_eq!(
+        text(
+            "try { 1 idiv 0 } catch * { local-name-from-QName($err:map?code) }"
+        )
+        .unwrap(),
+        "FOAR0001"
+    );
+
+    // Context value, default params, declare type, declare record,
+    // braced switch/typeswitch.
+    assert_eq!(
+        text("declare context value := (1, 2, 3); sum(.)").unwrap(),
+        "6"
+    );
+    assert_eq!(
+        text("declare function local:add($x, $y := 10) { $x + $y }; local:add(5)")
+            .unwrap(),
+        "15"
+    );
+    assert_eq!(
+        text("declare type local:n as xs:integer; local:n('7') + 1").unwrap(),
+        "8"
+    );
+    assert_eq!(
+        text(
+            "declare record Base (%fixed kind as xs:string := 'b', x as xs:integer);
+             declare record Sub extends Base (y as xs:integer) where ?x < ?y;
+             let $s := Sub(1, 2) but with {'y': 5}
+             return ($s?kind, $s?x, $s?y, $s instance of Base)"
+        )
+        .unwrap(),
+        "b 1 5 true"
+    );
+    assert_eq!(
+        text(
+            "switch () { case false() return 'no' case true() return 'yes' }"
+        )
+        .unwrap(),
+        "yes"
+    );
+    assert_eq!(
+        text("typeswitch (1) { case xs:integer return 'int' }").unwrap(),
+        "int"
+    );
+}

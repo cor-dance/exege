@@ -100,15 +100,20 @@ fn item(
             if let Item::JNode(n) = it {
                 return jvalue(n, ty, ctx, out);
             }
-            let filled = fill_record(it, named, ctx)?;
+            let filled = fill_record(it, named, ctx, None)?;
             let mut value = Sequence::empty();
             item(&filled, &named.ty, ctx, &mut value)?;
             for it in value.iter() {
-                check_record(it, named, ctx)?;
+                check_record(it, named, ctx, None)?;
                 out.push(match it {
-                    Item::Map(m) => Item::from(
-                        XdmMap::clone(m).with_label(named.name.clone()),
-                    ),
+                    Item::Map(m) => {
+                        let m = XdmMap::clone(m);
+                        Item::from(if named.id != 0 {
+                            m.with_label_id(named.name.clone(), named.id)
+                        } else {
+                            m.with_label(named.name.clone())
+                        })
+                    }
                     it => it.clone(),
                 });
             }
@@ -283,15 +288,36 @@ fn label(
 }
 
 /// Labels a map again after a change, as `but with` does.
-pub(super) fn relabel(
+pub(super) fn relabel<'g>(
     map: XdmMap,
     name: &OwnedName,
-    ctx: &DynamicContext<'_, '_>,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Item> {
     let q = QNameRef::Braced {
         uri: name.as_name().uri().into(),
         local: name.as_name().local_name().into(),
     };
+    if let Some(named) = ctx.static_ctx.type_named(&q) {
+        if matches!(named.ty, ItemType::Record { .. }) {
+            let filled = fill_record(&Item::from(map), named, ctx, host)?;
+            let mut value = Sequence::empty();
+            item(&filled, &named.ty, ctx, &mut value)?;
+            let it = single_item(&value)?;
+            check_record(it, named, ctx, host)?;
+            return Ok(match it {
+                Item::Map(m) => {
+                    let m = XdmMap::clone(m);
+                    Item::from(if named.id != 0 {
+                        m.with_label_id(named.name.clone(), named.id)
+                    } else {
+                        m.with_label(named.name.clone())
+                    })
+                }
+                it => it.clone(),
+            });
+        }
+    }
     let mut out = Sequence::empty();
     item(&Item::from(map), &ItemType::Atomic(q), ctx, &mut out)?;
     Ok(single_item(&out)?.clone())

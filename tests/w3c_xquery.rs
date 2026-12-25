@@ -49,7 +49,7 @@ struct Needs {
     missing: Option<String>,
 }
 
-fn needs(doc: &Document<'_>, parent: NodeId) -> Needs {
+fn needs(doc: &Document<'_>, parent: NodeId, xq31: bool) -> Needs {
     let mut out = Needs::default();
     for id in elements(doc, parent) {
         if doc.node_name(id) != "dependency" {
@@ -64,13 +64,21 @@ fn needs(doc: &Document<'_>, parent: NodeId) -> Needs {
             doc.attribute(id, "satisfied").as_deref() != Some("false");
         let have = match kind.as_str() {
             "spec" => {
-                out.other |=
-                    any(&["XQ10+", "XQ30+", "XQ31+", "XQ31"]) != wanted;
+                let specs: &[&str] = if xq31 {
+                    &["XQ10+", "XQ30+", "XQ31+", "XQ31"]
+                } else {
+                    &["XQ10+", "XQ30+", "XQ31+", "XQ40+", "XQ40"]
+                };
+                out.other |= any(specs) != wanted;
                 out.xquery_only |= !value.contains("XP");
                 continue;
             }
             "xml-version" => any(&["1.0", "1.0:5+"]),
             "language" | "default-language" => value == "en",
+            "unicode-version" if !xq31 => true,
+            "unicode-normalization-form" if !xq31 => {
+                value != "FULLY-NORMALIZED"
+            }
             "feature" => {
                 any(&[
                     "higherOrderFunctions",
@@ -78,8 +86,19 @@ fn needs(doc: &Document<'_>, parent: NodeId) -> Needs {
                     "serialization",
                     "fn-load-xquery-module",
                     "collection-stability",
-                ]) || cfg!(feature = "xslt")
-                    && any(&["fn-transform-XSLT", "fn-transform-XSLT30"])
+                ]) || !xq31
+                    && any(&[
+                        "advanced-uca-fallback",
+                        "dtd-validation-option",
+                        "fn-invisible-xml",
+                        "infoset-dtd",
+                        "non_empty_sequence_collection",
+                        "non_unicode_codepoint_collation",
+                        "olson-timezone",
+                        "simple-uca-fallback",
+                    ])
+                    || cfg!(feature = "xslt")
+                        && any(&["fn-transform-XSLT", "fn-transform-XSLT30"])
             }
             _ => false,
         };
@@ -97,6 +116,7 @@ fn run_case(
     case: NodeId,
     envs: &Envs,
     path: &Path,
+    xq31: bool,
 ) -> Verdict {
     let base = path.parent().unwrap();
     let env = match case_env(doc, case, envs, base) {
@@ -142,7 +162,7 @@ fn run_case(
     };
     let assertion = doc.first_element_child(child("result")).unwrap();
     let mut sc = StaticContext::new();
-    sc.set_xpath31_compatibility(true);
+    sc.set_xpath31_compatibility(xq31);
     match &env.static_base {
         Some(uri) => sc.set_base_uri(uri.as_deref()),
         None => sc.set_base_uri(Some(&file_url(path))),
@@ -283,6 +303,7 @@ fn run_set(
     path: &Path,
     catalog_envs: &Envs,
     progress: &Mutex<Option<(String, Instant)>>,
+    xq31: bool,
 ) -> Report {
     let mut report = Report::default();
     let base = path.parent().unwrap();
@@ -290,12 +311,12 @@ fn run_set(
     let root = doc.root().unwrap();
     let mut envs = named_envs(&doc, base);
     envs.extend(catalog_envs.iter().cloned());
-    let set = needs(&doc, root);
+    let set = needs(&doc, root, xq31);
     let cases =
         elements(&doc, root).filter(|&id| doc.node_name(id) == "test-case");
     for case in cases {
         let label = doc.attribute(case, "name").unwrap();
-        let own = needs(&doc, case);
+        let own = needs(&doc, case, xq31);
         if set.other || own.other {
             continue;
         }
@@ -305,7 +326,7 @@ fn run_set(
             Some(reason) => Skip(reason),
             // A panic fails this case even if it expected an error.
             None => catch_unwind(AssertUnwindSafe(|| {
-                run_case(strings, &doc, case, &envs, path)
+                run_case(strings, &doc, case, &envs, path, xq31)
             }))
             .unwrap_or_else(|_| Fail("panic".into())),
         };
@@ -335,7 +356,7 @@ fn run_set(
 }
 
 /// Prints the failures and totals.
-fn summarize(reports: Vec<Option<Report>>) -> Score {
+fn summarize(reports: Vec<Option<Report>>, xq31: bool) -> Score {
     let mut all = Report::default();
     for report in reports.into_iter().flatten() {
         for line in report.lines {
@@ -352,7 +373,8 @@ fn summarize(reports: Vec<Option<Report>>) -> Score {
     for (reason, n) in reasons {
         eprintln!("SKIPPED {n}: {reason}");
     }
-    eprintln!("{}", all.all.report("XQuery 3.1"));
+    let label = if xq31 { "XQuery 3.1" } else { "XQuery 4.0" };
+    eprintln!("{}", all.all.report(label));
     eprintln!("{}", all.xquery_only.report("XQuery only"));
     all.all
 }
@@ -364,6 +386,13 @@ fn w3c_catalog() {
         .unwrap_or_else(|_| "target/w3c-tests".into());
     let dir = Path::new(&dir);
     let filter = std::env::var("W3C_SET").ok();
+    let version =
+        std::env::var("W3C_XQUERY_VERSION").unwrap_or_else(|_| "3.1".into());
+    let xq31 = match version.as_str() {
+        "3.1" => true,
+        "4.0" => false,
+        _ => panic!("W3C_XQUERY_VERSION must be 3.1 or 4.0"),
+    };
     let workers = std::env::var("W3C_JOBS")
         .map_or(6, |n| n.parse().expect("W3C_JOBS is a number"));
     let sets: Vec<(String, PathBuf)> = {
@@ -393,7 +422,7 @@ fn w3c_catalog() {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some((name, path)) = sets.get(i) else { break };
                     let report =
-                        run_set(&strings, name, path, &envs, progress);
+                        run_set(&strings, name, path, &envs, progress, xq31);
                     send.send((i, report)).unwrap();
                 }
             };
@@ -426,14 +455,14 @@ fn w3c_catalog() {
                 && (done + stuck.len() == sets.len()
                     || (left && stuck.len() == workers))
             {
-                summarize(reports);
+                summarize(reports, xq31);
                 for label in stuck {
                     eprintln!("{label} does not finish; its set is missing");
                 }
                 std::process::exit(1);
             }
         }
-        summarize(reports)
+        summarize(reports, xq31)
     });
     assert!(score.total() > 0, "no cases selected");
     assert_eq!(score.failed, 0);

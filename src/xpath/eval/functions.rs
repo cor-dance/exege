@@ -88,7 +88,7 @@ pub(super) fn lookup<'g>(
     let Some(n) = n.as_i64().and_then(|v| usize::try_from(v).ok()) else {
         return Ok(Sequence::empty());
     };
-    if let Some(f) = host.and_then(|h| h.function(&qn, n)) {
+    if let Some(f) = host.and_then(|h| h.function_in(&qn, n, ctx)) {
         return Ok(Sequence::one(f));
     }
     if ctx.static_ctx.function_exists(&qn, n) {
@@ -314,6 +314,13 @@ pub(super) fn equivalent(
     }
     if f.arity() != g.arity() || f.name() != g.name() {
         return Ok(false);
+    }
+    #[cfg(feature = "xquery")]
+    if let (Some(a), Some(b)) = (
+        f.downcast_ref::<crate::xquery::program::DeclaredFunction>(),
+        g.downcast_ref::<crate::xquery::program::DeclaredFunction>(),
+    ) {
+        return Ok(a.same_as(b));
     }
     let (Some(f), Some(g)) = (f.downcast_ref(), g.downcast_ref()) else {
         return Ok(false);
