@@ -77,6 +77,186 @@ pub(super) const ROWS: &[Row] = &[
         signature: "(array as array(*)) as array(*)" },
     Row { prefix: "array", name: "trunk", min: 1, max: 1, how: Body(r#"array:remove($array, array:size($array))"#),
         signature: "(array as array(*)) as array(*)" },
+    Row { prefix: "bin", name: "and", min: 2, max: 2, how: Native,
+        signature: "(a as (xs:base64Binary | xs:hexBinary)?, b as (xs:base64Binary | xs:hexBinary)?) as xs:base64Binary?" },
+    Row { prefix: "bin", name: "bin", min: 1, max: 1, how: Native,
+        signature: "(in as xs:string?) as xs:base64Binary?" },
+    Row { prefix: "bin", name: "count-bits-set", min: 1, max: 1, how: Native,
+        signature: "(in as (xs:base64Binary | xs:hexBinary)?) as xs:integer?" },
+    Row { prefix: "bin", name: "decode-string", min: 1, max: 4, how: Native,
+        signature: r#"(in as (xs:base64Binary | xs:hexBinary)?, encoding as xs:string? := "UTF-8", offset as xs:integer := 0, size as xs:integer? := ()) as xs:string?"# },
+    Row { prefix: "bin", name: "encode-string", min: 1, max: 2, how: Native,
+        signature: r#"(in as xs:string?, encoding as xs:string := "UTF-8") as xs:base64Binary?"# },
+    Row { prefix: "bin", name: "find", min: 3, max: 3, how: Native,
+        signature: "(in as (xs:base64Binary | xs:hexBinary)?, offset as xs:integer, search as (xs:base64Binary | xs:hexBinary)) as xs:integer?" },
+    Row { prefix: "bin", name: "from-base64url", min: 1, max: 1, how: Native,
+        signature: "(in as xs:string?) as xs:base64Binary?" },
+    Row { prefix: "bin", name: "from-octets", min: 1, max: 1, how: Native,
+        signature: "(in as xs:integer*) as xs:base64Binary" },
+    Row { prefix: "bin", name: "hex", min: 1, max: 1, how: Native,
+        signature: "(in as xs:string?) as xs:base64Binary?" },
+    Row { prefix: "bin", name: "infer-encoding", min: 1, max: 2, how: Native,
+        signature: r#"(in as (xs:base64Binary | xs:hexBinary), default as xs:string? := "UTF-8") as map(xs:string, xs:anyAtomicType)"# },
+    Row { prefix: "bin", name: "insert-before", min: 3, max: 3, how: Native,
+        signature: "(in as (xs:base64Binary | xs:hexBinary)?, offset as xs:integer, extra as (xs:base64Binary | xs:hexBinary)?) as xs:base64Binary?" },
+    Row { prefix: "bin", name: "is-bit-set", min: 2, max: 2, how: Native,
+        signature: "(in as (xs:base64Binary | xs:hexBinary)?, bit as xs:integer) as xs:boolean?" },
+    Row { prefix: "bin", name: "join", min: 1, max: 1, how: Native,
+        signature: "(in as (xs:base64Binary | xs:hexBinary)*) as xs:base64Binary" },
+    Row { prefix: "bin", name: "length", min: 1, max: 1, how: Native,
+        signature: "(in as (xs:base64Binary | xs:hexBinary)) as xs:integer" },
+    Row { prefix: "bin", name: "not", min: 1, max: 1, how: Native,
+        signature: "(in as (xs:base64Binary | xs:hexBinary)?) as xs:base64Binary?" },
+    Row { prefix: "bin", name: "octal", min: 1, max: 1, how: Native,
+        signature: "(in as xs:string?) as xs:base64Binary?" },
+    Row { prefix: "bin", name: "or", min: 2, max: 2, how: Native,
+        signature: "(a as (xs:base64Binary | xs:hexBinary)?, b as (xs:base64Binary | xs:hexBinary)?) as xs:base64Binary?" },
+    Row { prefix: "bin", name: "pack-double", min: 1, max: 2, how: Native,
+        signature: r#"(in as xs:double, octet-order as xs:string := "most-significant-first") as xs:base64Binary"# },
+    Row { prefix: "bin", name: "pack-float", min: 1, max: 2, how: Native,
+        signature: r#"(in as xs:float, octet-order as xs:string := "most-significant-first") as xs:base64Binary"# },
+    Row { prefix: "bin", name: "pack-integer", min: 2, max: 3, how: Native,
+        signature: r#"(in as xs:integer, size as xs:integer, octet-order as xs:string := "most-significant-first") as xs:base64Binary"# },
+    Row { prefix: "bin", name: "pad-left", min: 2, max: 3, how: Native,
+        signature: "(in as (xs:base64Binary | xs:hexBinary)?, size as xs:integer, octet as xs:integer := 0) as xs:base64Binary?" },
+    Row { prefix: "bin", name: "pad-right", min: 2, max: 3, how: Native,
+        signature: "(in as (xs:base64Binary | xs:hexBinary)?, size as xs:integer, octet as xs:integer := 0) as xs:base64Binary?" },
+    Row { prefix: "bin", name: "part", min: 2, max: 3, how: Native,
+        signature: "(in as (xs:base64Binary | xs:hexBinary)?, offset as xs:integer, size as xs:integer? := ()) as xs:base64Binary?" },
+    Row { prefix: "bin", name: "rotate", min: 2, max: 2, how: Native,
+        signature: "(in as (xs:base64Binary | xs:hexBinary)?, by as xs:integer) as xs:base64Binary?" },
+    Row { prefix: "bin", name: "set-bits", min: 3, max: 3, how: Native,
+        signature: "(in as (xs:base64Binary | xs:hexBinary)?, bits as xs:integer*, value as xs:boolean) as xs:base64Binary?" },
+    Row { prefix: "bin", name: "shift", min: 2, max: 2, how: Native,
+        signature: "(in as (xs:base64Binary | xs:hexBinary)?, by as xs:integer) as xs:base64Binary?" },
+    Row { prefix: "bin", name: "to-base64url", min: 1, max: 1, how: Native,
+        signature: "(in as (xs:base64Binary | xs:hexBinary)?) as xs:string?" },
+    Row { prefix: "bin", name: "to-octets", min: 1, max: 1, how: Native,
+        signature: "(in as (xs:base64Binary | xs:hexBinary)) as xs:integer*" },
+    Row { prefix: "bin", name: "unpack-double", min: 2, max: 3, how: Native,
+        signature: r#"(in as (xs:base64Binary | xs:hexBinary), offset as xs:integer, octet-order as xs:string := "most-significant-first") as xs:double"# },
+    Row { prefix: "bin", name: "unpack-float", min: 2, max: 3, how: Native,
+        signature: r#"(in as (xs:base64Binary | xs:hexBinary), offset as xs:integer, octet-order as xs:string := "most-significant-first") as xs:float"# },
+    Row { prefix: "bin", name: "unpack-integer", min: 3, max: 4, how: Native,
+        signature: r#"(in as (xs:base64Binary | xs:hexBinary), offset as xs:integer, size as xs:integer, octet-order as xs:string := "most-significant-first") as xs:integer"# },
+    Row { prefix: "bin", name: "unpack-unsigned-integer", min: 3, max: 4, how: Native,
+        signature: r#"(in as (xs:base64Binary | xs:hexBinary), offset as xs:integer, size as xs:integer, octet-order as xs:string := "most-significant-first") as xs:integer"# },
+    Row { prefix: "bin", name: "xor", min: 2, max: 2, how: Native,
+        signature: "(a as (xs:base64Binary | xs:hexBinary)?, b as (xs:base64Binary | xs:hexBinary)?) as xs:base64Binary?" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "append", min: 2, max: 3, how: Native,
+        signature: "(file as xs:string, items as item()*, params as item()? := ()) as empty-sequence()" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "append-binary", min: 2, max: 2, how: Native,
+        signature: "(file as xs:string, value as (xs:base64Binary | xs:hexBinary)) as empty-sequence()" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "append-text", min: 2, max: 3, how: Native,
+        signature: r#"(file as xs:string, value as xs:string, encoding as xs:string? := "UTF-8") as empty-sequence()"# },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "append-text-lines", min: 2, max: 3, how: Native,
+        signature: r#"(file as xs:string, lines as xs:string*, encoding as xs:string? := "UTF-8") as empty-sequence()"# },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "base-dir", min: 0, max: 0, how: Native,
+        signature: "() as xs:string?" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "children", min: 1, max: 1, how: Native,
+        signature: "(path as xs:string) as xs:string*" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "copy", min: 2, max: 2, how: Native,
+        signature: "(source as xs:string, target as xs:string) as empty-sequence()" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "create-dir", min: 1, max: 1, how: Native,
+        signature: "(dir as xs:string) as empty-sequence()" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "create-temp-dir", min: 0, max: 3, how: Native,
+        signature: r#"(prefix as xs:string? := "", suffix as xs:string? := "", dir as xs:string? := ()) as xs:string"# },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "create-temp-file", min: 0, max: 3, how: Native,
+        signature: r#"(prefix as xs:string? := "", suffix as xs:string? := "", dir as xs:string? := ()) as xs:string"# },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "current-dir", min: 0, max: 0, how: Native,
+        signature: "() as xs:string" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "delete", min: 1, max: 2, how: Native,
+        signature: "(path as xs:string, recursive as xs:boolean := false()) as empty-sequence()" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "descendants", min: 1, max: 2, how: Native,
+        signature: "(path as xs:string, options as (map(*) | xs:integer)? := {}) as xs:string*" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "dir-separator", min: 0, max: 0, how: Native,
+        signature: "() as xs:string" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "exists", min: 1, max: 1, how: Native,
+        signature: "(path as xs:string) as xs:boolean" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "is-absolute", min: 1, max: 1, how: Native,
+        signature: "(path as xs:string) as xs:boolean" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "is-dir", min: 1, max: 1, how: Native,
+        signature: "(path as xs:string) as xs:boolean" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "is-file", min: 1, max: 1, how: Native,
+        signature: "(path as xs:string) as xs:boolean" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "last-modified", min: 1, max: 1, how: Native,
+        signature: "(path as xs:string) as xs:dateTime" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "line-separator", min: 0, max: 0, how: Native,
+        signature: "() as xs:string" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "list", min: 1, max: 3, how: Native,
+        signature: "(dir as xs:string, recursive as xs:boolean := false(), pattern as xs:string? := ()) as xs:string*" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "list-roots", min: 0, max: 0, how: Native,
+        signature: "() as xs:string*" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "move", min: 2, max: 2, how: Native,
+        signature: "(source as xs:string, target as xs:string) as empty-sequence()" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "name", min: 1, max: 1, how: Native,
+        signature: "(path as xs:string) as xs:string" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "parent", min: 1, max: 1, how: Native,
+        signature: "(path as xs:string) as xs:string?" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "path-separator", min: 0, max: 0, how: Native,
+        signature: "() as xs:string" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "path-to-native", min: 1, max: 1, how: Native,
+        signature: "(path as xs:string) as xs:string" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "path-to-uri", min: 1, max: 1, how: Native,
+        signature: "(path as xs:string) as xs:anyURI" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "read-binary", min: 1, max: 3, how: Native,
+        signature: "(file as xs:string, offset as xs:integer? := 0, length as xs:integer? := ()) as xs:base64Binary" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "read-text", min: 1, max: 3, how: Native,
+        signature: r#"(file as xs:string, encoding as (xs:string | map(*))? := (), fallback as xs:boolean := false()) as xs:string"# },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "read-text-lines", min: 1, max: 3, how: Native,
+        signature: r#"(file as xs:string, encoding as (xs:string | map(*))? := (), fallback as xs:boolean := false()) as xs:string*"# },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "resolve-path", min: 1, max: 2, how: Native,
+        signature: "(path as xs:string, base as xs:string? := ()) as xs:string" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "size", min: 1, max: 2, how: Native,
+        signature: "(file as xs:string, recursive as xs:boolean := false()) as xs:integer" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "temp-dir", min: 0, max: 0, how: Native,
+        signature: "() as xs:string" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "write", min: 2, max: 3, how: Native,
+        signature: "(file as xs:string, items as item()*, params as item()? := ()) as empty-sequence()" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "write-binary", min: 2, max: 3, how: Native,
+        signature: "(file as xs:string, value as (xs:base64Binary | xs:hexBinary), offset as xs:integer? := ()) as empty-sequence()" },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "write-text", min: 2, max: 3, how: Native,
+        signature: r#"(file as xs:string, value as xs:string, encoding as xs:string? := "UTF-8") as empty-sequence()"# },
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    Row { prefix: "file", name: "write-text-lines", min: 2, max: 3, how: Native,
+        signature: r#"(file as xs:string, lines as xs:string*, encoding as xs:string? := "UTF-8") as empty-sequence()"# },
     Row { prefix: "fn", name: "QName", min: 2, max: 2, how: Engine,
         signature: "(uri as xs:string?, qname as xs:string) as xs:QName" },
     Row { prefix: "fn", name: "abs", min: 1, max: 1, how: Engine,

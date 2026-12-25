@@ -1199,6 +1199,8 @@ pub struct DynamicContext<'d, 'g> {
     regex_groups: Rc<[Option<Capture>]>,
     environment: Option<Rc<BTreeMap<String, String>>>,
     text: Option<Rc<dyn TextResolver + 'd>>,
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    file_dir: Option<std::path::PathBuf>,
     /// Whether this runs code that the caller does not trust. It sees
     /// the documents and collections of the caller, and nothing else.
     #[cfg_attr(
@@ -1262,6 +1264,8 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
             regex_groups: Rc::default(),
             environment: None,
             text: None,
+            #[cfg(all(feature = "std", not(target_os = "unknown")))]
+            file_dir: None,
             sandboxed: false,
             collections: Rc::default(),
             #[cfg(any(feature = "xquery", feature = "xslt"))]
@@ -1312,6 +1316,8 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
             regex_groups: Rc::default(),
             environment: None,
             text: None,
+            #[cfg(all(feature = "std", not(target_os = "unknown")))]
+            file_dir: None,
             sandboxed: false,
             collections: Rc::default(),
             #[cfg(any(feature = "xquery", feature = "xslt"))]
@@ -1608,11 +1614,42 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
         self
     }
 
+    /// Grants access to the EXPath File Module rooted at `dir`.
+    /// Relative paths resolve against `dir`. Without this (or inside a
+    /// sandboxed context), all `file:*` calls raise `FODC0016`.
+    ///
+    /// ```
+    /// use exege::xdm::DocSet;
+    /// use exege::xpath::{parse, DynamicContext};
+    /// let ctx = DynamicContext::new(DocSet::new())
+    ///     .with_file_dir(".");
+    /// let v = parse(
+    ///     "Q{http://expath.org/ns/file}exists('Cargo.toml')",
+    /// )?
+    /// .evaluate(&ctx)?;
+    /// assert_eq!(v.first().unwrap().as_atomic().unwrap().to_xpath_string(), "true");
+    /// # Ok::<(), exege::Error>(())
+    /// ```
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    pub fn with_file_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.file_dir = Some(dir.into());
+        self
+    }
+
+    #[cfg(all(feature = "std", not(target_os = "unknown")))]
+    pub(crate) fn file_dir(&self) -> Option<&std::path::Path> {
+        if self.sandboxed { None } else { self.file_dir.as_deref() }
+    }
+
     /// Takes away the access to external resources (F&O 4.0 §1.8).
     pub(crate) fn sandbox(mut self) -> Self {
         self.sandboxed = true;
         self.text = None;
         self.environment = None;
+        #[cfg(all(feature = "std", not(target_os = "unknown")))]
+        {
+            self.file_dir = None;
+        }
         #[cfg(feature = "xquery")]
         {
             self.modules = None;
@@ -1853,6 +1890,8 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
             regex_groups: self.regex_groups.clone(),
             environment: self.environment.clone(),
             text: self.text.clone(),
+            #[cfg(all(feature = "std", not(target_os = "unknown")))]
+            file_dir: self.file_dir.clone(),
             sandboxed: self.sandboxed,
             collections: self.collections.clone(),
             #[cfg(any(feature = "xquery", feature = "xslt"))]

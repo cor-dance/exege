@@ -20,6 +20,7 @@ use super::serialize::OUTPUT_NS;
 use super::*;
 use crate::xpath::parser::{Signature, sequence_type, signature};
 
+pub(super) mod binary;
 mod csv;
 mod dates;
 mod deep_equal;
@@ -27,6 +28,8 @@ mod deep_equal;
 pub(super) mod dtd;
 mod elements;
 mod entities;
+#[cfg(all(feature = "std", not(target_os = "unknown")))]
+mod file;
 mod graphemes;
 mod hash;
 #[cfg(feature = "html")]
@@ -109,8 +112,11 @@ pub(super) struct Cache {
 fn prefix(uri: &str) -> Option<&'static str> {
     Some(match uri {
         FN_NS => "fn",
+        binary::BIN_NS => "bin",
         MAP_NS => "map",
         ARRAY_NS => "array",
+        #[cfg(all(feature = "std", not(target_os = "unknown")))]
+        file::FILE_NS => "file",
         #[cfg(feature = "std")]
         mathfn::MATH_NS => "math",
         _ => return None,
@@ -189,7 +195,7 @@ pub(super) fn find(
     local: &str,
     ctx: &DynamicContext<'_, '_>,
 ) -> Result<Option<Rc<Function>>> {
-    if ctx.static_ctx.xpath31 {
+    if ctx.static_ctx.xpath31 && uri != binary::BIN_NS {
         return Ok(None);
     }
     let Some(i) = row(uri, local) else { return Ok(None) };

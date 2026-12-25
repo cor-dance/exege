@@ -201,6 +201,9 @@ pub(super) fn call<'g>(
 ) -> Result<Sequence> {
     let c = Call { vals, ctx, host };
     match prefix {
+        "bin" => binary::call(name, &c),
+        #[cfg(all(feature = "std", not(target_os = "unknown")))]
+        "file" => file::call(name, &c),
         "map" => map(name, &c),
         "array" => arrays(name, &c),
         _ => functions(name, &c),

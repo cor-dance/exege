@@ -82,6 +82,7 @@ fn needs(doc: &Document<'_>, parent: NodeId, xq31: bool) -> Needs {
             }
             "feature" => {
                 any(&[
+                    "binary",
                     "higherOrderFunctions",
                     "moduleImport",
                     "serialization",
@@ -94,6 +95,7 @@ fn needs(doc: &Document<'_>, parent: NodeId, xq31: bool) -> Needs {
                     && any(&[
                         "advanced-uca-fallback",
                         "dtd-validation-option",
+                        "expath-file",
                         "fn-invisible-xml",
                         "infoset-dtd",
                         "namespace-axis",
@@ -122,6 +124,7 @@ fn run_case(
     envs: &Envs,
     path: &Path,
     xq31: bool,
+    sandpit: Option<&Path>,
 ) -> Verdict {
     let base = path.parent().unwrap();
     let env = match case_env(doc, case, envs, base) {
@@ -229,6 +232,11 @@ fn run_case(
         .with_text_resolver(Rc::new(Files {
             resources: env.resources.clone(),
         }));
+    if env.sandpit.is_some() {
+        if let Some(dir) = sandpit {
+            ctx = ctx.with_file_dir(dir);
+        }
+    }
     let child = |name| {
         elements(doc, case).find(|&id| doc.node_name(id) == name).unwrap()
     };
@@ -387,8 +395,18 @@ fn run_set(
     let mut envs = named_envs(&doc, base);
     envs.extend(catalog_envs.iter().cloned());
     let set = needs(&doc, root, xq31);
-    let cases =
-        elements(&doc, root).filter(|&id| doc.node_name(id) == "test-case");
+    let cases: Vec<_> =
+        elements(&doc, root).filter(|&id| doc.node_name(id) == "test-case").collect();
+    let sandpit_dir = envs
+        .iter()
+        .find_map(|(_, r)| r.as_ref().ok()?.sandpit.clone())
+        .map(|src| {
+            let cwd = std::env::current_dir().unwrap();
+            let dst = cwd.join("target/sandpit-run").join(name).join("sandpit");
+            let _ = fs::remove_dir_all(dst.parent().unwrap());
+            let _ = copy_dir(&src, &dst);
+            dst
+        });
     for case in cases {
         let label = doc.attribute(case, "name").unwrap();
         let own = needs(&doc, case, xq31);
@@ -401,7 +419,15 @@ fn run_set(
             Some(reason) => Skip(reason),
             // A panic fails this case even if it expected an error.
             None => catch_unwind(AssertUnwindSafe(|| {
-                run_case(strings, &doc, case, &envs, path, xq31)
+                run_case(
+                    strings,
+                    &doc,
+                    case,
+                    &envs,
+                    path,
+                    xq31,
+                    sandpit_dir.as_deref(),
+                )
             }))
             .unwrap_or_else(|_| Fail("panic".into())),
         };
@@ -426,8 +452,25 @@ fn run_set(
             report.xquery_only.add(score);
         }
     }
+    if let Some(dir) = sandpit_dir {
+        let _ = fs::remove_dir_all(dir.parent().unwrap_or(&dir));
+    }
     *progress.lock().unwrap() = None;
     report
+}
+
+fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let target = dst.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
 }
 
 /// Prints the failures and totals.

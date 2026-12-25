@@ -49,6 +49,7 @@ pub struct Env {
     pub default_collation: Option<String>,
     pub context_item: Option<String>,
     pub collections: Vec<Collection>,
+    pub sandpit: Option<PathBuf>,
     /// Something only the XQuery runner sets up.
     pub xquery_only: Option<&'static str>,
 }
@@ -199,6 +200,10 @@ pub fn environment(
                     });
                 }
                 env.formats.push((name, props));
+            }
+            "sandpit" => {
+                env.sandpit =
+                    Some(base.join(attr(child, "path").unwrap_or_default()));
             }
             other => return Err(format!("environment {other}")),
         }
@@ -490,8 +495,11 @@ pub fn check(
         }
         "error" => {
             let code = doc.attribute(id, "code").unwrap();
+            let short = code
+                .strip_prefix("Q{http://www.w3.org/2005/xqt-errors}")
+                .unwrap_or(&code);
             let late = match (actual, serialize) {
-                (Ok(seq), Some(f)) if code.starts_with("SE") => {
+                (Ok(seq), Some(f)) if short.starts_with("SE") => {
                     f(seq).err().map(Err)
                 }
                 _ => None,
@@ -499,7 +507,7 @@ pub fn check(
             return match late.as_ref().unwrap_or(actual) {
                 Err(e)
                     if code == "*"
-                        || code == e.code().as_str()
+                        || short == e.code().as_str()
                         || user_code(e) == Some(code.as_str()) =>
                 {
                     Pass
