@@ -536,13 +536,13 @@ impl Params {
         }
         // For HTML, `version` is the HTML version unless `html-version`
         // says otherwise.
-        if let Some(v) = output.get("output-version") {
+        if let Some(v) =
+            output.get("output-version").or_else(|| output.get("version"))
+        {
             p.version = v.to_string();
-            if output.get("html-version").is_none() {
+            if output.get("html-version").is_none() && p.method == Method::Html {
                 if let Ok(v) = v.parse() {
-                    if p.method != Method::Xml {
-                        p.html_version = v;
-                    }
+                    p.html_version = v;
                 }
             }
         }
@@ -1639,12 +1639,13 @@ impl Writer<'_, '_, '_, '_> {
         let xhtml = self.p.method == Method::Xhtml
             && (uri == XHTML_NS
                 || (uri.is_empty() && self.p.html_version >= 5.0));
-        if ((self.p.method == Method::Html && lname == "html")
+        if ((self.p.method == Method::Html
+            && lname == "html"
+            && self.p.doctype_public.is_none())
             || (xhtml && lname == "html"))
             && !self.doctype_done
             && self.p.html_version >= 5.0
             && self.p.doctype_system.is_none()
-            && self.p.doctype_public.is_none()
         {
             self.out.push_str("<!DOCTYPE ");
             self.out.push_str(if xhtml { local } else { "html" });

@@ -232,10 +232,10 @@ pub(super) const ROWS: &[Row] = &[
         signature: "(file as xs:string, offset as xs:integer? := 0, length as xs:integer? := ()) as xs:base64Binary" },
     #[cfg(all(feature = "std", not(target_os = "unknown")))]
     Row { prefix: "file", name: "read-text", min: 1, max: 3, how: Native,
-        signature: r#"(file as xs:string, encoding as (xs:string | map(*))? := (), fallback as xs:boolean := false()) as xs:string"# },
+        signature: r#"(file as xs:string, encoding as (xs:string | map(*))? := (), fallback as xs:boolean? := ()) as xs:string"# },
     #[cfg(all(feature = "std", not(target_os = "unknown")))]
     Row { prefix: "file", name: "read-text-lines", min: 1, max: 3, how: Native,
-        signature: r#"(file as xs:string, encoding as (xs:string | map(*))? := (), fallback as xs:boolean := false()) as xs:string*"# },
+        signature: r#"(file as xs:string, encoding as (xs:string | map(*))? := (), fallback as xs:boolean? := ()) as xs:string*"# },
     #[cfg(all(feature = "std", not(target_os = "unknown")))]
     Row { prefix: "file", name: "resolve-path", min: 1, max: 2, how: Native,
         signature: "(path as xs:string, base as xs:string? := ()) as xs:string" },

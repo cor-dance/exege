@@ -56,13 +56,21 @@ fn normalize_newlines(s: &str) -> String {
     out
 }
 
+fn is_valid_xml10_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
+    )
+}
+
 fn is_valid_xml10(s: &str) -> bool {
-    s.chars().all(|c| {
-        matches!(
-            c as u32,
-            0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
-        )
-    })
+    s.chars().all(is_valid_xml10_char)
+}
+
+fn replace_invalid_xml10(s: &str) -> String {
+    s.chars()
+        .map(|c| if is_valid_xml10_char(c) { c } else { '\u{FFFD}' })
+        .collect()
 }
 
 fn is_cyclic_target(src: &Path, dst: &Path) -> bool {
@@ -306,6 +314,7 @@ fn collect_descendants(
     max_depth: Option<i64>,
     depth: i64,
     filter: Option<&Item>,
+    recurse: Option<&Item>,
     ctx: &DynamicContext<'_, '_>,
     out: &mut Vec<String>,
 ) -> Result<()> {
@@ -330,10 +339,27 @@ fn collect_descendants(
             }
         };
         if keep {
-            out.push(s);
+            out.push(s.clone());
         }
         if is_dir && max_depth.is_none_or(|m| depth < m) {
-            collect_descendants(&path, max_depth, depth + 1, filter, ctx, out)?;
+            let should_recurse = match recurse {
+                None => true,
+                Some(f) => {
+                    let res = eval_call_item(f, &[str_seq(&s)], ctx, None)?;
+                    matches!(res.first().and_then(Item::as_atomic), Some(Atomic::Boolean(true)))
+                }
+            };
+            if should_recurse {
+                collect_descendants(
+                    &path,
+                    max_depth,
+                    depth + 1,
+                    filter,
+                    recurse,
+                    ctx,
+                    out,
+                )?;
+            }
         }
     }
     Ok(())
@@ -363,18 +389,35 @@ fn copy_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+fn bom_for(enc: Encoding) -> &'static [u8] {
+    match enc {
+        Encoding::Utf8 => &[0xEF, 0xBB, 0xBF],
+        Encoding::Utf16 | Encoding::Utf16Be => &[0xFE, 0xFF],
+        Encoding::Utf16Le => &[0xFF, 0xFE],
+        _ => &[],
+    }
+}
+
 fn serialize_items(
     items: &Sequence,
     params_arg: Option<&Sequence>,
+    target_empty: bool,
     ctx: &DynamicContext<'_, '_>,
 ) -> Result<Vec<u8>> {
     let mut args = vec![items.clone()];
     let mut enc_name = None;
+    let mut want_bom = false;
     if let Some(seq) = params_arg {
         if !seq.is_empty() {
             if let Some(Item::Map(m)) = seq.first() {
                 if let Some(v) = m.get(&Atomic::string("encoding")) {
                     enc_name = v.first().and_then(Item::as_atomic).map(Atomic::to_xpath_string);
+                }
+                if let Some(v) = m.get(&Atomic::string("byte-order-mark")) {
+                    want_bom = matches!(
+                        v.first().and_then(Item::as_atomic),
+                        Some(Atomic::Boolean(true))
+                    );
                 }
             }
             args.push(seq.clone());
@@ -389,7 +432,17 @@ fn serialize_items(
         .map(|e| Encoding::parse(e).map_err(|_| file_err("unknown-encoding", format!("unknown encoding '{e}'"))))
         .transpose()?
         .unwrap_or(Encoding::Utf8);
-    encode_str(&text, enc)
+    let mut bytes = encode_str(&text, enc)?;
+    if want_bom && target_empty {
+        let bom = bom_for(enc);
+        if !bom.is_empty() && !bytes.starts_with(bom) {
+            let mut with_bom = Vec::with_capacity(bom.len() + bytes.len());
+            with_bom.extend_from_slice(bom);
+            with_bom.extend_from_slice(&bytes);
+            bytes = with_bom;
+        }
+    }
+    Ok(bytes)
 }
 
 fn write_bytes(target: &Path, data: &[u8], append: bool) -> Result<()> {
@@ -442,12 +495,18 @@ fn read_text_file(
             return Err(file_err("io-error", "failed to decode file contents"));
         }
     };
-    if !fallback && !is_valid_xml10(&text) {
-        return Err(file_err(
-            "io-error",
-            "file contains invalid XML 1.0 character",
-        ));
-    }
+    let text = if !is_valid_xml10(&text) {
+        if fallback {
+            replace_invalid_xml10(&text)
+        } else {
+            return Err(file_err(
+                "io-error",
+                "file contains invalid XML 1.0 character",
+            ));
+        }
+    } else {
+        text
+    };
     Ok(if norm { normalize_newlines(&text) } else { text })
 }
 
@@ -581,6 +640,17 @@ fn make_temp(base: &Path, prefix: &str, suffix: &str, dir: Option<&str>, is_dir:
 }
 
 pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
+    if name == "resolve-path" {
+        if let Some(b) = c.string(1) {
+            let decoded = strip_file_uri(&b)?;
+            if !Path::new(&decoded).is_absolute() {
+                return Err(file_err(
+                    "is-relative",
+                    format!("base path is relative: {b}"),
+                ));
+            }
+        }
+    }
     let Some(base) = c.ctx.file_dir() else {
         return Err(untrusted("the file module"));
     };
@@ -590,7 +660,19 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
         "path-separator" => Ok(str_seq(if cfg!(windows) { ";" } else { ":" })),
         "temp-dir" => Ok(str_seq(&dir_string(&std::env::temp_dir()))),
         "current-dir" => Ok(str_seq(&dir_string(base))),
-        "base-dir" => Ok(str_seq(&dir_string(base))),
+        "base-dir" => {
+            if let Some(uri) = c.ctx.static_ctx.base_uri() {
+                if let Ok(path_str) = strip_file_uri(uri) {
+                    if uri.starts_with("file:") {
+                        let p = Path::new(&path_str);
+                        if let Some(parent) = p.parent() {
+                            return Ok(str_seq(&dir_string(parent)));
+                        }
+                    }
+                }
+            }
+            Ok(str_seq(&dir_string(base)))
+        }
         "list-roots" => Ok(str_seq("/")),
         "is-absolute" => {
             let raw = require_path(c, 0)?;
@@ -616,6 +698,11 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
             let n = p
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
+                .or_else(|| {
+                    resolve(base, &raw)
+                        .ok()
+                        .and_then(|r| r.file_name().map(|s| s.to_string_lossy().into_owned()))
+                })
                 .unwrap_or_default();
             Ok(str_seq(&n))
         }
@@ -660,7 +747,14 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
                             format!("base path is relative: {b}"),
                         ));
                     }
-                    normalize(bp)
+                    let norm = normalize(bp);
+                    if !decoded.ends_with('/')
+                        && !decoded.ends_with(std::path::MAIN_SEPARATOR)
+                    {
+                        norm.parent().map_or_else(|| norm.clone(), Path::to_path_buf)
+                    } else {
+                        norm
+                    }
                 }
                 None => base.to_path_buf(),
             };
@@ -726,6 +820,7 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
             check_exists_dir(&p)?;
             let mut max_depth = None;
             let mut filter = None;
+            let mut recurse = None;
             if let Some(first) = c.vals.get(1).and_then(Sequence::first) {
                 match first {
                     Item::Map(m) => {
@@ -736,6 +831,9 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
                         }
                         if let Some(v) = m.get(&Atomic::string("filter")) {
                             filter = v.first().cloned();
+                        }
+                        if let Some(v) = m.get(&Atomic::string("recurse")) {
+                            recurse = v.first().cloned();
                         }
                     }
                     Item::Atomic(Atomic::Integer(n)) => {
@@ -751,6 +849,7 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
                     max_depth,
                     0,
                     filter.as_ref(),
+                    recurse.as_ref(),
                     c.ctx,
                     &mut out,
                 )?;
@@ -837,8 +936,17 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
             let p = resolve(base, &require_path(c, 0)?)?;
             let value = c.string(1).unwrap_or_default();
             let enc = file_enc(c.string(2))?;
-            let bytes = encode_str(&value, enc)?;
-            write_bytes(&p, &bytes, name == "append-text")?;
+            let append = name == "append-text";
+            let is_empty_target = !append
+                || fs::metadata(&p).map_or(true, |m| m.len() == 0);
+            let mut bytes = encode_str(&value, enc)?;
+            if enc == Encoding::Utf16 && is_empty_target {
+                let mut with_bom = Vec::with_capacity(2 + bytes.len());
+                with_bom.extend_from_slice(&[0xFE, 0xFF]);
+                with_bom.extend_from_slice(&bytes);
+                bytes = with_bom;
+            }
+            write_bytes(&p, &bytes, append)?;
             Ok(Sequence::empty())
         }
         "write-text-lines" | "append-text-lines" => {
@@ -859,8 +967,12 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
         }
         "write" | "append" => {
             let p = resolve(base, &require_path(c, 0)?)?;
-            let bytes = serialize_items(&c.vals[1], c.vals.get(2), c.ctx)?;
-            write_bytes(&p, &bytes, name == "append")?;
+            let append = name == "append";
+            let target_empty =
+                !append || fs::metadata(&p).map_or(true, |m| m.len() == 0);
+            let bytes =
+                serialize_items(&c.vals[1], c.vals.get(2), target_empty, c.ctx)?;
+            write_bytes(&p, &bytes, append)?;
             Ok(Sequence::empty())
         }
         "create-dir" => {
@@ -948,6 +1060,9 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
             }
             if dst.is_dir() && src.is_file() {
                 return Err(file_err("is-dir", "target is a directory"));
+            }
+            if src == dst {
+                return Ok(Sequence::empty());
             }
             if dst.exists() && dst.is_file() {
                 let _ = fs::remove_file(&dst);

@@ -714,6 +714,7 @@ fn parsing(c: &Call<'_, '_, '_>, without: &[&str]) -> Result<Options> {
                 format!("unknown xsd-validation '{v}'"),
             ));
         }
+        #[cfg(not(feature = "xml"))]
         if v != "skip" {
             return Err(Error::new(
                 ErrorCode::Fodc0009,
@@ -740,11 +741,14 @@ fn strips(o: &Options) -> Result<bool> {
 /// a space in it.
 fn variant(o: &Options, uri: &str) -> Result<String> {
     let on = |name| u8::from(o.boolean(name, false));
+    let xsd = o.string("xsd-validation").unwrap_or_default();
     Ok(format!(
-        "{} {} {} {uri}",
+        "{} {} {} {} {} {uri}",
         u8::from(strips(o)?),
         on("trust-external"),
         on("dtd-validation"),
+        on("use-xsi-schema-location"),
+        xsd.replace(' ', "_"),
     ))
 }
 
@@ -752,9 +756,11 @@ fn doc(c: &Call<'_, '_, '_>, o: &Options) -> Result<Sequence> {
     let strip = strips(o)?;
     let Some(uri) = c.string(0) else { return Ok(Sequence::empty()) };
     let include = o.boolean("xinclude", false);
-    let special = ["trust-external", "dtd-validation"]
-        .into_iter()
-        .any(|name| o.boolean(name, false));
+    let xsd = o.string("xsd-validation").is_some_and(|v| v != "skip");
+    let special = xsd
+        || ["trust-external", "dtd-validation"]
+            .into_iter()
+            .any(|name| o.boolean(name, false));
     if !strip && !include && !special {
         return c.engine("doc", 1);
     }
@@ -769,7 +775,7 @@ fn doc(c: &Call<'_, '_, '_>, o: &Options) -> Result<Sequence> {
     let text = decode(&data, None)
         .ok_or_else(|| Error::new(ErrorCode::Fodc0002, "bad encoding"))?;
     document(&text, o, false, Some(&uri), c).map_err(|e| match e.code() {
-        ErrorCode::Fodc0006 => invalid(e),
+        ErrorCode::Fodc0006 | ErrorCode::Fodc0014 => invalid(e),
         _ => e,
     })
 }
@@ -1056,7 +1062,30 @@ fn document(
     for id in blank {
         doc.unlink(id);
     }
+    let validated_types = if let Some(v) =
+        o.string("xsd-validation").filter(|v| v != "skip")
+    {
+        validate_doc(&mut doc, &v, o, base.as_deref(), c)?
+    } else {
+        BTreeMap::new()
+    };
     let node = doc.document_node();
+    if !validated_types.is_empty() {
+        if let Some(url) = url {
+            doc.set_url(url);
+        }
+        let id = c.ctx.docs.store_detached(
+            doc,
+            fragment,
+            url.or(base.as_deref()),
+            crate::xdm::Detached {
+                holder: false,
+                isolated: Vec::new(),
+                types: validated_types,
+            },
+        );
+        return Ok(Node::dom(id, node).into());
+    }
     if let Some(url) = url {
         doc.set_url(url);
         let id = c.ctx.docs.add_variant(doc, &variant(o, url)?);
@@ -1064,6 +1093,123 @@ fn document(
     }
     let id = c.ctx.docs.store_created(doc, fragment, base.as_deref());
     Ok(Sequence::from(Node::dom(id, node)))
+}
+
+#[cfg(feature = "xml")]
+fn validate_doc(
+    doc: &mut Document<'_>,
+    mode_str: &str,
+    o: &Options,
+    base: Option<&str>,
+    c: &Call<'_, '_, '_>,
+) -> Result<BTreeMap<exi::dom::NodeId, OwnedName>> {
+    use exi::validate::ValidationMode;
+    const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+    let invalid = |msg: String| Error::new(ErrorCode::Fodc0014, msg);
+    let (mode, type_name) = if let Some(t) = mode_str.strip_prefix("type ") {
+        let t = t.trim();
+        let qn = if let Some(rest) = t.strip_prefix("Q{") {
+            let (uri, local) = rest
+                .split_once('}')
+                .ok_or_else(|| invalid(format!("invalid type '{t}'")))?;
+            OwnedName::new(uri, local)
+        } else if let Some((pfx, local)) = t.split_once(':') {
+            let uri = c
+                .ctx
+                .static_ctx
+                .namespace_uri(pfx)
+                .ok_or_else(|| invalid(format!("unbound prefix '{pfx}'")))?;
+            OwnedName::new(uri, local)
+        } else {
+            OwnedName::new(c.ctx.static_ctx.default_element_namespace(), t)
+        };
+        (ValidationMode::Strict, Some(qn))
+    } else if mode_str == "lax" {
+        (ValidationMode::Lax, None)
+    } else {
+        (ValidationMode::Strict, None)
+    };
+    let Some(el) = doc.root() else {
+        return Err(invalid("document has no element child".into()));
+    };
+    let mut schema = c.ctx.static_ctx.schema().cloned();
+    if schema.is_none() && type_name.as_ref().is_some_and(|q| q.as_name().uri() == XS_NS) {
+        if let Ok(builtin) = exi::grammar::GrammarSet::builtin_types() {
+            schema = Some(alloc::sync::Arc::new(builtin));
+        }
+    }
+    if o.boolean("use-xsi-schema-location", false) {
+        let mut locs: Vec<String> = Vec::new();
+        let view = TreeView::new(doc);
+        for attr in doc.attributes(el) {
+            let Some(q) = view.node_name(attr) else { continue };
+            if q.uri() == XSI && q.local_name() == "schemaLocation" {
+                let text = doc.content(attr);
+                let parts: Vec<&str> = text.split_whitespace().collect();
+                for pair in parts.chunks(2) {
+                    if let Some(loc) = pair.get(1) {
+                        locs.push((*loc).to_string());
+                    }
+                }
+            } else if q.uri() == XSI
+                && q.local_name() == "noNamespaceSchemaLocation"
+            {
+                for loc in doc.content(attr).split_whitespace() {
+                    locs.push(loc.to_string());
+                }
+            }
+        }
+        if !locs.is_empty() {
+            let mut compiler = exi::xsd::XsdCompiler::new();
+            let mut loaded: Vec<(String, Vec<u8>)> = Vec::new();
+            for loc in locs {
+                let resolved = uri::resolve_ref(&loc, base).unwrap_or(loc);
+                if let Ok(data) = bytes(&resolved, c) {
+                    loaded.push((resolved, data));
+                }
+            }
+            if !loaded.is_empty() {
+                let mut roots = Vec::new();
+                for (u, data) in &loaded {
+                    compiler = compiler.document(u.as_str(), data);
+                    roots.push(u.as_str());
+                }
+                if let Ok(compiled) = compiler.compile_documents(roots) {
+                    schema = Some(alloc::sync::Arc::new(compiled));
+                }
+            }
+        }
+    }
+    let Some(schema) = schema else {
+        return if mode == ValidationMode::Lax {
+            Ok(BTreeMap::new())
+        } else {
+            Err(invalid("no schema available for validation".into()))
+        };
+    };
+    let Some(strings) = c.ctx.docs.strings() else {
+        return Err(Error::new(ErrorCode::Fodc0009, "no string table"));
+    };
+    let expected_type = type_name
+        .as_ref()
+        .and_then(|q| schema.type_id(q.as_name().uri(), q.as_name().local_name()));
+    if type_name.is_some() && expected_type.is_none() {
+        return Err(Error::new(
+            ErrorCode::Fodc0008,
+            "unknown validation type",
+        ));
+    }
+    let grammars = schema
+        .attach(strings)
+        .map_err(|e| invalid(e.to_string()))?;
+    let res = doc
+        .validate_node(el, &grammars, mode, expected_type)
+        .map_err(|e| invalid(e.to_string()))?;
+    let mut types = BTreeMap::new();
+    for (nid, tn) in res.element_types.into_iter().chain(res.attribute_types) {
+        types.insert(nid, tn);
+    }
+    Ok(types)
 }
 
 #[cfg(not(feature = "xml"))]
