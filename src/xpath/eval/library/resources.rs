@@ -219,20 +219,6 @@ fn xsd_validator(
   <xs:attribute name="id" type="xs:ID"/>
 </xs:schema>"#;
 
-    let mode = match o.string("validation-mode").as_deref() {
-        None | Some("strict") => exi::validate::ValidationMode::Strict,
-        Some("lax") => exi::validate::ValidationMode::Lax,
-        Some(other) => {
-            return Err(Error::new(
-                ErrorCode::Fodc0008,
-                format!("unknown validation-mode '{other}'"),
-            ));
-        }
-    };
-    let return_typed_node = o.boolean("return-typed-node", true);
-    let return_error_details = o.boolean("return-error-details", false);
-    let use_imported = o.boolean("use-imported-schema", true);
-
     let type_name = match o.get("type").and_then(Sequence::first) {
         None => None,
         Some(Item::Atomic(Atomic::QName(q))) => Some(q.clone()),
@@ -243,6 +229,22 @@ fn xsd_validator(
             ));
         }
     };
+    let mode = match o.string("validation-mode").as_deref() {
+        None | Some("strict") => exi::validate::ValidationMode::Strict,
+        Some("lax") => exi::validate::ValidationMode::Lax,
+        Some("by-type") if type_name.is_some() => {
+            exi::validate::ValidationMode::Strict
+        }
+        Some(other) => {
+            return Err(Error::new(
+                ErrorCode::Fodc0008,
+                format!("unknown validation-mode '{other}'"),
+            ));
+        }
+    };
+    let return_typed_node = o.boolean("return-typed-node", true);
+    let return_error_details = o.boolean("return-error-details", false);
+    let use_imported = o.boolean("use-imported-schema", true);
 
     let schema_docs: Vec<(String, Vec<u8>)> = match o.get("schema") {
         Some(seq) if !seq.is_empty() => {
@@ -260,7 +262,31 @@ fn xsd_validator(
             }
             out
         }
-        _ => Vec::new(),
+        _ => {
+            let mut out = Vec::new();
+            #[cfg(feature = "xquery")]
+            if let (Some(seq), Some(resolver)) =
+                (o.get("schema-location"), c.ctx.modules.as_ref())
+            {
+                let locs: Vec<String> = seq
+                    .iter()
+                    .filter_map(|it| it.as_atomic().map(Atomic::to_xpath_string))
+                    .collect();
+                for (loc, bytes) in resolver.schemas("", &locs)? {
+                    if !out.iter().any(|(u, _)| u == &loc) {
+                        out.push((loc, bytes));
+                    }
+                }
+                for loc in &locs {
+                    for (u, bytes) in resolver.schemas(loc, &locs)? {
+                        if !out.iter().any(|(k, _)| k == &u) {
+                            out.push((u, bytes));
+                        }
+                    }
+                }
+            }
+            out
+        }
     };
 
     let schema = if !schema_docs.is_empty() {
@@ -447,7 +473,6 @@ pub(in crate::xpath::eval) fn xsd_validate(
         (copied_el.unwrap(), doc.document_node())
     } else {
         let copy = doc.import(view.document(), *src_node, true)?;
-        doc.set_root(copy)?;
         for ns in view.namespace_nodes(*src_node) {
             let prefix = ns.prefix().unwrap_or("");
             if prefix != "xml"
@@ -492,7 +517,7 @@ pub(in crate::xpath::eval) fn xsd_validate(
                     types.insert(el_id, q.clone());
                     let doc_id = ctx.docs.store_detached(
                         doc,
-                        !is_doc,
+                        false,
                         None,
                         Detached { holder: false, isolated: Vec::new(), types },
                     );
@@ -521,7 +546,7 @@ pub(in crate::xpath::eval) fn xsd_validate(
                 }
                 let doc_id = ctx.docs.store_detached(
                     doc,
-                    !is_doc,
+                    false,
                     None,
                     Detached { holder: false, isolated: Vec::new(), types },
                 );

@@ -453,7 +453,12 @@ fn link_types_and_ctors(modules: &mut [Module]) -> Result<Vec<RecordCheck>> {
             ctors.push(Function {
                 name: rd.name.clone(),
                 params,
-                ret: None,
+                ret: Some(crate::xpath::SequenceType::Items {
+                    item: crate::xpath::ItemType::Atomic(braced_qname(
+                        &rd.name,
+                    )),
+                    occurrence: crate::xpath::Occurrence::One,
+                }),
                 body: Some(Expr::Sequence(Vec::new())),
                 ctor: Some(Ctor::Record(rd.name.clone())),
                 annotations: Vec::new(),

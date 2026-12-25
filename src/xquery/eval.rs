@@ -268,7 +268,6 @@ fn validate(
             (copied_el, doc.document_node())
         } else {
             let copy = doc.import(view.document(), src_node, true)?;
-            doc.set_root(copy)?;
             for ns in view.namespace_nodes(src_node) {
                 let prefix = ns.prefix().unwrap_or("");
                 if prefix != "xml"
@@ -354,7 +353,7 @@ fn validate(
         }
         let doc_id = ctx.docs().store_detached(
             doc,
-            !is_doc,
+            false,
             None,
             Detached { holder: false, isolated: Vec::new(), types },
         );
