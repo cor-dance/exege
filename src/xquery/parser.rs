@@ -723,18 +723,30 @@ impl Parser<'_> {
                 || (mode && self.peek_at(2) != Some(&TokenKind::LParen))
             {
                 self.advance(1);
-                if self.eat_kw("type") {
-                    self.type_name()?;
-                } else if mode {
-                    self.advance(1);
-                }
-                if self.enclosed()?.is_none() {
+                let mode = if self.eat_kw("type") {
+                    ValidateMode::Type(self.type_name()?)
+                } else if self.eat_kw("lax") {
+                    ValidateMode::Lax
+                } else {
+                    self.eat_kw("strict");
+                    ValidateMode::Strict
+                };
+                let Some(expr) = self.enclosed()? else {
                     return Err(self.err("expected an expression"));
+                };
+                #[cfg(not(feature = "xml"))]
+                {
+                    let _ = (mode, expr);
+                    return Err(error(
+                        ErrorCode::Xqst0075,
+                        "validation requires feature xml",
+                    ));
                 }
-                return Err(error(
-                    ErrorCode::Xqst0075,
-                    "validation is not supported",
-                ));
+                #[cfg(feature = "xml")]
+                return Ok(Some(wrap(XQExpr::Validate {
+                    mode,
+                    expr: Box::new(expr),
+                })));
             }
         }
         if !self.source().starts_with("(#") {

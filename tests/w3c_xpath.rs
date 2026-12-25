@@ -146,7 +146,7 @@ fn run_case(
         return Skip(reason.into());
     }
     let mut sources = Vec::new();
-    for (role, path, uri) in &env.sources {
+    for (role, path, uri, _) in &env.sources {
         match try_read(strings, path) {
             Ok(mut d) => {
                 d.set_url(&uri.clone().unwrap_or_else(|| file_url(path)));
@@ -180,7 +180,8 @@ fn run_case(
         }));
     #[cfg(feature = "xquery")]
     {
-        ctx = ctx.with_module_resolver(Rc::new(Modules::new(doc, case, base)));
+        ctx = ctx
+            .with_module_resolver(Rc::new(Modules::new(doc, case, base, &[])));
     }
     let mut sc = ctx.static_context().clone();
     if let Some(uri) = &env.default_collation {

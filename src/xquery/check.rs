@@ -34,8 +34,9 @@ use crate::xpath::{
 use crate::{Error, ErrorCode, Result};
 
 /// Checks the type a `cast` or `castable` expression names.
-fn cast_target(name: &OwnedName, xpath31: bool) -> Result<()> {
+fn cast_target(name: &OwnedName, statics: &StaticContext) -> Result<()> {
     const XS_NS: &str = "http://www.w3.org/2001/XMLSchema";
+    let xpath31 = statics.is_xpath31();
     let n = name.as_name();
     match (n.uri(), n.local_name()) {
         (XS_NS, "anySimpleType" | "anyAtomicType" | "NOTATION") => {
@@ -46,6 +47,13 @@ fn cast_target(name: &OwnedName, xpath31: bool) -> Result<()> {
             "NMTOKENS" | "IDREFS" | "ENTITIES" | "dateTimeStamp" | "error",
         ) => Ok(()),
         (XS_NS, local) if function_available(XS_NS, local, 1) => Ok(()),
+        (uri, local)
+            if statics
+                .schema()
+                .is_some_and(|s| s.simple_type_id(uri, local).is_some()) =>
+        {
+            Ok(())
+        }
         (uri, local)
             if !xpath31 && crate::xpath::eval::is_record(uri, local) =>
         {
@@ -254,7 +262,7 @@ impl Checker<'_> {
                 if ty.item.is_none() {
                     let target = owned(&ty.name);
                     if self.statics.named_type(&target).is_none() {
-                        cast_target(&target, self.statics.is_xpath31())?;
+                        cast_target(&target, self.statics)?;
                     }
                 }
                 self.expr(expr)
@@ -356,6 +364,37 @@ impl Checker<'_> {
             XQExpr::StringConstructor(parts) => self.parts(parts),
             XQExpr::Check { expr, ty, .. } => {
                 self.ty(Some(ty))?;
+                self.expr(expr)
+            }
+            XQExpr::Validate { mode, expr } => {
+                if let ValidateMode::Type(q) = mode {
+                    const XS_NS: &str = "http://www.w3.org/2001/XMLSchema";
+                    let name = self.statics.resolve_element_name(q)?;
+                    let n = name.as_name();
+                    let builtin = n.uri() == XS_NS
+                        && (matches!(
+                            n.local_name(),
+                            "untyped"
+                                | "anyType"
+                                | "anySimpleType"
+                                | "anyAtomicType"
+                                | "NMTOKENS"
+                                | "IDREFS"
+                                | "ENTITIES"
+                                | "dateTimeStamp"
+                                | "error"
+                        ) || function_available(XS_NS, n.local_name(), 1));
+                    let in_schema = self
+                        .statics
+                        .schema()
+                        .is_some_and(|s| s.has_type(n.uri(), n.local_name()));
+                    if !builtin && !in_schema {
+                        return Err(error(
+                            ErrorCode::Xqst0104,
+                            "unknown type in validate expression",
+                        ));
+                    }
+                }
                 self.expr(expr)
             }
         }

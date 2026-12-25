@@ -38,8 +38,10 @@ pub fn elements<'a>(
 pub struct Env {
     pub namespaces: Vec<(String, String)>,
     pub resources: Vec<(String, PathBuf, Option<String>)>,
-    /// Role, file, and the URI the document claims, if any.
-    pub sources: Vec<(String, PathBuf, Option<String>)>,
+    /// Role, file, the URI the document claims, and validation mode.
+    pub sources: Vec<(String, PathBuf, Option<String>, Option<String>)>,
+    /// Schema namespace URI and file path.
+    pub schemas: Vec<(String, PathBuf)>,
     /// `Some(None)` for `#UNDEFINED`.
     pub static_base: Option<Option<String>>,
     pub params: Vec<(OwnedName, String)>,
@@ -84,6 +86,19 @@ pub fn environment(
             // The fn namespace schema describes json-to-xml output.
             // Untyped results match it without importing it.
             "schema" if attr(child, "uri").as_deref() == Some(FN_NS) => (),
+            "schema" => {
+                if attr(child, "xsd-version").as_deref() == Some("1.1") {
+                    return Err("xsd-version 1.1".into());
+                }
+                if let Some(file) = attr(child, "file") {
+                    env.schemas.push((
+                        attr(child, "uri").unwrap_or_default(),
+                        base.join(file),
+                    ));
+                } else {
+                    return Err("environment schema".into());
+                }
+            }
             "resource" => env.resources.push((
                 match attr(child, "uri").unwrap_or_default() {
                     u if !u.contains(':') => file_url(&base.join(u)),
@@ -92,10 +107,7 @@ pub fn environment(
                 base.join(attr(child, "file").unwrap_or_default()),
                 attr(child, "encoding"),
             )),
-            "source"
-                if attr(child, "validation").is_none()
-                    && attr(child, "file").is_some() =>
-            {
+            "source" if attr(child, "file").is_some() => {
                 let role = attr(child, "role").unwrap_or_default();
                 let by_uri = role.is_empty() && attr(child, "uri").is_some();
                 if role != "." && !role.starts_with('$') && !by_uri {
@@ -105,6 +117,7 @@ pub fn environment(
                     role,
                     base.join(attr(child, "file").unwrap()),
                     attr(child, "uri"),
+                    attr(child, "validation"),
                 ));
             }
             "param" if attr(child, "select").is_some() => {
@@ -203,13 +216,21 @@ pub const CASEBLIND: &str =
     "http://www.w3.org/2010/09/qt-fots-catalog/collation/caseblind";
 pub const HTML_ASCII: &str = "http://www.w3.org/2005/xpath-functions/collation/html-ascii-case-insensitive";
 
-/// The modules a case supplies, by namespace and location.
+/// The modules and schemas a case supplies, by namespace and location.
 #[cfg(feature = "xquery")]
-pub struct Modules(Vec<(String, String, PathBuf)>);
+pub struct Modules {
+    modules: Vec<(String, String, PathBuf)>,
+    schemas: Vec<(String, PathBuf)>,
+}
 
 #[cfg(feature = "xquery")]
 impl Modules {
-    pub fn new(doc: &Document<'_>, case: NodeId, base: &Path) -> Self {
+    pub fn new(
+        doc: &Document<'_>,
+        case: NodeId,
+        base: &Path,
+        schemas: &[(String, PathBuf)],
+    ) -> Self {
         let modules = elements(doc, case)
             .filter(|&id| doc.node_name(id) == "module")
             .map(|id| {
@@ -221,8 +242,53 @@ impl Modules {
                 };
                 (doc.attribute(id, "uri").unwrap(), location, path)
             });
-        Modules(modules.collect())
+        Modules {
+            modules: modules.collect(),
+            schemas: schemas.to_vec(),
+        }
     }
+}
+
+#[cfg(feature = "xquery")]
+pub fn collect_schema_files(
+    path: &Path,
+    out: &mut Vec<(String, Vec<u8>)>,
+) -> Result<(), String> {
+    let loc = file_url(path);
+    if out.iter().any(|(u, _)| u == &loc) {
+        return Ok(());
+    }
+    let bytes =
+        fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = bytes
+        .strip_prefix(br#"<?xml version="1.0" encoding="us-ascii"?>"#)
+        .filter(|b| b.is_ascii())
+        .map_or(bytes.clone(), <[u8]>::to_vec);
+    out.push((loc, bytes.clone()));
+    let Some(dir) = path.parent() else {
+        return Ok(());
+    };
+    let Ok(strings) = exi::strings::GlobalStrings::new(Default::default())
+    else {
+        return Ok(());
+    };
+    let Ok(doc) = Document::parse_xml(&strings, &bytes) else {
+        return Ok(());
+    };
+    let Some(root) = doc.root() else {
+        return Ok(());
+    };
+    for el in elements(&doc, root) {
+        let name = doc.node_name(el);
+        if name == "include" || name == "import" {
+            if let Some(sl) = doc.attribute(el, "schemaLocation") {
+                if !sl.contains(':') {
+                    let _ = collect_schema_files(&dir.join(sl), out);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "xquery")]
@@ -232,7 +298,8 @@ impl exege::xquery::ModuleResolver for Modules {
         uri: &str,
         hints: &[String],
     ) -> exege::Result<Vec<exege::xquery::ModuleSource>> {
-        let all: Vec<_> = self.0.iter().filter(|(u, _, _)| u == uri).collect();
+        let all: Vec<_> =
+            self.modules.iter().filter(|(u, _, _)| u == uri).collect();
         let hinted: Vec<_> = all
             .iter()
             .copied()
@@ -246,6 +313,31 @@ impl exege::xquery::ModuleResolver for Modules {
                 text: fs::read_to_string(path).unwrap().into(),
             })
             .collect())
+    }
+
+    fn schemas(
+        &self,
+        uri: &str,
+        hints: &[String],
+    ) -> exege::Result<Vec<(String, Vec<u8>)>> {
+        let mut out = Vec::new();
+        for (u, path) in &self.schemas {
+            let loc = file_url(path);
+            if u == uri || hints.contains(&loc) {
+                let _ = collect_schema_files(path, &mut out);
+            }
+        }
+        if out.is_empty() {
+            for hint in hints {
+                if let Some(p) = hint.strip_prefix("file://") {
+                    let path = Path::new(p);
+                    if path.exists() {
+                        let _ = collect_schema_files(path, &mut out);
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 }
 

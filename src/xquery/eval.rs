@@ -143,6 +143,222 @@ pub(crate) fn eval<'g>(
             }
             Ok(out)
         }
+        XQExpr::Validate { mode, expr } => {
+            let value = eval_expr(expr, ctx, host)?;
+            validate(mode, &value, ctx)
+        }
+    }
+}
+
+fn validate(
+    mode: &ValidateMode,
+    seq: &Sequence,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Sequence> {
+    #[cfg(not(feature = "xml"))]
+    {
+        let _ = (mode, seq, ctx);
+        Err(error(ErrorCode::Xqst0075, "validation requires feature xml"))
+    }
+    #[cfg(feature = "xml")]
+    {
+        use alloc::collections::BTreeMap;
+        use alloc::string::ToString;
+        use alloc::vec::Vec;
+        use crate::xdm::tree::Detached;
+        use crate::xdm::{Item, Node, XdmNodeKind};
+        use exi::dom::{Document, NodeId};
+        use exi::grammar::GrammarSet;
+        use exi::validate::ValidationMode;
+
+        const XS_NS: &str = "http://www.w3.org/2001/XMLSchema";
+
+        let Some(Item::Node(node)) = seq.first() else {
+            return Err(error(
+                ErrorCode::Xqty0030,
+                "validate operand must be a document or element node",
+            ));
+        };
+        if seq.len() != 1 {
+            return Err(error(
+                ErrorCode::Xqty0030,
+                "validate operand must be a single node",
+            ));
+        }
+        let Some((src_doc, src_node)) = node.as_dom() else {
+            return Err(error(
+                ErrorCode::Xqty0030,
+                "validate operand must be a document or element node",
+            ));
+        };
+        let Some(view) = ctx.docs().get(src_doc) else {
+            return Err(error(
+                ErrorCode::Xqty0030,
+                "validate operand must be a document or element node",
+            ));
+        };
+        let kind = view.kind(src_node);
+        let is_doc = match kind {
+            Some(XdmNodeKind::Document) => true,
+            Some(XdmNodeKind::Element) => false,
+            _ => {
+                return Err(error(
+                    ErrorCode::Xqty0030,
+                    "validate operand must be a document or element node",
+                ));
+            }
+        };
+        let Some(strings) = ctx.docs().strings() else {
+            return Err(error(ErrorCode::Xqdy0027, "no string table"));
+        };
+        let mut doc = Document::new(strings);
+        if let Some(u) = view.base_uri {
+            doc.set_url(u);
+        }
+        let (el_id, ret_id) = if is_doc {
+            let mut el: Option<NodeId> = None;
+            let mut doc_children = Vec::new();
+            for child in view.children(src_node) {
+                match view.kind(child) {
+                    Some(XdmNodeKind::Element) => {
+                        if el.is_some() {
+                            return Err(error(
+                                ErrorCode::Xqdy0061,
+                                "validated document has multiple element children",
+                            ));
+                        }
+                        el = Some(child);
+                        doc_children.push(child);
+                    }
+                    Some(XdmNodeKind::Text) => {
+                        let t = view.string_value(child);
+                        if !t.bytes().all(|b| {
+                            matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+                        }) {
+                            return Err(error(
+                                ErrorCode::Xqdy0061,
+                                "validated document has non-whitespace text",
+                            ));
+                        }
+                    }
+                    Some(
+                        XdmNodeKind::Comment
+                        | XdmNodeKind::ProcessingInstruction,
+                    ) => doc_children.push(child),
+                    _ => {}
+                }
+            }
+            let Some(orig_el) = el else {
+                return Err(error(
+                    ErrorCode::Xqdy0061,
+                    "validated document has no element child",
+                ));
+            };
+            let mut copied_el = None;
+            for child in doc_children {
+                let copy = doc.import(view.document(), child, true)?;
+                if child == orig_el {
+                    doc.set_root(copy)?;
+                    copied_el = Some(copy);
+                } else {
+                    doc.append_child(doc.document_node(), copy)?;
+                }
+            }
+            let copied_el = copied_el.unwrap();
+            (copied_el, doc.document_node())
+        } else {
+            let copy = doc.import(view.document(), src_node, true)?;
+            doc.set_root(copy)?;
+            for ns in view.namespace_nodes(src_node) {
+                let prefix = ns.prefix().unwrap_or("");
+                if prefix != "xml"
+                    && doc.search_ns(copy, (!prefix.is_empty()).then_some(prefix))
+                        != Some(ns.uri())
+                {
+                    let _ = doc.declare_ns(
+                        copy,
+                        (!prefix.is_empty()).then_some(prefix),
+                        ns.uri(),
+                    );
+                }
+            }
+            (copy, copy)
+        };
+
+        let builtin;
+        let set = match ctx.static_context().schema() {
+            Some(s) => s.as_ref(),
+            None => {
+                builtin = GrammarSet::builtin_types().map_err(|e| {
+                    crate::Error::new(ErrorCode::Xqdy0027, e.to_string())
+                })?;
+                &builtin
+            }
+        };
+        let grammars = set.attach(strings).map_err(|e| {
+            crate::Error::new(ErrorCode::Xqdy0027, e.to_string())
+        })?;
+        let mut types = BTreeMap::new();
+        let (vmode, expected_type) = match mode {
+            ValidateMode::Strict => (ValidationMode::Strict, None),
+            ValidateMode::Lax => (ValidationMode::Lax, None),
+            ValidateMode::Type(q) => {
+                let tname = ctx.static_context().resolve_element_name(q)?;
+                let n = tname.as_name();
+                if n.uri() == XS_NS
+                    && matches!(
+                        n.local_name(),
+                        "untyped" | "anyType" | "anySimpleType"
+                    )
+                {
+                    types.insert(el_id, tname);
+                    let doc_id = ctx.docs().store_detached(
+                        doc,
+                        !is_doc,
+                        None,
+                        Detached { holder: false, isolated: Vec::new(), types },
+                    );
+                    return Ok(Sequence::one(Item::from(Node::dom(
+                        doc_id, ret_id,
+                    ))));
+                }
+                let ty = set.type_id(n.uri(), n.local_name()).ok_or_else(
+                    || {
+                        error(
+                            ErrorCode::Xqst0104,
+                            "unknown type in validate expression",
+                        )
+                    },
+                )?;
+                (ValidationMode::Strict, Some(ty))
+            }
+        };
+        let res = doc
+            .validate_node(el_id, &grammars, vmode, expected_type)
+            .map_err(|e| {
+                let msg = e.to_string();
+                let code = if expected_type.is_none()
+                    && vmode == ValidationMode::Strict
+                    && msg.contains("undeclared root element")
+                {
+                    ErrorCode::Xqdy0084
+                } else {
+                    ErrorCode::Xqdy0027
+                };
+                crate::Error::new(code, msg)
+            })?;
+        for (nid, tname) in
+            res.element_types.into_iter().chain(res.attribute_types)
+        {
+            types.insert(nid, tname);
+        }
+        let doc_id = ctx.docs().store_detached(
+            doc,
+            !is_doc,
+            None,
+            Detached { holder: false, isolated: Vec::new(), types },
+        );
+        Ok(Sequence::one(Item::from(Node::dom(doc_id, ret_id))))
     }
 }
 

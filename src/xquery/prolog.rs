@@ -182,6 +182,7 @@ pub(crate) struct Module {
     pub(crate) records: Vec<RecordDecl>,
     pub(crate) context_item: Option<ContextItem>,
     pub(crate) imports: Vec<Import>,
+    pub(crate) schemas: Vec<Import>,
     pub(crate) output: Output,
     pub(crate) body: Option<Expr>,
 }
@@ -266,6 +267,7 @@ pub(crate) fn parse(source: &str, statics: &StaticContext) -> Result<Module> {
         records: Vec::new(),
         context_item: None,
         imports: Vec::new(),
+        schemas: Vec::new(),
         output: Output::default(),
         body: None,
     };
@@ -418,6 +420,7 @@ impl Parser<'_> {
         let schema = self.is_kw("schema");
         self.advance(1);
         let mut prefix = None;
+        let mut default_elem = false;
         if self.eat_kw("namespace") {
             prefix = Some(self.ncname()?);
             self.expect(&TokenKind::Eq, "'='")?;
@@ -425,6 +428,7 @@ impl Parser<'_> {
             self.advance(1);
             self.expect_kw("element")?;
             self.expect_kw("namespace")?;
+            default_elem = true;
         }
         let uri = self.uri_literal()?;
         let mut hints = Vec::new();
@@ -451,12 +455,21 @@ impl Parser<'_> {
             }
             if let Some(p) = prefix {
                 self.declare_prefix(&p, &uri, seen)?;
+            } else if default_elem {
+                seen.once(ErrorCode::Xqst0066)?;
+                self.sc().set_default_element_namespace(&uri);
             }
-            seen.schemas.push(uri);
+            seen.schemas.push(uri.clone());
+            #[cfg(not(feature = "xml"))]
             return Err(error(
                 ErrorCode::Xqst0009,
-                "schema import is not supported",
+                "schema import requires feature xml",
             ));
+            #[cfg(feature = "xml")]
+            {
+                m.schemas.push(Import { uri, hints });
+                return Ok(());
+            }
         }
         if uri.is_empty() {
             return Err(error(

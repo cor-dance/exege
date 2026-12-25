@@ -813,6 +813,12 @@ impl StaticContext {
         let (uri, local) = (q.uri(), q.local_name());
         if self.xpath31 {
             functions::available(uri, local, arity)
+                || arity == 1
+                    && self
+                        .schema
+                        .as_deref()
+                        .and_then(|s| s.simple_type_id(uri, local))
+                        .is_some()
         } else {
             library::available(uri, local, arity)
                 || uri == XS_NS

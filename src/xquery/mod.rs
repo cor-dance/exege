@@ -22,8 +22,8 @@
 //! | `switch`, `typeswitch`, `try`/`catch` | §4.15 to §4.20 |
 //! | String constructors, extension expressions | §4.10, §4.22 |
 //!
-//! Schema import and `validate` are optional features this crate does
-//! not have. They fail with XQST0009 and XQST0075.
+//! Schema import and `validate` require feature `xml`; without it they
+//! fail with XQST0009 and XQST0075.
 //!
 //! ```
 //! # use exi::dom::Document;
@@ -169,6 +169,33 @@ pub trait ModuleResolver {
         uri: &str,
         hints: &[String],
     ) -> Result<Vec<ModuleSource>>;
+
+    /// Returns XSD schema documents as `(location, bytes)` pairs for
+    /// `import schema` and nested `xs:include`/`xs:import`. `hints` are
+    /// the `at` locations resolved against the importing module's base
+    /// URI.
+    ///
+    /// ```
+    /// use exege::xquery::{ModuleResolver, ModuleSource};
+    /// struct NoneResolver;
+    /// impl ModuleResolver for NoneResolver {
+    ///     fn modules(
+    ///         &self,
+    ///         _: &str,
+    ///         _: &[String],
+    ///     ) -> exege::Result<Vec<ModuleSource>> {
+    ///         Ok(Vec::new())
+    ///     }
+    /// }
+    /// assert!(NoneResolver.schemas("urn:s", &[]).unwrap().is_empty());
+    /// ```
+    fn schemas(
+        &self,
+        _uri: &str,
+        _hints: &[String],
+    ) -> Result<Vec<(String, Vec<u8>)>> {
+        Ok(Vec::new())
+    }
 }
 
 impl ModuleResolver for Vec<(String, String)> {

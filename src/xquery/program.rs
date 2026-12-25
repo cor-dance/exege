@@ -520,6 +520,119 @@ pub(crate) struct Program {
     pub(super) own_variables: usize,
 }
 
+/// Collects and compiles schemas imported by any module in `modules`
+/// and attaches the resulting [`exi::grammar::GrammarSet`] to every
+/// module's static contexts.
+#[cfg(feature = "xml")]
+fn link_schemas(
+    modules: &mut [Module],
+    statics: &StaticContext,
+    resolver: Option<&dyn ModuleResolver>,
+) -> Result<()> {
+    const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+    const BUILTIN_XML_XSD: &[u8] = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://www.w3.org/XML/1998/namespace">
+  <xs:attribute name="lang" type="xs:string"/>
+  <xs:attribute name="space" type="xs:NCName"/>
+  <xs:attribute name="base" type="xs:anyURI"/>
+  <xs:attribute name="id" type="xs:ID"/>
+</xs:schema>"#;
+
+    if !modules.iter().any(|m| !m.schemas.is_empty()) {
+        return Ok(());
+    }
+    let mut docs: Vec<(String, Vec<u8>)> = Vec::new();
+    for m in modules.iter() {
+        let base = m.statics.base_uri();
+        for imp in &m.schemas {
+            let hints: Vec<String> = imp
+                .hints
+                .iter()
+                .map(|h| {
+                    crate::xpath::eval::resolve_ref(h, base)
+                        .unwrap_or_else(|_| h.as_ref().into())
+                })
+                .collect();
+            let found = match resolver {
+                Some(r) => r.schemas(&imp.uri, &hints)?,
+                None => Vec::new(),
+            };
+            if found.is_empty() && statics.schema().is_none() {
+                return Err(error(
+                    ErrorCode::Xqst0059,
+                    "cannot find the imported schema",
+                ));
+            }
+            for (loc, bytes) in found {
+                if !docs.iter().any(|(u, _)| u == &loc) {
+                    docs.push((loc, bytes));
+                }
+            }
+        }
+    }
+    let schema = if docs.is_empty() {
+        statics.schema().cloned().ok_or_else(|| {
+            error(ErrorCode::Xqst0059, "cannot find the imported schema")
+        })?
+    } else {
+        let mut compiler = exi::xsd::XsdCompiler::new();
+        let mut has_xml = false;
+        let mut roots: Vec<&str> = Vec::new();
+        let strings = exi::strings::GlobalStrings::new(
+            exi::strings::GlobalConfig::new(),
+        )
+        .map_err(|e| {
+            crate::Error::new(
+                ErrorCode::Xqst0059,
+                alloc::string::ToString::to_string(&e),
+            )
+        })?;
+        for (loc, bytes) in &docs {
+            if let Ok(doc) = exi::dom::Document::parse_xml(&strings, bytes) {
+                if doc
+                    .root()
+                    .and_then(|r| doc.attribute(r, "targetNamespace"))
+                    .as_deref()
+                    == Some(XML_NS)
+                {
+                    has_xml = true;
+                }
+            }
+            compiler = compiler.document(loc.as_str(), bytes);
+            roots.push(loc.as_str());
+        }
+        if !has_xml {
+            compiler =
+                compiler.document("__builtin_xml.xsd", BUILTIN_XML_XSD);
+            roots.push("__builtin_xml.xsd");
+        }
+        let set = compiler.compile_documents(roots).map_err(|e| {
+            crate::Error::new(
+                ErrorCode::Xqst0059,
+                alloc::string::ToString::to_string(&e),
+            )
+        })?;
+        Arc::new(set)
+    };
+    let apply = |sc: &mut Arc<StaticContext>| {
+        let mut copy = sc.as_ref().clone();
+        copy = copy.with_schema(schema.clone());
+        *sc = Arc::new(copy);
+    };
+    for m in modules.iter_mut() {
+        apply(&mut m.statics);
+        for f in &mut m.functions {
+            apply(&mut f.statics);
+        }
+        for v in &mut m.variables {
+            apply(&mut v.statics);
+        }
+        if let Some(c) = &mut m.context_item {
+            apply(&mut c.statics);
+        }
+    }
+    Ok(())
+}
+
 fn normalize(source: &str) -> String {
     source.replace("\r\n", "\n").replace('\r', "\n")
 }
@@ -598,6 +711,8 @@ fn link(
     }
 
     let record_checks = link_types_and_ctors(&mut modules)?;
+    #[cfg(feature = "xml")]
+    link_schemas(&mut modules, statics, resolver)?;
 
     let mut functions: BTreeMap<(Key, usize), &Function> = BTreeMap::new();
     let mut variables: BTreeMap<Key, &Variable> = BTreeMap::new();

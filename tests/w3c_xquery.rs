@@ -86,12 +86,16 @@ fn needs(doc: &Document<'_>, parent: NodeId, xq31: bool) -> Needs {
                     "serialization",
                     "fn-load-xquery-module",
                     "collection-stability",
+                    "schemaImport",
+                    "schemaValidation",
+                    "typedData",
                 ]) || !xq31
                     && any(&[
                         "advanced-uca-fallback",
                         "dtd-validation-option",
                         "fn-invisible-xml",
                         "infoset-dtd",
+                        "namespace-axis",
                         "non_empty_sequence_collection",
                         "non_unicode_codepoint_collation",
                         "olson-timezone",
@@ -123,16 +127,83 @@ fn run_case(
         Ok(env) => env,
         Err(reason) => return Skip(reason),
     };
+    let schema_set: Option<std::sync::Arc<exi::grammar::GrammarSet>> =
+        if !env.schemas.is_empty() {
+            const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+            const BUILTIN_XML_XSD: &[u8] = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://www.w3.org/XML/1998/namespace">
+  <xs:attribute name="lang" type="xs:string"/>
+  <xs:attribute name="space" type="xs:NCName"/>
+  <xs:attribute name="base" type="xs:anyURI"/>
+  <xs:attribute name="id" type="xs:ID"/>
+</xs:schema>"#;
+            let mut files = Vec::new();
+            for (_, p) in &env.schemas {
+                if let Err(e) = collect_schema_files(p, &mut files) {
+                    return Skip(format!("schema: {e}"));
+                }
+            }
+            let mut compiler = exi::xsd::XsdCompiler::new();
+            let mut roots = Vec::new();
+            let mut has_xml = false;
+            for (loc, bytes) in &files {
+                if let Ok(sd) = Document::parse_xml(strings, bytes) {
+                    if sd
+                        .root()
+                        .and_then(|r| sd.attribute(r, "targetNamespace"))
+                        .as_deref()
+                        == Some(XML_NS)
+                    {
+                        has_xml = true;
+                    }
+                }
+                compiler = compiler.document(loc.as_str(), bytes);
+                roots.push(loc.as_str());
+            }
+            if !has_xml {
+                compiler =
+                    compiler.document("__builtin_xml.xsd", BUILTIN_XML_XSD);
+                roots.push("__builtin_xml.xsd");
+            }
+            match compiler.compile_documents(roots) {
+                Ok(s) => Some(std::sync::Arc::new(s)),
+                Err(e) => return Fail(format!("schema compile: {e}")),
+            }
+        } else {
+            None
+        };
     let mut docs = DocSet::new().with_strings(strings);
-    let mut load = |path: &Path, uri: &Option<String>| {
-        let mut d = try_read(strings, path)?;
-        d.set_url(&uri.clone().unwrap_or_else(|| file_url(path)));
-        let root = d.document_node();
-        Ok::<_, String>(Item::from(Node::dom(docs.add_owned(d), root)))
-    };
+    let mut load =
+        |path: &Path, uri: &Option<String>, validation: Option<&str>| {
+            let mut d = try_read(strings, path)?;
+            d.set_url(&uri.clone().unwrap_or_else(|| file_url(path)));
+            let root = d.document_node();
+            let mut types = BTreeMap::new();
+            if let Some(mode) = match validation {
+                Some("strict") => Some(exi::validate::ValidationMode::Strict),
+                Some("lax") => Some(exi::validate::ValidationMode::Lax),
+                _ => None,
+            } {
+                if let (Some(set), Some(el)) = (&schema_set, d.root()) {
+                    let g = set.attach(strings).map_err(|e| e.to_string())?;
+                    let res = d
+                        .validate_node(el, &g, mode, None)
+                        .map_err(|e| format!("source validate: {e}"))?;
+                    for (nid, tn) in
+                        res.element_types.into_iter().chain(res.attribute_types)
+                    {
+                        types.insert(nid, tn);
+                    }
+                }
+            }
+            let id = docs.add_owned(d);
+            if !types.is_empty() {
+                docs.set_types(id, types);
+            }
+            Ok::<_, String>(Item::from(Node::dom(id, root)))
+        };
     let mut sources = Vec::new();
-    for (role, path, uri) in &env.sources {
-        match load(path, uri) {
+    for (role, path, uri, validation) in &env.sources {
+        match load(path, uri, validation.as_deref()) {
             Ok(node) => sources.push((role.as_str(), node)),
             Err(e) => return Skip(format!("source: {e}")),
         }
@@ -141,14 +212,14 @@ fn run_case(
     for c in &env.collections {
         let mut nodes = Vec::new();
         for (path, uri) in &c.files {
-            match load(path, uri) {
+            match load(path, uri, None) {
                 Ok(node) => nodes.push(node),
                 Err(e) => return Skip(format!("collection: {e}")),
             }
         }
         collections.push(nodes);
     }
-    let modules = Rc::new(Modules::new(doc, case, base));
+    let modules = Rc::new(Modules::new(doc, case, base, &env.schemas));
 
     let mut ctx = DynamicContext::new(docs)
         .with_max_sequence_len(1 << 20)
@@ -163,6 +234,9 @@ fn run_case(
     let assertion = doc.first_element_child(child("result")).unwrap();
     let mut sc = StaticContext::new();
     sc.set_xpath31_compatibility(xq31);
+    if let Some(set) = &schema_set {
+        sc = sc.with_schema(set.clone());
+    }
     match &env.static_base {
         Some(uri) => sc.set_base_uri(uri.as_deref()),
         None => sc.set_base_uri(Some(&file_url(path))),

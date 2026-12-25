@@ -23,7 +23,21 @@ use exi::OwnedName;
 pub use crate::xpath::eval::build::types::{
     Bindings, Constructor, ConstructorName, NodeConstructor, Scope,
 };
-use crate::xpath::{Expr, NameTest, SequenceType};
+use crate::xpath::{Expr, NameTest, QNameRef, SequenceType};
+
+/// Mode of a `validate` expression (XQuery 4.0 §4.14).
+///
+/// ```
+/// use exege::xquery::ast::ValidateMode;
+/// assert_eq!(ValidateMode::Strict, ValidateMode::Strict);
+/// assert_ne!(ValidateMode::Strict, ValidateMode::Lax);
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub enum ValidateMode {
+    Strict,
+    Lax,
+    Type(QNameRef),
+}
 
 /// An expression that only XQuery has.
 ///
@@ -66,6 +80,12 @@ pub enum XQExpr {
         expr: Expr,
         ty: SequenceType,
         each: bool,
+    },
+    /// Validates a document or element node against the imported schema
+    /// (XQuery 4.0 §4.14).
+    Validate {
+        mode: ValidateMode,
+        expr: Box<Expr>,
     },
 }
 
