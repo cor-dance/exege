@@ -3184,7 +3184,7 @@ pub(crate) fn validate_node_test(
             }
             return Ok(());
         }
-        NodeTest::Typed { test, type_name } => {
+        NodeTest::Typed { test, type_name, .. } => {
             let name = ctx.resolve_element_name(type_name)?;
             let q = name.as_name();
             let builtin = q.uri() == XS_NS
@@ -3767,10 +3767,11 @@ pub(crate) fn matches_item_type(
                 return Ok(false);
             };
             let qn = ctx.static_ctx.resolve_element_name(q)?;
-            Ok(matches_atomic_type(
+            Ok(matches_atomic_type_with(
                 a,
                 qn.as_name().uri(),
                 qn.as_name().local_name(),
+                ctx.static_ctx.schema.as_deref(),
             ))
         }
         ItemType::AnyFunction => {
@@ -3832,8 +3833,57 @@ pub(crate) fn matches_item_type(
 }
 
 fn matches_atomic_type(atom: &Atomic, uri: &str, local: &str) -> bool {
+    matches_atomic_type_with(atom, uri, local, None)
+}
+
+fn matches_atomic_type_with(
+    atom: &Atomic,
+    uri: &str,
+    local: &str,
+    schema: Option<&exi::grammar::GrammarSet>,
+) -> bool {
     if uri != XS_NS {
-        return false;
+        let Some(s) = schema else { return false };
+        let Some(st) = s.simple_type_id(uri, local) else {
+            return false;
+        };
+        if s.check_simple_value(st, &atom.to_xpath_string()).is_err() {
+            return false;
+        }
+        let actual = atom.atomic_type().local_name();
+        let members = s.simple_union_members(st);
+        if !members.is_empty() {
+            return members.iter().any(|&m| {
+                if let Some(n) = s.simple_name(m) {
+                    let q = n.as_name();
+                    if q.uri() == XS_NS {
+                        return signatures::atomic_subtype(
+                            actual,
+                            q.local_name(),
+                        );
+                    }
+                    return matches_atomic_type_with(
+                        atom,
+                        q.uri(),
+                        q.local_name(),
+                        schema,
+                    );
+                }
+                true
+            });
+        }
+        let mut cur = s.simple_base(st);
+        for _ in 0..32 {
+            let Some(id) = cur else { break };
+            if let Some(n) = s.simple_name(id) {
+                let q = n.as_name();
+                if q.uri() == XS_NS {
+                    return signatures::atomic_subtype(actual, q.local_name());
+                }
+            }
+            cur = s.simple_base(id);
+        }
+        return true;
     }
     if local == "dateTimeStamp" {
         return matches!(atom, Atomic::DateTime(dt)
@@ -4466,9 +4516,12 @@ pub(crate) fn match_node_test(
                 return false;
             };
             let matches_name = view.node_name(*id).is_some_and(|vn| {
-                vn.uri() == n.uri() && vn.local_name() == n.local_name()
+                schema.substitutes(vn.uri(), vn.local_name(), n.uri(), n.local_name())
             });
             if !matches_name {
+                return false;
+            }
+            if view.is_nilled(*id) && !decl.nillable {
                 return false;
             }
             match decl.type_name {
@@ -4552,7 +4605,7 @@ pub(crate) fn match_node_test(
                 }),
             }
         }
-        NodeTest::Typed { test, type_name } => {
+        NodeTest::Typed { test, type_name, nillable } => {
             let Node::Dom { id, .. } = node else { return false };
             let Ok(t) = sc.resolve_element_name(type_name) else {
                 return false;
@@ -4562,6 +4615,9 @@ pub(crate) fn match_node_test(
                 test => Some(test),
             };
             let element = matches!(one, Some(NodeTest::Element(_)));
+            if element && view.is_nilled(*id) && !*nillable {
+                return false;
+            }
             let fits = type_derives_from(
                 view.type_annotation(*id),
                 &t,

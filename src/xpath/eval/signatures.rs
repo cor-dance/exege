@@ -46,11 +46,28 @@ fn fits(
     actual: &SequenceType,
     ctx: &DynamicContext<'_, '_>,
 ) -> bool {
-    subtype(wanted, actual)
-        && (ctx.static_ctx.xpath31 || subtype(actual, wanted))
+    let schema = ctx.static_ctx.schema.as_deref();
+    subtype_with(wanted, actual, schema)
+        && (ctx.static_ctx.xpath31 || subtype_with(actual, wanted, schema))
+}
+
+fn is_xs_q(q: &QNameRef) -> bool {
+    match q {
+        QNameRef::Braced { uri, .. } => uri.as_ref() == XS_NS,
+        QNameRef::Prefixed { prefix: Some(p), .. } => p.as_ref() == "xs",
+        _ => false,
+    }
 }
 
 fn subtype(a: &SequenceType, b: &SequenceType) -> bool {
+    subtype_with(a, b, None)
+}
+
+fn subtype_with(
+    a: &SequenceType,
+    b: &SequenceType,
+    schema: Option<&exi::grammar::GrammarSet>,
+) -> bool {
     let SequenceType::Items { item: x, occurrence: p } = a else {
         return allows_empty(b);
     };
@@ -60,15 +77,84 @@ fn subtype(a: &SequenceType, b: &SequenceType) -> bool {
     if !(p == q || *q == ZeroOrMore || *p == One) {
         return false;
     }
-    item_subtype(x, y)
+    item_subtype_with(x, y, schema)
 }
 
-pub(crate) fn item_subtype(x: &ItemType, y: &ItemType) -> bool {
+fn type_name_subtype(
+    a: &QNameRef,
+    b: &QNameRef,
+    schema: Option<&exi::grammar::GrammarSet>,
+) -> bool {
+    if a == b {
+        return true;
+    }
+    let (au, al) = (q_owned_uri(a), a.local());
+    let (bu, bl) = (q_owned_uri(b), b.local());
+    if bu == XS_NS && matches!(bl, "anyType" | "anySimpleType") {
+        return true;
+    }
+    if au == XS_NS && bu == XS_NS && atomic_subtype(al, bl) {
+        return true;
+    }
+    schema.is_some_and(|s| s.derives_from(au, al, bu, bl))
+}
+
+fn q_owned_uri(q: &QNameRef) -> &str {
+    match q {
+        QNameRef::Braced { uri, .. } => uri.as_ref(),
+        QNameRef::Prefixed { prefix: Some(p), .. } if p.as_ref() == "xs" => {
+            XS_NS
+        }
+        QNameRef::Prefixed { prefix: None, .. } => "",
+        _ => "",
+    }
+}
+
+fn item_subtype_with(
+    x: &ItemType,
+    y: &ItemType,
+    schema: Option<&exi::grammar::GrammarSet>,
+) -> bool {
     use ItemType::*;
     match (x, y) {
-        (Choice(xs), _) => xs.iter().all(|x| item_subtype(x, y)),
+        (Choice(xs), _) => xs.iter().all(|x| item_subtype_with(x, y, schema)),
         (Node(NodeTest::Choice(xs)), _) => {
-            xs.iter().all(|x| item_subtype(&Node(x.clone()), y))
+            xs.iter().all(|x| item_subtype_with(&Node(x.clone()), y, schema))
+        }
+        (
+            Node(NodeTest::Typed {
+                test,
+                type_name,
+                nillable,
+            }),
+            Choice(_),
+        ) if matches!(test.as_ref(), NodeTest::Choice(_)) => {
+            let NodeTest::Choice(alts) = test.as_ref() else {
+                unreachable!()
+            };
+            alts.iter().all(|alt| {
+                item_subtype_with(
+                    &Node(NodeTest::Typed {
+                        test: Box::new(alt.clone()),
+                        type_name: type_name.clone(),
+                        nillable: *nillable,
+                    }),
+                    y,
+                    schema,
+                )
+            })
+        }
+        (AnyItem, Choice(_)) => {
+            item_subtype_with(&Node(NodeTest::AnyNode), y, schema)
+                && item_subtype_with(
+                    &Atomic(QNameRef::Braced {
+                        uri: XS_NS.into(),
+                        local: "anyAtomicType".into(),
+                    }),
+                    y,
+                    schema,
+                )
+                && item_subtype_with(&AnyFunction, y, schema)
         }
         (Node(NodeTest::AnyNode), Choice(ys)) => {
             let xnode = Node(NodeTest::XNode);
@@ -76,8 +162,10 @@ pub(crate) fn item_subtype(x: &ItemType, y: &ItemType) -> bool {
                 key: crate::xpath::ast::JKey::Any,
                 value: None,
             });
-            ys.iter().any(|y| item_subtype(&Node(NodeTest::AnyNode), y))
-                || (item_subtype(&xnode, y) && item_subtype(&jnode, y))
+            ys.iter()
+                .any(|y| item_subtype_with(&Node(NodeTest::AnyNode), y, schema))
+                || (item_subtype_with(&xnode, y, schema)
+                    && item_subtype_with(&jnode, y, schema))
         }
         (Node(NodeTest::XNode), Choice(ys)) => {
             let kinds = [
@@ -89,27 +177,31 @@ pub(crate) fn item_subtype(x: &ItemType, y: &ItemType) -> bool {
                 NodeTest::Document(None),
                 NodeTest::NamespaceNode,
             ];
-            ys.iter().any(|y| item_subtype(&Node(NodeTest::XNode), y))
-                || kinds.iter().all(|k| item_subtype(&Node(k.clone()), y))
+            ys.iter()
+                .any(|y| item_subtype_with(&Node(NodeTest::XNode), y, schema))
+                || kinds
+                    .iter()
+                    .all(|k| item_subtype_with(&Node(k.clone()), y, schema))
         }
-        (_, Choice(ys)) => ys.iter().any(|y| item_subtype(x, y)),
+        (_, Choice(ys)) => ys.iter().any(|y| item_subtype_with(x, y, schema)),
         (Enum(a), Enum(b)) => a.iter().all(|a| b.contains(a)),
         (Enum(_), Atomic(b)) => atomic_subtype("string", b.local()),
         (_, AnyItem) => true,
         (Atomic(a), Atomic(b)) => {
-            let is_xs = |q: &QNameRef| match q {
-                QNameRef::Braced { uri, .. } => uri.as_ref() == XS_NS,
-                QNameRef::Prefixed { prefix: Some(p), .. } => {
-                    p.as_ref() == "xs"
-                }
-                _ => false,
-            };
             a == b
-                || (is_xs(a)
-                    && is_xs(b)
+                || (is_xs_q(a)
+                    && is_xs_q(b)
                     && atomic_subtype(a.local(), b.local()))
+                || schema.is_some_and(|s| {
+                    s.derives_from(
+                        q_owned_uri(a),
+                        a.local(),
+                        q_owned_uri(b),
+                        b.local(),
+                    )
+                })
         }
-        (Node(a), Node(b)) => node_test_subtype(a, b),
+        (Node(a), Node(b)) => node_test_subtype_with(a, b, schema),
         (Map { .. } | Record { .. }, AnyMap) | (Array(_), AnyArray) => true,
         (
             Map { .. }
@@ -121,32 +213,80 @@ pub(crate) fn item_subtype(x: &ItemType, y: &ItemType) -> bool {
             AnyFunction,
         ) => true,
         (Map { key: k, value: v }, Map { key: l, value: w }) => {
-            item_subtype(k, l) && subtype(v, w)
+            item_subtype_with(k, l, schema) && subtype_with(v, w, schema)
         }
-        (Array(a), Array(b)) => subtype(a, b),
+        (Array(a), Array(b)) => subtype_with(a, b, schema),
+        (Array(a), Function { params, ret }) => {
+            params.len() == 1
+                && subtype_with(&params[0], &atomic("integer", One), schema)
+                && subtype_with(&atomic("integer", One), &params[0], schema)
+                && subtype_with(a, ret, schema)
+        }
+        (
+            Record { fields: fa, extensible: ea },
+            Record { fields: fb, extensible: eb },
+        ) => {
+            let closed_ok = *eb
+                || (!ea
+                    && fa
+                        .iter()
+                        .all(|a| fb.iter().any(|b| b.name == a.name)));
+            closed_ok
+                && fb.iter().all(|b| match fa.iter().find(|a| a.name == b.name) {
+                    Some(a) => {
+                        (!a.optional || b.optional)
+                            && subtype_with(&a.ty, &b.ty, schema)
+                    }
+                    None => b.optional && *ea,
+                })
+        }
         (Function { params: a, ret: r }, Function { params: b, ret: s }) => {
             a.len() == b.len()
                 && a.iter()
                     .zip(b)
-                    .all(|(actual, wanted)| subtype(wanted, actual))
-                && subtype(r, s)
+                    .all(|(actual, wanted)| subtype_with(wanted, actual, schema))
+                && subtype_with(r, s, schema)
         }
         (Map { value, .. }, Function { params, ret }) => {
-            map_param(params) && allows_empty(ret) && subtype(value, ret)
+            map_param_exact(params)
+                && allows_empty(ret)
+                && subtype_with(value, ret, schema)
         }
         (AnyMap, Function { params, ret }) => {
-            map_param(params) && subtype(&any(), ret)
+            map_param_exact(params) && subtype_with(&any(), ret, schema)
         }
         _ => x == y,
     }
 }
 
-fn node_test_subtype(a: &NodeTest, b: &NodeTest) -> bool {
+fn node_test_subtype_with(
+    a: &NodeTest,
+    b: &NodeTest,
+    schema: Option<&exi::grammar::GrammarSet>,
+) -> bool {
     use NodeTest::*;
     match (a, b) {
         (_, AnyNode) => true,
-        (Choice(xs), _) => xs.iter().all(|x| node_test_subtype(x, b)),
-        (_, Choice(ys)) => ys.iter().any(|y| node_test_subtype(a, y)),
+        (Choice(xs), _) => {
+            xs.iter().all(|x| node_test_subtype_with(x, b, schema))
+        }
+        (Document(Some(inner)), Choice(_))
+            if matches!(inner.as_ref(), NodeTest::Choice(_)) =>
+        {
+            let NodeTest::Choice(alts) = inner.as_ref() else {
+                unreachable!()
+            };
+            alts.iter().all(|alt| {
+                node_test_subtype_with(
+                    &Document(Some(Box::new(alt.clone()))),
+                    b,
+                    schema,
+                )
+            })
+        }
+        (_, Choice(ys)) => {
+            ys.iter().any(|y| node_test_subtype_with(a, y, schema))
+        }
         (XNode, XNode) => true,
         (
             Element(_)
@@ -155,9 +295,114 @@ fn node_test_subtype(a: &NodeTest, b: &NodeTest) -> bool {
             | Comment
             | ProcessingInstruction(_)
             | Document(_)
-            | NamespaceNode,
+            | NamespaceNode
+            | SchemaElement(_)
+            | SchemaAttribute(_)
+            | Typed { .. },
             XNode,
         ) => true,
+        (
+            Typed { test: ta, type_name: qa, nillable: na },
+            Typed { test: tb, type_name: qb, nillable: nb },
+        ) => {
+            node_test_subtype_with(ta, tb, schema)
+                && (!na || *nb)
+                && type_name_subtype(qa, qb, schema)
+        }
+        (Typed { test: ta, .. }, Element(_) | Attribute(_)) => {
+            node_test_subtype_with(ta, b, schema)
+        }
+        (
+            Element(ea),
+            Typed { test: tb, type_name: qb, nillable: true },
+        ) if is_xs_q(qb) && qb.local() == "anyType" => {
+            if let Element(eb) = tb.as_ref() {
+                name_test_subtype(ea.as_ref(), eb.as_ref())
+            } else {
+                node_test_subtype_with(&Element(ea.clone()), tb, schema)
+            }
+        }
+        (Attribute(ea), Typed { test: tb, type_name: qb, .. })
+            if is_xs_q(qb)
+                && matches!(qb.local(), "anySimpleType" | "anyAtomicType") =>
+        {
+            if let Attribute(eb) = tb.as_ref() {
+                name_test_subtype(ea.as_ref(), eb.as_ref())
+            } else {
+                node_test_subtype_with(&Attribute(ea.clone()), tb, schema)
+            }
+        }
+        (SchemaElement(qa), SchemaElement(qb)) => {
+            qa == qb
+                || schema.is_some_and(|s| {
+                    s.substitutes(
+                        q_owned_uri(qa),
+                        qa.local(),
+                        q_owned_uri(qb),
+                        qb.local(),
+                    )
+                })
+        }
+        (SchemaElement(qa), Element(eb)) => name_test_subtype(
+            Some(&crate::xpath::NameTest::Name(qa.clone())),
+            eb.as_ref(),
+        ),
+        (
+            SchemaElement(qa),
+            Typed { test: tb, type_name: qb, nillable: nb },
+        ) => {
+            let Some(s) = schema else { return false };
+            let Some(decl) = s.global_element(q_owned_uri(qa), qa.local())
+            else {
+                return false;
+            };
+            if decl.nillable && !nb {
+                return false;
+            }
+            let type_ok = decl.type_name.as_ref().is_some_and(|tn| {
+                let q = tn.as_name();
+                type_name_subtype(
+                    &QNameRef::Braced {
+                        uri: q.uri().into(),
+                        local: q.local_name().into(),
+                    },
+                    qb,
+                    schema,
+                )
+            });
+            type_ok
+                && node_test_subtype_with(
+                    &Element(Some(crate::xpath::NameTest::Name(qa.clone()))),
+                    tb,
+                    schema,
+                )
+        }
+        (SchemaAttribute(qa), SchemaAttribute(qb)) => qa == qb,
+        (SchemaAttribute(qa), Attribute(eb)) => name_test_subtype(
+            Some(&crate::xpath::NameTest::Name(qa.clone())),
+            eb.as_ref(),
+        ),
+        (SchemaAttribute(qa), Typed { test: tb, type_name: qb, .. }) => {
+            let Some(s) = schema else { return false };
+            let Some((_, Some(tn))) =
+                s.global_attribute(q_owned_uri(qa), qa.local())
+            else {
+                return false;
+            };
+            let q = tn.as_name();
+            type_name_subtype(
+                &QNameRef::Braced {
+                    uri: q.uri().into(),
+                    local: q.local_name().into(),
+                },
+                qb,
+                schema,
+            ) && node_test_subtype_with(
+                &Attribute(Some(crate::xpath::NameTest::Name(qa.clone()))),
+                tb,
+                schema,
+            )
+        }
         (Element(x), Element(y)) | (Attribute(x), Attribute(y)) => {
             name_test_subtype(x.as_ref(), y.as_ref())
         }
@@ -166,7 +411,7 @@ fn node_test_subtype(a: &NodeTest, b: &NodeTest) -> bool {
         }
         (Document(x), Document(y)) => {
             y.is_none()
-                || matches!((x, y), (Some(x), Some(y)) if node_test_subtype(x, y))
+                || matches!((x, y), (Some(x), Some(y)) if node_test_subtype_with(x, y, schema))
         }
         (Text, Text) | (Comment, Comment) | (NamespaceNode, NamespaceNode) => {
             true
@@ -176,7 +421,7 @@ fn node_test_subtype(a: &NodeTest, b: &NodeTest) -> bool {
                 matches!(bk, crate::xpath::ast::JKey::Any) || ak == bk;
             let val_ok = match (av, bv) {
                 (_, None) => true,
-                (Some(av), Some(bv)) => subtype(av, bv),
+                (Some(av), Some(bv)) => subtype_with(av, bv, schema),
                 (None, Some(_)) => false,
             };
             key_ok && val_ok
@@ -210,6 +455,14 @@ fn name_test_subtype(
         }
         _ => a == b,
     }
+}
+
+fn map_param_exact(params: &[SequenceType]) -> bool {
+    matches!(
+        params,
+        [SequenceType::Items { item: ItemType::Atomic(q), occurrence: One }]
+            if is_xs_q(q) && q.local() == "anyAtomicType"
+    )
 }
 
 fn map_param(params: &[SequenceType]) -> bool {
@@ -314,7 +567,11 @@ pub(super) fn matches(
             let (actual, r) = f.signature();
             return Ok(actual.iter().zip(params).all(|(p, b)| {
                 fits(b, p.ty.as_ref().unwrap_or(&default), ctx)
-            }) && subtype(r.unwrap_or(&default), ret));
+            }) && subtype_with(
+                r.unwrap_or(&default),
+                ret,
+                ctx.static_ctx.schema.as_deref(),
+            ));
         }
         Item::Function(f) => match f.downcast_ref::<Callable>() {
             Some(Callable::Coerced { params: actual, ret: r, .. }) => {
@@ -322,13 +579,17 @@ pub(super) fn matches(
                     .iter()
                     .zip(params)
                     .all(|(a, b)| fits(b, a, ctx))
-                    && subtype(r, ret));
+                    && subtype_with(r, ret, ctx.static_ctx.schema.as_deref()));
             }
             Some(Callable::Inline { params: actual, ret: r, .. }) => {
                 let default = any();
                 return Ok(actual.iter().zip(params).all(|((_, a), b)| {
                     fits(b, a.as_ref().unwrap_or(&default), ctx)
-                }) && subtype(r.as_ref().unwrap_or(&default), ret));
+                }) && subtype_with(
+                    r.as_ref().unwrap_or(&default),
+                    ret,
+                    ctx.static_ctx.schema.as_deref(),
+                ));
             }
             Some(Callable::Partial { target, bound }) => {
                 let Item::Function(f) = target else { return Ok(true) };

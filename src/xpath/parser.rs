@@ -2324,9 +2324,12 @@ impl<'a> Parser<'a> {
                 };
                 if self.eat(&TokenKind::Comma) {
                     let type_name = self.type_name()?;
-                    // `?` (nillable) changes nothing for untyped nodes.
-                    self.eat(&TokenKind::Question);
-                    NodeTest::Typed { test: Box::new(test), type_name }
+                    let nillable = self.eat(&TokenKind::Question);
+                    NodeTest::Typed {
+                        test: Box::new(test),
+                        type_name,
+                        nillable,
+                    }
                 } else {
                     test
                 }

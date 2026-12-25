@@ -249,6 +249,7 @@ pub enum NodeTest {
     Typed {
         test: Box<NodeTest>,
         type_name: QNameRef,
+        nillable: bool,
     },
 }
 

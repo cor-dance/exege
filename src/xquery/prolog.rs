@@ -424,7 +424,11 @@ impl Parser<'_> {
         if self.eat_kw("namespace") {
             prefix = Some(self.ncname()?);
             self.expect(&TokenKind::Eq, "'='")?;
-        } else if schema && self.is_kw("default") {
+        } else if schema
+            && (self.is_kw("default")
+                || (self.is_kw("fixed") && self.at_kw(1, "default")))
+        {
+            self.eat_kw("fixed");
             self.advance(1);
             self.expect_kw("element")?;
             self.expect_kw("namespace")?;

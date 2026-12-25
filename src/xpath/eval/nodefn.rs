@@ -73,10 +73,11 @@ pub(super) fn call<'g>(
         ))),
         ("nilled", _) => node_arg(vals, 0, ctx).and_then(|n| {
             if let Some(Node::Dom { doc, id }) = n {
-                if ctx.view(doc)?.kind(id) == Some(XdmNodeKind::Element) {
-                    // Untyped elements have no schema nilled
-                    // annotation.
-                    return Ok(Sequence::from(Atomic::boolean(false)));
+                let view = ctx.view(doc)?;
+                if view.kind(id) == Some(XdmNodeKind::Element) {
+                    return Ok(Sequence::from(Atomic::boolean(
+                        view.is_nilled(id),
+                    )));
                 }
             }
             Ok(Sequence::empty())
@@ -618,7 +619,45 @@ fn ids(
     // Schema type annotations (xs:ID, xs:IDREF, xs:IDREFS) identify IDs
     // and IDREFs on validated trees.
     if view.has_types() {
+        let want_id = local == "id" || local == "element-with-id";
         let schema = ctx.static_ctx.schema();
+        fn simple_id_kind(
+            s: &exi::grammar::GrammarSet,
+            st: exi::grammar::informed::SimpleTypeId,
+            depth: usize,
+        ) -> (bool, bool) {
+            if depth > 16 {
+                return (false, false);
+            }
+            if let Some(n) = s.simple_name(st) {
+                let q = n.as_name();
+                if q.uri() == XS_NS {
+                    return match q.local_name() {
+                        "ID" => (true, false),
+                        "IDREF" | "IDREFS" => (false, true),
+                        _ => (false, false),
+                    };
+                }
+            }
+            if let Some(item) = s.simple_list_item(st) {
+                return simple_id_kind(s, item, depth + 1);
+            }
+            let members = s.simple_union_members(st);
+            if !members.is_empty() {
+                let mut id = false;
+                let mut idref = false;
+                for &m in members {
+                    let (mi, mr) = simple_id_kind(s, m, depth + 1);
+                    id |= mi;
+                    idref |= mr;
+                }
+                return (id, idref);
+            }
+            if let Some(base) = s.simple_base(st) {
+                return simple_id_kind(s, base, depth + 1);
+            }
+            (false, false)
+        }
         let is_id_type = |t: &OwnedName| -> (bool, bool) {
             let q = t.as_name();
             if q.uri() == XS_NS {
@@ -629,6 +668,12 @@ fn ids(
                 };
             }
             if let Some(s) = schema {
+                if let Some(st) = s.simple_type_id(q.uri(), q.local_name()) {
+                    let k = simple_id_kind(s, st, 0);
+                    if k != (false, false) {
+                        return k;
+                    }
+                }
                 let id = s.derives_from(q.uri(), q.local_name(), XS_NS, "ID");
                 let idref =
                     s.derives_from(q.uri(), q.local_name(), XS_NS, "IDREF")
@@ -646,10 +691,22 @@ fn ids(
         for id in view.descendants(root) {
             if let Some(t) = view.type_annotation(id) {
                 let (is_id, is_ref) = is_id_type(t);
-                if local == "id" && is_id {
+                if want_id && is_id {
                     let value = view.string_value(id);
-                    if wanted.remove(value.trim()) {
-                        schema_found.push(id);
+                    let hit = value
+                        .split_ascii_whitespace()
+                        .any(|tok| wanted.remove(tok));
+                    if hit {
+                        let target = if local == "element-with-id" {
+                            view.parent(id)
+                                .filter(|&p| {
+                                    view.kind(p) == Some(XdmNodeKind::Element)
+                                })
+                                .unwrap_or(id)
+                        } else {
+                            id
+                        };
+                        schema_found.push(target);
                     }
                 } else if local == "idref" && is_ref {
                     let value = view.string_value(id);
@@ -664,7 +721,7 @@ fn ids(
             for a in view.attributes(id) {
                 if let Some(t) = view.type_annotation(a) {
                     let (is_id, is_ref) = is_id_type(t);
-                    if local == "id" && is_id {
+                    if want_id && is_id {
                         let value = view.string_value(a);
                         if wanted.remove(value.trim()) {
                             schema_found.push(id);
@@ -678,7 +735,7 @@ fn ids(
                             schema_found.push(a);
                         }
                     }
-                } else if local == "id"
+                } else if want_id
                     && view.node_name(a).is_some_and(|n| n.is(XML_NS, "id"))
                 {
                     let value = view.string_value(a);

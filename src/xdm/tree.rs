@@ -776,6 +776,9 @@ impl<'d, 'g> TreeView<'d, 'g> {
             | NodeKind::Element
             | NodeKind::Attribute
             | NodeKind::Text => {
+                if self.is_nilled(id) {
+                    return Ok(Vec::new());
+                }
                 if let Some(tname) = self.type_annotation(id) {
                     let q = tname.as_name();
                     if q.uri() == "http://www.w3.org/2001/XMLSchema"
@@ -1213,6 +1216,21 @@ impl<'d, 'g> TreeView<'d, 'g> {
 
     pub(crate) fn has_types(&self) -> bool {
         self.detached.is_some_and(|d| !d.types.is_empty())
+    }
+
+    pub(crate) fn is_nilled(&self, id: NodeId) -> bool {
+        if self.doc.kind(id) != NodeKind::Element {
+            return false;
+        }
+        let typed = self.type_annotation(id).is_some_and(|t| {
+            !t.as_name().is("http://www.w3.org/2001/XMLSchema", "untyped")
+        });
+        if !typed {
+            return false;
+        }
+        self.doc
+            .attribute(id, ("http://www.w3.org/2001/XMLSchema-instance", "nil"))
+            .is_some_and(|v| matches!(v.trim(), "true" | "1"))
     }
 
     pub fn preceding_siblings(&self, id: NodeId) -> Vec<NodeId> {
