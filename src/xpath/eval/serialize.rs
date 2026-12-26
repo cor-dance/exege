@@ -385,8 +385,20 @@ impl Output {
                 p = Params::from_element_over(p, &view, root)?;
             }
         }
+        let mut explicit_html_version = false;
+        let mut explicit_version = false;
         for (name, val) in &self.options {
+            if name.as_ref() == "html-version" {
+                explicit_html_version = true;
+            } else if name.as_ref() == "version" {
+                explicit_version = true;
+            }
             p.apply(name, val.clone());
+        }
+        if explicit_version && !explicit_html_version && p.method == Method::Html {
+            if let Ok(v) = p.version.parse::<f64>() {
+                p.html_version = v;
+            }
         }
         p.check(seq, ctx)?;
         serialize(seq, &p, ctx)
@@ -1504,9 +1516,36 @@ impl Writer<'_, '_, '_, '_> {
             Some(XdmNodeKind::Attribute) => {
                 let name = view.node_name(id).unwrap();
                 let q = qualified(name.prefix(), name.local_name());
+                let value = view.string_value(id);
+                if self.p.method == Method::Html
+                    && name.uri().is_empty()
+                    && view
+                        .parent(id)
+                        .and_then(|n| view.node_name(n))
+                        .is_some_and(|el| el.uri().is_empty() || el.uri() == XHTML_NS)
+                    && matches!(
+                        name.local_name().to_ascii_lowercase().as_str(),
+                        "checked"
+                            | "compact"
+                            | "declare"
+                            | "defer"
+                            | "disabled"
+                            | "ismap"
+                            | "multiple"
+                            | "nohref"
+                            | "noresize"
+                            | "noshade"
+                            | "nowrap"
+                            | "readonly"
+                            | "selected"
+                    )
+                    && value.eq_ignore_ascii_case(name.local_name())
+                {
+                    self.out.push_str(&q);
+                    return Ok(());
+                }
                 self.out.push_str(&q);
                 self.out.push_str("=\"");
-                let value = view.string_value(id);
                 let escape = self.p.escape_uri
                     && matches!(self.p.method, Method::Html | Method::Xhtml)
                     && name.uri().is_empty()
@@ -1614,6 +1653,11 @@ impl Writer<'_, '_, '_, '_> {
         !self.p.cdata.is_empty()
             && view.parent(id).and_then(|p| view.node_name(p)).is_some_and(
                 |n| {
+                    if self.p.method == Method::Html
+                        && (n.uri().is_empty() || n.uri() == XHTML_NS)
+                    {
+                        return false;
+                    }
                     self.p
                         .cdata
                         .iter()
@@ -1758,6 +1802,9 @@ impl Writer<'_, '_, '_, '_> {
                 {
                     self.out.push('>');
                 }
+                Method::Html if !html => {
+                    self.out.push_str("/>");
+                }
                 Method::Html => {
                     self.out.push_str("></");
                     self.out.push_str(&qname);
@@ -1809,6 +1856,25 @@ impl Writer<'_, '_, '_, '_> {
             }
         }
         for &k in &kids {
+            if head_meta
+                && view.kind(k) == Some(XdmNodeKind::Element)
+                && view.node_name(k).is_some_and(|n| {
+                    (n.uri().is_empty() || n.uri() == XHTML_NS)
+                        && n.local_name().eq_ignore_ascii_case("meta")
+                })
+                && view.attributes(k).into_iter().any(|a| {
+                    view.node_name(a).is_some_and(|n| {
+                        n.uri().is_empty()
+                            && (n.local_name().eq_ignore_ascii_case("charset")
+                                || (n.local_name().eq_ignore_ascii_case("http-equiv")
+                                    && view
+                                        .string_value(a)
+                                        .eq_ignore_ascii_case("content-type")))
+                    })
+                })
+            {
+                continue;
+            }
             let blank = view.kind(k) == Some(XdmNodeKind::Text)
                 && view.string_value(k).trim().is_empty();
             if indent_here {
