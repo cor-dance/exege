@@ -346,6 +346,17 @@ impl exege::xquery::ModuleResolver for Modules {
                 }
             }
         }
+        if out.is_empty() && uri == FN_NS {
+            for rel in [
+                "target/qt4/tests/fn/json-to-xml/schema-for-json.xsd",
+                "target/qt4/tests/fn/analyze-string/analyze-string.xsd",
+            ] {
+                let p = Path::new(rel);
+                if p.exists() {
+                    let _ = collect_schema_files(p, &mut out);
+                }
+            }
+        }
         Ok(out)
     }
 }

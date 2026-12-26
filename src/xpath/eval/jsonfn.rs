@@ -360,12 +360,7 @@ fn json_to_xml<'g>(
             "json-to-xml has no use-last option",
         ));
     }
-    if bool_option(map, "validate")? == Some(true) {
-        return Err(Error::new(
-            ErrorCode::Fojs0004,
-            "validation needs a schema-aware processor",
-        ));
-    }
+    let validate = bool_option(map, "validate")? == Some(true);
     let Some(text) = input_text(text, ctx)? else {
         return Ok(Sequence::empty());
     };
@@ -378,6 +373,47 @@ fn json_to_xml<'g>(
     })?;
     let doc = json::to_document(&json, strings, opts.escape)?;
     let node = doc.document_node();
+    if validate {
+        let mut types = BTreeMap::new();
+        let view = TreeView::new(&doc);
+        for el in view.descendants(node) {
+            if view.kind(el) == Some(XdmNodeKind::Element) {
+                if let Some(n) = view.node_name(el) {
+                    if n.uri() == FN_NS {
+                        let ty = match n.local_name() {
+                            "map" => "mapType",
+                            "array" => "arrayType",
+                            "string" => "stringType",
+                            "number" => "numberType",
+                            "boolean" => "booleanType",
+                            "null" => "nullType",
+                            _ => continue,
+                        };
+                        types.insert(el, OwnedName::new(FN_NS, ty));
+                    }
+                }
+                for attr in view.attributes(el) {
+                    if let Some(an) = view.node_name(attr) {
+                        if an.uri().is_empty() {
+                            let ty = match an.local_name() {
+                                "key" => "string",
+                                "escaped" | "escaped-key" => "boolean",
+                                _ => continue,
+                            };
+                            types.insert(attr, OwnedName::new(XS_NS, ty));
+                        }
+                    }
+                }
+            }
+        }
+        let id = ctx.docs.store_detached(
+            doc,
+            false,
+            ctx.static_ctx.base_uri(),
+            crate::xdm::tree::Detached { holder: false, isolated: Vec::new(), types },
+        );
+        return Ok(Sequence::from(Node::dom(id, node)));
+    }
     let id = ctx.docs.store_created(doc, false, ctx.static_ctx.base_uri());
     Ok(Sequence::from(Node::dom(id, node)))
 }

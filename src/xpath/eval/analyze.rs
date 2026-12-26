@@ -136,6 +136,53 @@ fn analyze(
         doc.append_child(root, el)?;
         text(&mut doc, el, &chars[cursor..])?;
     }
-    let id = ctx.docs.add_created(doc);
+    let mut types = BTreeMap::new();
+    let view = TreeView::new(&doc);
+    for el in core::iter::once(root).chain(view.descendants(root)) {
+        if view.kind(el) != Some(XdmNodeKind::Element) {
+            continue;
+        }
+        if let Some(n) = view.node_name(el) {
+            if n.uri() == FN_NS {
+                match n.local_name() {
+                    "analyze-string-result" => {
+                        types.insert(
+                            el,
+                            OwnedName::new(FN_NS, "analyze-string-result-type"),
+                        );
+                    }
+                    "match" => {
+                        types.insert(el, OwnedName::new(FN_NS, "match-type"));
+                    }
+                    "non-match" => {
+                        types.insert(el, OwnedName::new(XS_NS, "string"));
+                    }
+                    "group" => {
+                        types.insert(el, OwnedName::new(FN_NS, "group-type"));
+                    }
+                    "lookahead-group" => {
+                        types.insert(
+                            el,
+                            OwnedName::new(FN_NS, "lookahead-group-type"),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for attr in view.attributes(el) {
+            if let Some(an) = view.node_name(attr) {
+                if an.uri().is_empty() && an.local_name() == "nr" {
+                    types.insert(attr, OwnedName::new(XS_NS, "positiveInteger"));
+                }
+            }
+        }
+    }
+    let id = ctx.docs.store_detached(
+        doc,
+        false,
+        None,
+        crate::xdm::tree::Detached { holder: false, isolated: Vec::new(), types },
+    );
     Ok(Sequence::from(Node::dom(id, root)))
 }
