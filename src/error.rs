@@ -1014,6 +1014,8 @@ pub enum ErrorCode {
     Xqty0086,
     /// `err:XQTY0105`: a function item in element content.
     Xqty0105,
+    /// `err:XQTY0153`: a `finally` clause returned a non-empty sequence.
+    Xqty0153,
     /// `err:XPDY0130`: an implementation limit was reached.
     Xpdy0130,
     /// `err:FOQM0001`: `fn:load-xquery-module` got an empty module URI.
@@ -1114,6 +1116,7 @@ impl ErrorCode {
             "XQTY0030" => ErrorCode::Xqty0030,
             "XQTY0086" => ErrorCode::Xqty0086,
             "XQTY0105" => ErrorCode::Xqty0105,
+            "XQTY0153" => ErrorCode::Xqty0153,
             "XPDY0130" => ErrorCode::Xpdy0130,
             "FODC0004" => ErrorCode::Fodc0004,
             "FOQM0001" => ErrorCode::Foqm0001,
@@ -1600,6 +1603,7 @@ impl ErrorCode {
             ErrorCode::Xqty0030 => "XQTY0030",
             ErrorCode::Xqty0086 => "XQTY0086",
             ErrorCode::Xqty0105 => "XQTY0105",
+            ErrorCode::Xqty0153 => "XQTY0153",
             ErrorCode::Xpdy0130 => "XPDY0130",
             ErrorCode::Fodc0004 => "FODC0004",
             ErrorCode::Foqm0001 => "FOQM0001",

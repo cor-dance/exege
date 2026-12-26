@@ -1117,7 +1117,7 @@ impl<'a> Parser<'a> {
         if self.is_xquery() && self.peek_kind() == Some(&TokenKind::Percent) {
             // Annotations do not affect which functions match.
             self.parse_annotations()?;
-            if !self.is_kw("function") {
+            if !self.is_kw("function") && !self.is_kw("fn") {
                 return Err(self.err("expected a function test"));
             }
         }

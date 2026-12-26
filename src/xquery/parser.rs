@@ -46,6 +46,10 @@ pub(crate) struct State {
     /// Accept unbound prefixes: set while looking for the `xmlns`
     /// attributes of a start tag whose expressions may use them.
     pub(crate) lenient: bool,
+    /// Set by `declare fixed default element namespace`: `xmlns="..."`
+    /// on direct element constructors does not override the static
+    /// default element namespace of enclosed expressions.
+    pub(crate) fixed_default_ns: bool,
 }
 
 impl State {
@@ -230,7 +234,63 @@ impl Parser<'_> {
                 if !(empty_ok && self.eat(&TokenKind::RParen)) {
                     loop {
                         if !self.state().sc.is_xpath31() {
-                            args.push(self.parse_expr_single()?);
+                            match self.peek_kind() {
+                                Some(
+                                    TokenKind::StringLit(_)
+                                    | TokenKind::IntLit(_)
+                                    | TokenKind::DecimalLit(_)
+                                    | TokenKind::DoubleLit(_)
+                                    | TokenKind::Hash,
+                                ) => args.push(self.parse_primary()?),
+                                Some(TokenKind::Plus | TokenKind::Minus) => {
+                                    let neg = matches!(
+                                        self.peek_kind(),
+                                        Some(TokenKind::Minus)
+                                    );
+                                    self.bump();
+                                    if !matches!(
+                                        self.peek_kind(),
+                                        Some(
+                                            TokenKind::IntLit(_)
+                                            | TokenKind::DecimalLit(_)
+                                            | TokenKind::DoubleLit(_),
+                                        )
+                                    ) {
+                                        return Err(self.err(
+                                            "expected a numeric literal",
+                                        ));
+                                    }
+                                    let lit = self.parse_primary()?;
+                                    args.push(if neg {
+                                        Expr::Unary {
+                                            op: crate::xpath::ast::UnaryOp::Minus,
+                                            expr: Box::new(lit),
+                                        }
+                                    } else {
+                                        lit
+                                    });
+                                }
+                                Some(TokenKind::Name(s))
+                                    if matches!(s.as_ref(), "true" | "false") =>
+                                {
+                                    let e = self.parse_primary()?;
+                                    if !matches!(
+                                        &e,
+                                        Expr::FunctionCall { args, .. }
+                                            if args.is_empty()
+                                    ) {
+                                        return Err(self.err(
+                                            "expected true() or false()",
+                                        ));
+                                    }
+                                    args.push(e);
+                                }
+                                _ => {
+                                    return Err(self.err(
+                                        "expected an annotation argument",
+                                    ));
+                                }
+                            }
                         } else {
                             if !matches!(
                                 self.peek_kind(),

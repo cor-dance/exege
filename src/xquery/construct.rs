@@ -161,7 +161,9 @@ impl Parser<'_> {
             let outer = alloc::sync::Arc::make_mut(&mut state.outer);
             for (prefix, uri) in &tag.namespaces {
                 if prefix.is_empty() {
-                    sc.set_default_element_namespace(uri);
+                    if !state.fixed_default_ns {
+                        sc.set_default_element_namespace(uri);
+                    }
                 } else {
                     sc.bind_namespace(prefix, uri);
                 }
@@ -226,10 +228,20 @@ impl Parser<'_> {
                 let uri = self.state().uri(p)?;
                 OwnedName::new(&uri, &raw.1).with_prefix(p)
             }
-            None if element => OwnedName::new(
-                self.state().sc.default_element_namespace(),
-                &raw.1,
-            ),
+            None if element => {
+                let st = self.state();
+                let uri = if st.fixed_default_ns {
+                    st.outer
+                        .iter()
+                        .rev()
+                        .find(|(p, _)| p.is_empty())
+                        .map(|(_, u)| u.as_ref())
+                        .unwrap_or_else(|| st.sc.default_element_namespace())
+                } else {
+                    st.sc.default_element_namespace()
+                };
+                OwnedName::new(uri, &raw.1)
+            }
             None => OwnedName::new("", &raw.1),
         })
     }

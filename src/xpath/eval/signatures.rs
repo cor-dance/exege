@@ -59,7 +59,7 @@ fn is_xs_q(q: &QNameRef) -> bool {
     }
 }
 
-fn subtype(a: &SequenceType, b: &SequenceType) -> bool {
+pub(crate) fn subtype(a: &SequenceType, b: &SequenceType) -> bool {
     subtype_ctx(a, b, None)
 }
 

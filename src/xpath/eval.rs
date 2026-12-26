@@ -54,6 +54,8 @@ mod rng;
 mod scope;
 pub(crate) mod serialize;
 mod signatures;
+#[cfg(feature = "xquery")]
+pub(crate) use signatures::subtype as subtype_seq;
 mod timezone;
 #[cfg(feature = "xslt")]
 pub(crate) mod transform;

@@ -348,6 +348,10 @@ impl Checker<'_> {
                         if !c.statics.is_xpath31() {
                             c.scope.push(OwnedName::new(
                                 super::eval::ERR_NS,
+                                "stack-trace",
+                            ));
+                            c.scope.push(OwnedName::new(
+                                super::eval::ERR_NS,
                                 "map",
                             ));
                         }

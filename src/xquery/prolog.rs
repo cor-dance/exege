@@ -38,7 +38,7 @@ const OUTPUT_NS: &str = "http://www.w3.org/2010/xslt-xquery-serialization";
 const XSI_NS: &str = "http://www.w3.org/2001/XMLSchema-instance";
 
 /// The words that follow `declare`.
-const DECLARATIONS: [&str; 15] = [
+const DECLARATIONS: [&str; 16] = [
     "base-uri",
     "boundary-space",
     "construction",
@@ -46,6 +46,7 @@ const DECLARATIONS: [&str; 15] = [
     "copy-namespaces",
     "decimal-format",
     "default",
+    "fixed",
     "function",
     "namespace",
     "option",
@@ -255,6 +256,7 @@ pub(crate) fn parse(source: &str, statics: &StaticContext) -> Result<Module> {
             inherit: true,
             empty_greatest: false,
             lenient: false,
+            fixed_default_ns: false,
         })),
     };
     p.fill();
@@ -639,10 +641,17 @@ impl Parser<'_> {
                 let q = self.state().resolve(q, NameUse::Plain)?;
                 self.decimal_format(Some(owned(&q)), seen)
             }
-            "default" => {
+            "default" | "fixed" => {
+                let fixed = kw == "fixed";
+                if fixed {
+                    if self.state().sc.is_xpath31() {
+                        return Err(self.err("fixed requires XQuery 4.0"));
+                    }
+                    self.expect_kw("default")?;
+                }
                 let kind = self.ncname()?;
                 match kind.as_ref() {
-                    "collation" => {
+                    "collation" if !fixed => {
                         let uri = self.uri_literal()?;
                         seen.once(ErrorCode::Xqst0038)?;
                         set_collation(self.sc(), &uri).map_err(|_| {
@@ -670,6 +679,7 @@ impl Parser<'_> {
                         seen.prefixes.push(key);
                         if kind.as_ref() == "element" {
                             self.sc().set_default_element_namespace(&uri);
+                            self.state().fixed_default_ns = fixed;
                         } else {
                             self.state().function_ns = uri;
                         }
@@ -752,7 +762,12 @@ impl Parser<'_> {
         m.output.set(n.local_name(), &value, &sc)
     }
 
-    fn check_name(&self, m: &Module, name: &OwnedName) -> Result<()> {
+    fn check_name(
+        &mut self,
+        m: &Module,
+        name: &OwnedName,
+        private: bool,
+    ) -> Result<()> {
         let uri = name.as_name().uri();
         if reserved(uri) || uri == ANNOTATIONS {
             return Err(error(
@@ -760,7 +775,9 @@ impl Parser<'_> {
                 "a declaration in a reserved namespace",
             ));
         }
-        if m.uri.as_deref().is_some_and(|target| target != uri) {
+        if !(private && !self.state().sc.is_xpath31())
+            && m.uri.as_deref().is_some_and(|target| target != uri)
+        {
             return Err(error(
                 ErrorCode::Xqst0048,
                 "a declaration outside the module's namespace",
@@ -817,7 +834,7 @@ impl Parser<'_> {
                 "a function needs a namespace",
             ));
         }
-        self.check_name(m, &name)?;
+        self.check_name(m, &name, private)?;
         let statics = self.state().sc.clone();
         m.functions.push(Function {
             name,
@@ -851,7 +868,7 @@ impl Parser<'_> {
 
     fn variable(&mut self, m: &mut Module, private: bool) -> Result<()> {
         let name = self.dollar_name()?;
-        self.check_name(m, &name)?;
+        self.check_name(m, &name, private)?;
         let ty = self.declared_type()?;
         let (external, value) = self.initial_value()?;
         let statics = self.state().sc.clone();
@@ -869,7 +886,7 @@ impl Parser<'_> {
     fn type_decl(&mut self, m: &mut Module, private: bool) -> Result<()> {
         let q = self.parse_qname()?;
         let name = owned(&self.state().resolve(q, NameUse::Element)?);
-        self.check_name(m, &name)?;
+        self.check_name(m, &name, private)?;
         self.expect_kw("as")?;
         let ty = self.parse_item_type()?;
         let statics = self.state().sc.clone();
@@ -880,7 +897,16 @@ impl Parser<'_> {
     fn record_decl(&mut self, m: &mut Module, private: bool) -> Result<()> {
         let q = self.parse_qname()?;
         let name = owned(&self.state().resolve(q, NameUse::Element)?);
-        self.check_name(m, &name)?;
+        self.check_name(m, &name, private)?;
+        if let Some(schema) = self.state().sc.schema() {
+            let n = name.as_name();
+            if schema.type_id(n.uri(), n.local_name()).is_some() {
+                return Err(error(
+                    ErrorCode::Xqst0146,
+                    "record type conflicts with an imported schema type",
+                ));
+            }
+        }
         let base = if self.eat_kw("extends") {
             let bq = self.parse_qname()?;
             Some(owned(&self.state().resolve(bq, NameUse::Element)?))

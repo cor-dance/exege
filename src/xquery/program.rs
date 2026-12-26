@@ -231,7 +231,29 @@ fn collect_record_chain(
     }
     for f in &rec.fields {
         if let Some(existing) = merged.iter_mut().find(|m| m.name == f.name) {
-            *existing = f.clone();
+            if !existing.fixed || !f.fixed {
+                return Err(error(
+                    ErrorCode::Xpst0021,
+                    "duplicate record field name",
+                ));
+            }
+            let mut overridden = f.clone();
+            let is_default_any = matches!(
+                f.ty,
+                SequenceType::Items {
+                    item: crate::xpath::ItemType::AnyItem,
+                    occurrence: crate::xpath::Occurrence::ZeroOrMore,
+                }
+            );
+            if is_default_any {
+                overridden.ty = existing.ty.clone();
+            } else if !crate::xpath::eval::subtype_seq(&f.ty, &existing.ty) {
+                return Err(error(
+                    ErrorCode::Xqst0155,
+                    "incompatible %fixed field override",
+                ));
+            }
+            *existing = overridden;
         } else {
             merged.push(f.clone());
         }
@@ -965,7 +987,7 @@ impl Instance {
             c.value.is_some() && (!c.external || supplied.is_none())
         });
         *self.context.borrow_mut() = ContextState::Running;
-        let item = match value.and_then(|c| Some((c, c.value.as_ref()?))) {
+        let mut item = match value.and_then(|c| Some((c, c.value.as_ref()?))) {
             Some((c, expr)) => {
                 let inner = out.without_focus().with_static_rc(&c.statics);
                 let v = eval_expr(expr, &inner, Some(self))?;
@@ -989,7 +1011,7 @@ impl Instance {
                         ));
                     }
                     if let Some(ty) = &c.ty {
-                        check_type(v, ty, &out)?;
+                        item = Some(check_type(v, ty, &out)?);
                     }
                 }
                 None if c.external => {

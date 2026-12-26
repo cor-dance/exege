@@ -427,6 +427,10 @@ fn try_catch<'g>(
                         inner.bind_var(OwnedName::new(ERR_NS, var), value);
                     }
                     if !ctx.static_context().is_xpath31() {
+                        inner.bind_var(
+                            OwnedName::new(ERR_NS, "stack-trace"),
+                            Sequence::empty(),
+                        );
                         let mut map = XdmMap::new();
                         for var in CATCH_VARS {
                             let v = match var {
@@ -441,9 +445,19 @@ fn try_catch<'g>(
                             };
                             map.insert(Atomic::string(var), v);
                         }
+                        map.insert(
+                            Atomic::string("stack-trace"),
+                            Sequence::empty(),
+                        );
+                        let label = OwnedName::new(
+                            "http://www.w3.org/2005/xpath-functions",
+                            "error-details-record",
+                        );
                         inner.bind_var(
                             OwnedName::new(ERR_NS, "map"),
-                            Sequence::from(crate::xdm::Item::from(map)),
+                            Sequence::from(crate::xdm::Item::from(
+                                map.with_label(label),
+                            )),
                         );
                     }
                     eval_expr(handler, &inner, host)
@@ -458,7 +472,13 @@ fn try_catch<'g>(
     }
     if let Some(finally) = finally {
         let saved = result.is_err().then(|| ctx.take_error_value());
-        eval_expr(finally, ctx, host)?;
+        let fv = eval_expr(finally, ctx, host)?;
+        if !fv.is_empty() {
+            return Err(error(
+                ErrorCode::Xqty0153,
+                "finally clause must return an empty sequence",
+            ));
+        }
         if let Some(saved) = saved {
             ctx.set_error_value(saved);
         }
