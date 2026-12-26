@@ -400,6 +400,7 @@ impl Output {
                 p.html_version = v;
             }
         }
+        p.csv_characters()?;
         p.check(seq, ctx)?;
         serialize(seq, &p, ctx)
     }
@@ -629,6 +630,12 @@ impl Params {
             return Err(sepm(
                 ErrorCode::Sepm0016,
                 "the CSV separator and quote are the same",
+            ));
+        }
+        if self.method == Method::Json && self.json_nodes == Method::Csv {
+            return Err(sepm(
+                ErrorCode::Sepm0016,
+                "json-node-output-method cannot be csv",
             ));
         }
         Ok(())
@@ -1326,6 +1333,9 @@ impl Writer<'_, '_, '_, '_> {
             let Item::Array(row) = &row else { return Err(bad()) };
             let mut cells = Sequence::empty();
             for m in row.members() {
+                if m.len() != 1 {
+                    return Err(bad());
+                }
                 cells = cells.concat(m.clone());
             }
             self.csv_row(&cells)?;

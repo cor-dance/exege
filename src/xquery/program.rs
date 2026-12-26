@@ -830,8 +830,6 @@ fn link(
         for v in &m.variables {
             checker.ty(v.ty.as_ref())?;
             // A function may use the variable, but not its own value.
-            let variable =
-                |name: &OwnedName| name != &v.name && variable(name);
             let mut checker = Checker {
                 statics: &m.statics,
                 function: &function,

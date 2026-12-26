@@ -3281,6 +3281,38 @@ pub(crate) fn atomic_type_named(local: &str) -> bool {
         || matches!(local, "anyAtomicType" | "NOTATION" | "dateTimeStamp")
 }
 
+/// Whether `st` is a generalized atomic type (XPath 3.1/4.0 §2.5.4):
+/// atomic, or a pure union whose members are generalized atomic types.
+/// List types, unions containing lists, and restrictions of unions are
+/// not generalized atomic types.
+fn is_generalized_atomic(
+    s: &exi::grammar::GrammarSet,
+    st: exi::grammar::informed::SimpleTypeId,
+    depth: usize,
+) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    if s.simple_list_item(st).is_some() {
+        return false;
+    }
+    let members = s.simple_union_members(st);
+    if !members.is_empty() {
+        return members.iter().all(|&m| is_generalized_atomic(s, m, depth + 1));
+    }
+    let mut cur = s.simple_base(st);
+    for _ in 0..32 {
+        let Some(base) = cur else { break };
+        if s.simple_list_item(base).is_some()
+            || !s.simple_union_members(base).is_empty()
+        {
+            return false;
+        }
+        cur = s.simple_base(base);
+    }
+    true
+}
+
 fn validate_atomic_type(q: &QNameRef, ctx: &StaticContext) -> Result<()> {
     if ctx.item_type(q).is_some() {
         return Ok(());
@@ -3300,13 +3332,12 @@ fn validate_atomic_type(q: &QNameRef, ctx: &StaticContext) -> Result<()> {
     {
         return Ok(());
     }
-    if ctx
-        .schema
-        .as_deref()
-        .and_then(|s| s.simple_type_id(name.as_name().uri(), local))
-        .is_some()
-    {
-        return Ok(());
+    if let Some(s) = ctx.schema.as_deref() {
+        if let Some(st) = s.simple_type_id(name.as_name().uri(), local) {
+            if is_generalized_atomic(s, st, 0) {
+                return Ok(());
+            }
+        }
     }
     Err(Error::new(
         ErrorCode::Xpst0051,
