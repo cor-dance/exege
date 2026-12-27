@@ -252,8 +252,8 @@ impl Parser<'_> {
                                         self.peek_kind(),
                                         Some(
                                             TokenKind::IntLit(_)
-                                            | TokenKind::DecimalLit(_)
-                                            | TokenKind::DoubleLit(_),
+                                                | TokenKind::DecimalLit(_)
+                                                | TokenKind::DoubleLit(_),
                                         )
                                     ) {
                                         return Err(self.err(
@@ -271,7 +271,10 @@ impl Parser<'_> {
                                     });
                                 }
                                 Some(TokenKind::Name(s))
-                                    if matches!(s.as_ref(), "true" | "false") =>
+                                    if matches!(
+                                        s.as_ref(),
+                                        "true" | "false"
+                                    ) =>
                                 {
                                     let e = self.parse_primary()?;
                                     if !matches!(
@@ -822,10 +825,8 @@ impl Parser<'_> {
             } else {
                 name
             };
-            let token = after_name
-                .split([' ', '\t', '\r', '\n'])
-                .next()
-                .unwrap_or("");
+            let token =
+                after_name.split([' ', '\t', '\r', '\n']).next().unwrap_or("");
             crate::xdm::lexical::split_qname(token).is_some()
         };
         if !starts_pragma(self.source()) {

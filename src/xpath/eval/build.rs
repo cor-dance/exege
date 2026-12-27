@@ -431,10 +431,7 @@ fn namespace<'g>(
 ) -> Result<Sequence> {
     let (prefix, uri) = namespace_binding(n, ctx, host)?;
     let id = b.doc.new_element(FRAGMENT)?;
-    let holder = Detached {
-        holder: true,
-        ..Default::default()
-    };
+    let holder = Detached { holder: true, ..Default::default() };
     let doc = ctx.docs().store_detached(b.doc, false, None, holder);
     let prefix = (!prefix.is_empty()).then_some(&*prefix);
     Ok(Sequence::from(Node::namespace(doc, id, prefix, &uri)))
@@ -455,10 +452,8 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
     /// Stores the finished tree, whose top node is `id`.
     fn finish(self, id: NodeId, fragment: bool) -> Sequence {
         let base = self.ctx.static_context().base_uri();
-        let detached = Detached {
-            isolated: self.isolated,
-            ..Default::default()
-        };
+        let detached =
+            Detached { isolated: self.isolated, ..Default::default() };
         let docs = self.ctx.docs();
         let doc = docs.store_detached(self.doc, fragment, base, detached);
         Sequence::from(Node::dom(doc, id))
@@ -475,10 +470,7 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
         self.doc.set_root(root)?;
         let (id, _) = self.attach(root, &name, value)?;
         let docs = self.ctx.docs();
-        let holder = Detached {
-            holder: true,
-            ..Default::default()
-        };
+        let holder = Detached { holder: true, ..Default::default() };
         let doc = docs.store_detached(self.doc, false, None, holder);
         Ok(Sequence::from(Node::dom(doc, id)))
     }

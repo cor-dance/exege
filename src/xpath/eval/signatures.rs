@@ -136,17 +136,10 @@ fn item_subtype_ctx(
                 )
             })
         }
-        (
-            Node(NodeTest::Typed {
-                test,
-                type_name,
-                nillable,
-            }),
-            Choice(_),
-        ) if matches!(test.as_ref(), NodeTest::Choice(_)) => {
-            let NodeTest::Choice(alts) = test.as_ref() else {
-                unreachable!()
-            };
+        (Node(NodeTest::Typed { test, type_name, nillable }), Choice(_))
+            if matches!(test.as_ref(), NodeTest::Choice(_)) =>
+        {
+            let NodeTest::Choice(alts) = test.as_ref() else { unreachable!() };
             alts.iter().all(|alt| {
                 item_subtype_ctx(
                     &Node(NodeTest::Typed {
@@ -177,7 +170,8 @@ fn item_subtype_ctx(
                 key: crate::xpath::ast::JKey::Any,
                 value: None,
             });
-            ys.iter().any(|y| item_subtype_ctx(&Node(NodeTest::AnyNode), y, sc))
+            ys.iter()
+                .any(|y| item_subtype_ctx(&Node(NodeTest::AnyNode), y, sc))
                 || (item_subtype_ctx(&xnode, y, sc)
                     && item_subtype_ctx(&jnode, y, sc))
         }
@@ -208,9 +202,7 @@ fn item_subtype_ctx(
                 {
                     sc.and_then(|s| s.named_type(&OwnedName::new(au, al)))
                         .is_some_and(|nt| {
-                            nt.parents
-                                .iter()
-                                .any(|p| p.as_name().is(bu, bl))
+                            nt.parents.iter().any(|p| p.as_name().is(bu, bl))
                         })
                 }
                 #[cfg(not(any(feature = "xslt", feature = "xquery")))]
@@ -267,12 +259,14 @@ fn item_subtype_ctx(
                 || (!ea
                     && fa.iter().all(|a| fb.iter().any(|b| b.name == a.name)));
             closed_ok
-                && fb.iter().all(|b| match fa.iter().find(|a| a.name == b.name) {
-                    Some(a) => {
-                        (!a.optional || b.optional)
-                            && subtype_ctx(&a.ty, &b.ty, sc)
+                && fb.iter().all(|b| {
+                    match fa.iter().find(|a| a.name == b.name) {
+                        Some(a) => {
+                            (!a.optional || b.optional)
+                                && subtype_ctx(&a.ty, &b.ty, sc)
+                        }
+                        None => b.optional && *ea,
                     }
-                    None => b.optional && *ea,
                 })
         }
         (Function { params: a, ret: r }, Function { params: b, ret: s }) => {
@@ -303,9 +297,7 @@ fn node_test_subtype_ctx(
     let schema = sc.and_then(|s| s.schema.as_deref());
     match (a, b) {
         (_, AnyNode) => true,
-        (Choice(xs), _) => {
-            xs.iter().all(|x| node_test_subtype_ctx(x, b, sc))
-        }
+        (Choice(xs), _) => xs.iter().all(|x| node_test_subtype_ctx(x, b, sc)),
         (Document(Some(inner)), Choice(_))
             if matches!(inner.as_ref(), NodeTest::Choice(_)) =>
         {
@@ -320,9 +312,7 @@ fn node_test_subtype_ctx(
                 )
             })
         }
-        (_, Choice(ys)) => {
-            ys.iter().any(|y| node_test_subtype_ctx(a, y, sc))
-        }
+        (_, Choice(ys)) => ys.iter().any(|y| node_test_subtype_ctx(a, y, sc)),
         (XNode, XNode) => true,
         (
             Element(_)
@@ -348,10 +338,9 @@ fn node_test_subtype_ctx(
         (Typed { test: ta, .. }, Element(_) | Attribute(_)) => {
             node_test_subtype_ctx(ta, b, sc)
         }
-        (
-            Element(ea),
-            Typed { test: tb, type_name: qb, nillable: true },
-        ) if is_xs_q(qb) && qb.local() == "anyType" => {
+        (Element(ea), Typed { test: tb, type_name: qb, nillable: true })
+            if is_xs_q(qb) && qb.local() == "anyType" =>
+        {
             if let Element(eb) = tb.as_ref() {
                 name_test_subtype(ea.as_ref(), eb.as_ref())
             } else {
@@ -568,12 +557,8 @@ fn named_signature(local: &str) -> Option<(SequenceType, SequenceType)> {
 /// whose callbacks have fewer parameters than in 4.0, and the result.
 fn higher_order(local: &str) -> Option<&'static [&'static str]> {
     Some(match local {
-        "filter" => {
-            &["item()*", "function(item()) as xs:boolean", "item()*"]
-        }
-        "for-each" => {
-            &["item()*", "function(item()) as item()*", "item()*"]
-        }
+        "filter" => &["item()*", "function(item()) as xs:boolean", "item()*"],
+        "for-each" => &["item()*", "function(item()) as item()*", "item()*"],
         "for-each-pair" => &[
             "item()*",
             "item()*",

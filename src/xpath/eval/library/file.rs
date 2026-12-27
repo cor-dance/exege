@@ -36,8 +36,9 @@ fn io_err(e: std::io::Error) -> Error {
 
 fn file_enc(name: Option<String>) -> Result<Encoding> {
     let raw = name.unwrap_or_else(|| "UTF-8".into());
-    Encoding::parse(&raw)
-        .map_err(|_| file_err("unknown-encoding", format!("unknown encoding '{raw}'")))
+    Encoding::parse(&raw).map_err(|_| {
+        file_err("unknown-encoding", format!("unknown encoding '{raw}'"))
+    })
 }
 
 fn normalize_newlines(s: &str) -> String {
@@ -107,13 +108,17 @@ fn strip_file_uri(s: &str) -> Result<String> {
         .map(|p| format!("/{p}"))
         .or_else(|| rest.strip_prefix("//localhost/").map(|p| format!("/{p}")))
         .or_else(|| rest.strip_prefix('/').map(|p| format!("/{p}")))
-        .ok_or_else(|| file_err("invalid-path", format!("invalid file URI '{s}'")))?;
+        .ok_or_else(|| {
+            file_err("invalid-path", format!("invalid file URI '{s}'"))
+        })?;
     let mut out = Vec::with_capacity(path_part.len());
     let bytes = path_part.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+            if let (Some(hi), Some(lo)) =
+                (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+            {
                 out.push((hi << 4) | lo);
                 i += 3;
                 continue;
@@ -122,8 +127,9 @@ fn strip_file_uri(s: &str) -> Result<String> {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8(out)
-        .map_err(|_| file_err("invalid-path", format!("invalid UTF-8 in URI '{s}'")))
+    String::from_utf8(out).map_err(|_| {
+        file_err("invalid-path", format!("invalid UTF-8 in URI '{s}'"))
+    })
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -160,11 +166,7 @@ fn resolve(base: &Path, raw: &str) -> Result<PathBuf> {
     }
     let decoded = strip_file_uri(raw)?;
     let p = Path::new(&decoded);
-    let abs = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        base.join(p)
-    };
+    let abs = if p.is_absolute() { p.to_path_buf() } else { base.join(p) };
     Ok(normalize(&abs))
 }
 
@@ -184,8 +186,12 @@ fn path_to_uri(path: &Path) -> String {
             out.push('%');
             let hi = b >> 4;
             let lo = b & 0x0F;
-            out.push((if hi < 10 { b'0' + hi } else { b'A' + hi - 10 }) as char);
-            out.push((if lo < 10 { b'0' + lo } else { b'A' + lo - 10 }) as char);
+            out.push(
+                (if hi < 10 { b'0' + hi } else { b'A' + hi - 10 }) as char,
+            );
+            out.push(
+                (if lo < 10 { b'0' + lo } else { b'A' + lo - 10 }) as char,
+            );
         }
     }
     if abs.is_dir() && !out.ends_with('/') {
@@ -216,7 +222,10 @@ fn require_parent_exists(target: &Path) -> Result<()> {
         if !parent.as_os_str().is_empty() && !parent.exists() {
             return Err(file_err(
                 "no-dir",
-                format!("parent directory does not exist: {}", parent.display()),
+                format!(
+                    "parent directory does not exist: {}",
+                    parent.display()
+                ),
             ));
         }
     }
@@ -335,7 +344,10 @@ fn collect_descendants(
             None => true,
             Some(f) => {
                 let res = eval_call_item(f, &[str_seq(&s)], ctx, None)?;
-                matches!(res.first().and_then(Item::as_atomic), Some(Atomic::Boolean(true)))
+                matches!(
+                    res.first().and_then(Item::as_atomic),
+                    Some(Atomic::Boolean(true))
+                )
             }
         };
         if keep {
@@ -346,7 +358,10 @@ fn collect_descendants(
                 None => true,
                 Some(f) => {
                     let res = eval_call_item(f, &[str_seq(&s)], ctx, None)?;
-                    matches!(res.first().and_then(Item::as_atomic), Some(Atomic::Boolean(true)))
+                    matches!(
+                        res.first().and_then(Item::as_atomic),
+                        Some(Atomic::Boolean(true))
+                    )
                 }
             };
             if should_recurse {
@@ -371,7 +386,10 @@ fn copy_recursive(src: &Path, dst: &Path) -> Result<()> {
         if dst.exists() {
             let dst_canon = fs::canonicalize(dst).map_err(io_err)?;
             if dst_canon.starts_with(&src_canon) && dst_canon != src_canon {
-                return Err(file_err("cyclic", "cannot copy directory into itself"));
+                return Err(file_err(
+                    "cyclic",
+                    "cannot copy directory into itself",
+                ));
             }
         }
         if dst.is_file() {
@@ -411,7 +429,10 @@ fn serialize_items(
         if !seq.is_empty() {
             if let Some(Item::Map(m)) = seq.first() {
                 if let Some(v) = m.get(&Atomic::string("encoding")) {
-                    enc_name = v.first().and_then(Item::as_atomic).map(Atomic::to_xpath_string);
+                    enc_name = v
+                        .first()
+                        .and_then(Item::as_atomic)
+                        .map(Atomic::to_xpath_string);
                 }
                 if let Some(v) = m.get(&Atomic::string("byte-order-mark")) {
                     want_bom = matches!(
@@ -425,11 +446,17 @@ fn serialize_items(
     }
     let text = serialize::call("serialize", &args, ctx)
         .transpose()?
-        .and_then(|s| s.first().and_then(Item::as_atomic).map(Atomic::to_xpath_string))
+        .and_then(|s| {
+            s.first().and_then(Item::as_atomic).map(Atomic::to_xpath_string)
+        })
         .unwrap_or_default();
     let enc = enc_name
         .as_deref()
-        .map(|e| Encoding::parse(e).map_err(|_| file_err("unknown-encoding", format!("unknown encoding '{e}'"))))
+        .map(|e| {
+            Encoding::parse(e).map_err(|_| {
+                file_err("unknown-encoding", format!("unknown encoding '{e}'"))
+            })
+        })
         .transpose()?
         .unwrap_or(Encoding::Utf8);
     let mut bytes = encode_str(&text, enc)?;
@@ -492,7 +519,10 @@ fn read_text_file(
         Ok(s) => s,
         Err(_) if fallback => String::from_utf8_lossy(&bytes).into_owned(),
         Err(_) => {
-            return Err(file_err("io-error", "failed to decode file contents"));
+            return Err(file_err(
+                "io-error",
+                "failed to decode file contents",
+            ));
         }
     };
     let text = if !is_valid_xml10(&text) {
@@ -527,12 +557,16 @@ fn parse_read_opts(c: &Call<'_, '_, '_>) -> Result<ReadOpts> {
                     }
                 }
                 if let Some(v) = m.get(&Atomic::string("normalize-newlines")) {
-                    if let Some(Atomic::Boolean(b)) = v.first().and_then(Item::as_atomic) {
+                    if let Some(Atomic::Boolean(b)) =
+                        v.first().and_then(Item::as_atomic)
+                    {
                         opts.norm = *b;
                     }
                 }
                 if let Some(v) = m.get(&Atomic::string("fallback")) {
-                    if let Some(Atomic::Boolean(b)) = v.first().and_then(Item::as_atomic) {
+                    if let Some(Atomic::Boolean(b)) =
+                        v.first().and_then(Item::as_atomic)
+                    {
                         opts.fallback = *b;
                     }
                 }
@@ -570,7 +604,8 @@ fn system_time_to_datetime(t: SystemTime) -> exi::DateTime {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
-    let iso = format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z");
+    let iso =
+        format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z");
     crate::xdm::parse_date_time(exi::DateTimeKind::DateTime, &iso)
         .unwrap_or_else(|_| {
             crate::xdm::parse_date_time(
@@ -582,7 +617,8 @@ fn system_time_to_datetime(t: SystemTime) -> exi::DateTime {
 }
 
 fn resolve_path_preserve_slash(base: &Path, raw: &str) -> Result<String> {
-    let trailing = raw.ends_with('/') || raw.ends_with(std::path::MAIN_SEPARATOR);
+    let trailing =
+        raw.ends_with('/') || raw.ends_with(std::path::MAIN_SEPARATOR);
     let p = resolve(base, raw)?;
     Ok(if p.is_dir() || trailing {
         dir_string(&p)
@@ -605,7 +641,13 @@ fn dir_size_recursive(dir: &Path) -> Result<u64> {
     Ok(total)
 }
 
-fn make_temp(base: &Path, prefix: &str, suffix: &str, dir: Option<&str>, is_dir: bool) -> Result<String> {
+fn make_temp(
+    base: &Path,
+    prefix: &str,
+    suffix: &str,
+    dir: Option<&str>,
+    is_dir: bool,
+) -> Result<String> {
     let parent = match dir {
         Some(d) => {
             let p = resolve(base, d)?;
@@ -625,13 +667,21 @@ fn make_temp(base: &Path, prefix: &str, suffix: &str, dir: Option<&str>, is_dir:
         if is_dir {
             match fs::create_dir(&candidate) {
                 Ok(()) => return Ok(dir_string(&candidate)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    continue;
+                }
                 Err(e) => return Err(io_err(e)),
             }
         } else {
-            match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
                 Ok(_) => return Ok(candidate.to_string_lossy().into_owned()),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    continue;
+                }
                 Err(e) => return Err(io_err(e)),
             }
         }
@@ -677,7 +727,9 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
         "is-absolute" => {
             let raw = require_path(c, 0)?;
             let decoded = strip_file_uri(&raw)?;
-            Ok(Sequence::from(Atomic::boolean(Path::new(&decoded).is_absolute())))
+            Ok(Sequence::from(Atomic::boolean(
+                Path::new(&decoded).is_absolute(),
+            )))
         }
         "exists" => {
             let p = resolve(base, &require_path(c, 0)?)?;
@@ -699,9 +751,9 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .or_else(|| {
-                    resolve(base, &raw)
-                        .ok()
-                        .and_then(|r| r.file_name().map(|s| s.to_string_lossy().into_owned()))
+                    resolve(base, &raw).ok().and_then(|r| {
+                        r.file_name().map(|s| s.to_string_lossy().into_owned())
+                    })
                 })
                 .unwrap_or_default();
             Ok(str_seq(&n))
@@ -751,7 +803,8 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
                     if !decoded.ends_with('/')
                         && !decoded.ends_with(std::path::MAIN_SEPARATOR)
                     {
-                        norm.parent().map_or_else(|| norm.clone(), Path::to_path_buf)
+                        norm.parent()
+                            .map_or_else(|| norm.clone(), Path::to_path_buf)
                     } else {
                         norm
                     }
@@ -787,7 +840,9 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
                 _ => io_err(e),
             })?;
             let mtime = meta.modified().map_err(io_err)?;
-            Ok(Sequence::from(Atomic::DateTime(system_time_to_datetime(mtime))))
+            Ok(Sequence::from(Atomic::DateTime(system_time_to_datetime(
+                mtime,
+            ))))
         }
         "children" => {
             let p = resolve(base, &require_path(c, 0)?)?;
@@ -803,7 +858,10 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
                 });
             }
             out.sort();
-            Ok(out.into_iter().map(|s| Item::from(Atomic::string(&s))).collect())
+            Ok(out
+                .into_iter()
+                .map(|s| Item::from(Atomic::string(&s)))
+                .collect())
         }
         "list" => {
             let p = resolve(base, &require_path(c, 0)?)?;
@@ -813,7 +871,10 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
             let mut out = Vec::new();
             collect_list(&p, &p, recursive, pattern.as_deref(), &mut out)?;
             out.sort();
-            Ok(out.into_iter().map(|s| Item::from(Atomic::string(&s))).collect())
+            Ok(out
+                .into_iter()
+                .map(|s| Item::from(Atomic::string(&s)))
+                .collect())
         }
         "descendants" => {
             let p = resolve(base, &require_path(c, 0)?)?;
@@ -825,7 +886,9 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
                 match first {
                     Item::Map(m) => {
                         if let Some(v) = m.get(&Atomic::string("depth")) {
-                            if let Some(Atomic::Integer(n)) = v.first().and_then(Item::as_atomic) {
+                            if let Some(Atomic::Integer(n)) =
+                                v.first().and_then(Item::as_atomic)
+                            {
                                 max_depth = n.as_i64();
                             }
                         }
@@ -855,7 +918,10 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
                 )?;
             }
             out.sort();
-            Ok(out.into_iter().map(|s| Item::from(Atomic::string(&s))).collect())
+            Ok(out
+                .into_iter()
+                .map(|s| Item::from(Atomic::string(&s)))
+                .collect())
         }
         "read-binary" => {
             let p = resolve(base, &require_path(c, 0)?)?;
@@ -910,7 +976,10 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
                     write_bytes(&p, bytes, true)?;
                 } else {
                     if offset < 0 {
-                        return Err(file_err("out-of-range", "negative offset"));
+                        return Err(file_err(
+                            "out-of-range",
+                            "negative offset",
+                        ));
                     }
                     check_not_dir(&p)?;
                     require_parent_exists(&p)?;
@@ -922,7 +991,10 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
                         .map_err(io_err)?;
                     let len = f.metadata().map_err(io_err)?.len();
                     if (offset as u64) > len {
-                        return Err(file_err("out-of-range", "offset beyond file size"));
+                        return Err(file_err(
+                            "out-of-range",
+                            "offset beyond file size",
+                        ));
                     }
                     f.seek(SeekFrom::Start(offset as u64)).map_err(io_err)?;
                     f.write_all(bytes).map_err(io_err)?;
@@ -937,8 +1009,8 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
             let value = c.string(1).unwrap_or_default();
             let enc = file_enc(c.string(2))?;
             let append = name == "append-text";
-            let is_empty_target = !append
-                || fs::metadata(&p).map_or(true, |m| m.len() == 0);
+            let is_empty_target =
+                !append || fs::metadata(&p).map_or(true, |m| m.len() == 0);
             let mut bytes = encode_str(&value, enc)?;
             if enc == Encoding::Utf16 && is_empty_target {
                 let mut with_bom = Vec::with_capacity(2 + bytes.len());
@@ -970,8 +1042,12 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
             let append = name == "append";
             let target_empty =
                 !append || fs::metadata(&p).map_or(true, |m| m.len() == 0);
-            let bytes =
-                serialize_items(&c.vals[1], c.vals.get(2), target_empty, c.ctx)?;
+            let bytes = serialize_items(
+                &c.vals[1],
+                c.vals.get(2),
+                target_empty,
+                c.ctx,
+            )?;
             write_bytes(&p, &bytes, append)?;
             Ok(Sequence::empty())
         }
@@ -987,7 +1063,9 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
                     ));
                 }
                 match cur.parent() {
-                    Some(parent) if !parent.as_os_str().is_empty() && parent != cur => {
+                    Some(parent)
+                        if !parent.as_os_str().is_empty() && parent != cur =>
+                    {
                         cur = parent;
                     }
                     _ => break,
@@ -1000,13 +1078,25 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
             let prefix = c.string(0).unwrap_or_default();
             let suffix = c.string(1).unwrap_or_default();
             let dir = c.string(2);
-            Ok(str_seq(&make_temp(base, &prefix, &suffix, dir.as_deref(), true)?))
+            Ok(str_seq(&make_temp(
+                base,
+                &prefix,
+                &suffix,
+                dir.as_deref(),
+                true,
+            )?))
         }
         "create-temp-file" => {
             let prefix = c.string(0).unwrap_or_default();
             let suffix = c.string(1).unwrap_or_default();
             let dir = c.string(2);
-            Ok(str_seq(&make_temp(base, &prefix, &suffix, dir.as_deref(), false)?))
+            Ok(str_seq(&make_temp(
+                base,
+                &prefix,
+                &suffix,
+                dir.as_deref(),
+                false,
+            )?))
         }
         "copy" => {
             let src = resolve(base, &require_path(c, 0)?)?;
@@ -1018,7 +1108,10 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
                 ));
             }
             if is_cyclic_target(&src, &dst) {
-                return Err(file_err("cyclic", "cannot copy directory into itself"));
+                return Err(file_err(
+                    "cyclic",
+                    "cannot copy directory into itself",
+                ));
             }
             if dst.is_dir() {
                 if let Some(name) = src.file_name() {
@@ -1046,7 +1139,10 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
                 ));
             }
             if is_cyclic_target(&src, &dst) {
-                return Err(file_err("cyclic", "cannot move directory into itself"));
+                return Err(file_err(
+                    "cyclic",
+                    "cannot move directory into itself",
+                ));
             }
             if dst.is_dir() {
                 if let Some(name) = src.file_name() {

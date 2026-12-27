@@ -1330,7 +1330,8 @@ impl<'d, 'g> TreeView<'d, 'g> {
         let value = |ty, text| self.schema_value(id, ty, text, depth + 1);
         if let Some(item) = schema.simple_list_item(ty) {
             let words = text.split_ascii_whitespace();
-            let items: Option<Vec<_>> = words.map(|w| value(item, w)).collect();
+            let items: Option<Vec<_>> =
+                words.map(|w| value(item, w)).collect();
             return Some(items?.into_iter().flatten().collect());
         }
         let members = schema.simple_union_members(ty);
@@ -1360,7 +1361,10 @@ impl<'d, 'g> TreeView<'d, 'g> {
             return false;
         }
         self.doc
-            .attribute(id, ("http://www.w3.org/2001/XMLSchema-instance", "nil"))
+            .attribute(
+                id,
+                ("http://www.w3.org/2001/XMLSchema-instance", "nil"),
+            )
             .is_some_and(|v| matches!(v.trim(), "true" | "1"))
     }
 
@@ -1533,8 +1537,7 @@ pub(crate) fn strip_element_only(
         let mut child = doc.first_child(element);
         while let Some(node) = child {
             child = doc.next_sibling(node);
-            if doc.kind(node) == NodeKind::Text
-                && is_blank(&doc.content(node))
+            if doc.kind(node) == NodeKind::Text && is_blank(&doc.content(node))
             {
                 doc.remove(node);
             }

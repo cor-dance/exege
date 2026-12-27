@@ -162,11 +162,11 @@ fn validate(
     }
     #[cfg(feature = "xml")]
     {
+        use crate::xdm::tree::Detached;
+        use crate::xdm::{Item, Node, XdmNodeKind};
         use alloc::collections::BTreeMap;
         use alloc::string::ToString;
         use alloc::vec::Vec;
-        use crate::xdm::tree::Detached;
-        use crate::xdm::{Item, Node, XdmNodeKind};
         use exi::dom::{Document, NodeId};
         use exi::grammar::GrammarSet;
         use exi::validate::ValidationMode;
@@ -232,9 +232,10 @@ fn validate(
                     }
                     Some(XdmNodeKind::Text) => {
                         let t = view.string_value(child);
-                        if !t.bytes().all(|b| {
-                            matches!(b, b' ' | b'\t' | b'\n' | b'\r')
-                        }) {
+                        if !t
+                            .bytes()
+                            .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+                        {
                             return Err(error(
                                 ErrorCode::Xqdy0061,
                                 "validated document has non-whitespace text",
@@ -271,8 +272,10 @@ fn validate(
             for ns in view.namespace_nodes(src_node) {
                 let prefix = ns.prefix().unwrap_or("");
                 if prefix != "xml"
-                    && doc.search_ns(copy, (!prefix.is_empty()).then_some(prefix))
-                        != Some(ns.uri())
+                    && doc.search_ns(
+                        copy,
+                        (!prefix.is_empty()).then_some(prefix),
+                    ) != Some(ns.uri())
                 {
                     let _ = doc.declare_ns(
                         copy,
@@ -316,23 +319,22 @@ fn validate(
                         !is_doc,
                         None,
                         Detached {
-                types,
-                schema: ctx.static_context().schema().cloned(),
-                ..Default::default()
-            },
+                            types,
+                            schema: ctx.static_context().schema().cloned(),
+                            ..Default::default()
+                        },
                     );
                     return Ok(Sequence::one(Item::from(Node::dom(
                         doc_id, ret_id,
                     ))));
                 }
-                let ty = set.type_id(n.uri(), n.local_name()).ok_or_else(
-                    || {
+                let ty =
+                    set.type_id(n.uri(), n.local_name()).ok_or_else(|| {
                         error(
                             ErrorCode::Xqst0104,
                             "unknown type in validate expression",
                         )
-                    },
-                )?;
+                    })?;
                 (ValidationMode::Strict, Some(ty))
             }
         };

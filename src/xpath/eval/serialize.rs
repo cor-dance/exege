@@ -395,7 +395,10 @@ impl Output {
             }
             p.apply(name, val.clone());
         }
-        if explicit_version && !explicit_html_version && p.method == Method::Html {
+        if explicit_version
+            && !explicit_html_version
+            && p.method == Method::Html
+        {
             if let Ok(v) = p.version.parse::<f64>() {
                 p.html_version = v;
             }
@@ -553,7 +556,8 @@ impl Params {
             output.get("output-version").or_else(|| output.get("version"))
         {
             p.version = v.to_string();
-            if output.get("html-version").is_none() && p.method == Method::Html {
+            if output.get("html-version").is_none() && p.method == Method::Html
+            {
                 if let Ok(v) = v.parse() {
                     p.html_version = v;
                 }
@@ -1495,7 +1499,8 @@ impl Writer<'_, '_, '_, '_> {
                 let target =
                     view.node_name(id).map(|n| n.local_name()).unwrap_or("");
                 let data = view.string_value(id);
-                if self.p.method == Method::Html && self.p.html_version >= 5.0 {
+                if self.p.method == Method::Html && self.p.html_version >= 5.0
+                {
                     self.out.push_str("<!--?");
                     self.out.push_str(target);
                     if !data.is_empty() {
@@ -1538,7 +1543,9 @@ impl Writer<'_, '_, '_, '_> {
                     && view
                         .parent(id)
                         .and_then(|n| view.node_name(n))
-                        .is_some_and(|el| el.uri().is_empty() || el.uri() == XHTML_NS)
+                        .is_some_and(|el| {
+                            el.uri().is_empty() || el.uri() == XHTML_NS
+                        })
                     && matches!(
                         name.local_name().to_ascii_lowercase().as_str(),
                         "checked"
@@ -1813,8 +1820,7 @@ impl Writer<'_, '_, '_, '_> {
         if kids.is_empty() && !head_meta {
             match self.p.method {
                 Method::Html
-                    if html
-                        && is_void(&lname, self.p.html_version >= 5.0) =>
+                    if html && is_void(&lname, self.p.html_version >= 5.0) =>
                 {
                     self.out.push('>');
                 }
@@ -1882,7 +1888,9 @@ impl Writer<'_, '_, '_, '_> {
                     view.node_name(a).is_some_and(|n| {
                         n.uri().is_empty()
                             && (n.local_name().eq_ignore_ascii_case("charset")
-                                || (n.local_name().eq_ignore_ascii_case("http-equiv")
+                                || (n
+                                    .local_name()
+                                    .eq_ignore_ascii_case("http-equiv")
                                     && view
                                         .string_value(a)
                                         .eq_ignore_ascii_case("content-type")))
@@ -2224,10 +2232,9 @@ impl Writer<'_, '_, '_, '_> {
                             ARRAY_NS => {
                                 self.out.push_str(&format!("#array:{local}"))
                             }
-                            uri => {
-                                self.out
-                                    .push_str(&format!("#Q{{{uri}}}{local}"))
-                            }
+                            uri => self
+                                .out
+                                .push_str(&format!("#Q{{{uri}}}{local}")),
                         }
                     }
                 }

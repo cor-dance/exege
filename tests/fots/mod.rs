@@ -106,9 +106,9 @@ pub fn environment(
                     Some(file) => {
                         env.schemas.push((FN_NS.into(), base.join(file)));
                     }
-                    None => env.schemas.extend(
-                        fn_schemas().map(|path| (FN_NS.into(), path)),
-                    ),
+                    None => env
+                        .schemas
+                        .extend(fn_schemas().map(|path| (FN_NS.into(), path))),
                 }
             }
             "schema" => {
@@ -266,10 +266,7 @@ impl Modules {
                 };
                 (doc.attribute(id, "uri").unwrap(), location, path)
             });
-        Modules {
-            modules: modules.collect(),
-            schemas: schemas.to_vec(),
-        }
+        Modules { modules: modules.collect(), schemas: schemas.to_vec() }
     }
 }
 

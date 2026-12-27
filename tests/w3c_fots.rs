@@ -106,9 +106,7 @@ fn needs(doc: &Document<'_>, parent: NodeId, lang: Lang) -> Needs {
             // The cases for 3.1 hold only for Unicode 5.2 to 7.0. They
             // expect code points to be unassigned or uncased.
             "unicode-version" => !lang.v31,
-            "unicode-normalization-form" => {
-                value != "FULLY-NORMALIZED"
-            }
+            "unicode-normalization-form" => value != "FULLY-NORMALIZED",
             "feature" => {
                 any(&[
                     "binary",
@@ -131,9 +129,7 @@ fn needs(doc: &Document<'_>, parent: NodeId, lang: Lang) -> Needs {
                     "non_unicode_codepoint_collation",
                     "olson-timezone",
                     "simple-uca-fallback",
-                ]) || lang.xpath
-                    && wanted
-                    && any(&["xpath-1.0-compatibility"])
+                ]) || lang.xpath && wanted && any(&["xpath-1.0-compatibility"])
                     || cfg!(feature = "xslt")
                         && any(&["fn-transform-XSLT", "fn-transform-XSLT30"])
             }
@@ -167,50 +163,51 @@ fn run_case(
         Ok(env) => env,
         Err(reason) => return Skip(reason),
     };
-    let schema_set: Option<std::sync::Arc<exi::grammar::GrammarSet>> =
-        if !env.schemas.is_empty() {
-            const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
-            const BUILTIN_XML_XSD: &[u8] = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://www.w3.org/XML/1998/namespace">
+    let schema_set: Option<std::sync::Arc<exi::grammar::GrammarSet>> = if !env
+        .schemas
+        .is_empty()
+    {
+        const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+        const BUILTIN_XML_XSD: &[u8] = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://www.w3.org/XML/1998/namespace">
   <xs:attribute name="lang" type="xs:string"/>
   <xs:attribute name="space" type="xs:NCName"/>
   <xs:attribute name="base" type="xs:anyURI"/>
   <xs:attribute name="id" type="xs:ID"/>
 </xs:schema>"#;
-            let mut files = Vec::new();
-            for (_, p) in &env.schemas {
-                if let Err(e) = collect_schema_files(p, &mut files) {
-                    return Skip(format!("schema: {e}"));
+        let mut files = Vec::new();
+        for (_, p) in &env.schemas {
+            if let Err(e) = collect_schema_files(p, &mut files) {
+                return Skip(format!("schema: {e}"));
+            }
+        }
+        let mut compiler = exi::xsd::XsdCompiler::new();
+        let mut roots = Vec::new();
+        let mut has_xml = false;
+        for (loc, bytes) in &files {
+            if let Ok(sd) = Document::parse_xml(strings, bytes) {
+                if sd
+                    .root()
+                    .and_then(|r| sd.attribute(r, "targetNamespace"))
+                    .as_deref()
+                    == Some(XML_NS)
+                {
+                    has_xml = true;
                 }
             }
-            let mut compiler = exi::xsd::XsdCompiler::new();
-            let mut roots = Vec::new();
-            let mut has_xml = false;
-            for (loc, bytes) in &files {
-                if let Ok(sd) = Document::parse_xml(strings, bytes) {
-                    if sd
-                        .root()
-                        .and_then(|r| sd.attribute(r, "targetNamespace"))
-                        .as_deref()
-                        == Some(XML_NS)
-                    {
-                        has_xml = true;
-                    }
-                }
-                compiler = compiler.document(loc.as_str(), bytes);
-                roots.push(loc.as_str());
-            }
-            if !has_xml {
-                compiler =
-                    compiler.document("__builtin_xml.xsd", BUILTIN_XML_XSD);
-                roots.push("__builtin_xml.xsd");
-            }
-            match compiler.compile_documents(roots) {
-                Ok(s) => Some(std::sync::Arc::new(s)),
-                Err(e) => return Fail(format!("schema compile: {e}")),
-            }
-        } else {
-            None
-        };
+            compiler = compiler.document(loc.as_str(), bytes);
+            roots.push(loc.as_str());
+        }
+        if !has_xml {
+            compiler = compiler.document("__builtin_xml.xsd", BUILTIN_XML_XSD);
+            roots.push("__builtin_xml.xsd");
+        }
+        match compiler.compile_documents(roots) {
+            Ok(s) => Some(std::sync::Arc::new(s)),
+            Err(e) => return Fail(format!("schema compile: {e}")),
+        }
+    } else {
+        None
+    };
     let mut docs = DocSet::new().with_strings(strings);
     let mut load =
         |path: &Path, uri: &Option<String>, validation: Option<&str>| {
@@ -288,9 +285,9 @@ fn run_case(
     let file = doc.attribute(test, "file").map(|file| base.join(file));
     match &env.static_base {
         Some(uri) => sc.set_base_uri(uri.as_deref()),
-        None => sc.set_base_uri(Some(&file_url(
-            file.as_deref().unwrap_or(path),
-        ))),
+        None => {
+            sc.set_base_uri(Some(&file_url(file.as_deref().unwrap_or(path))))
+        }
     }
     for (prefix, uri) in &env.namespaces {
         if prefix.is_empty() {
@@ -376,7 +373,12 @@ fn run_case(
             Ok(text.first().unwrap().as_atomic().unwrap().to_xpath_string())
         };
         return match check(
-            doc, assertion, &result, &ctx, base, Some(&serialize),
+            doc,
+            assertion,
+            &result,
+            &ctx,
+            base,
+            Some(&serialize),
         ) {
             Skip(reason) => Fail(reason),
             verdict => verdict,
@@ -450,14 +452,16 @@ fn run_set(
     let mut envs = named_envs(&doc, base);
     envs.extend(catalog_envs.iter().cloned());
     let set = needs(&doc, root, lang);
-    let cases: Vec<_> =
-        elements(&doc, root).filter(|&id| doc.node_name(id) == "test-case").collect();
+    let cases: Vec<_> = elements(&doc, root)
+        .filter(|&id| doc.node_name(id) == "test-case")
+        .collect();
     let sandpit_dir = envs
         .iter()
         .find_map(|(_, r)| r.as_ref().ok()?.sandpit.clone())
         .map(|src| {
             let cwd = std::env::current_dir().unwrap();
-            let dst = cwd.join("target/sandpit-run").join(name).join("sandpit");
+            let dst =
+                cwd.join("target/sandpit-run").join(name).join("sandpit");
             let _ = fs::remove_dir_all(dst.parent().unwrap());
             let _ = copy_dir(&src, &dst);
             dst

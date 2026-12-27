@@ -1,8 +1,8 @@
 // Functions that read documents and text (F&O 4.0 §17).
-#[cfg(feature = "xml")]
-use crate::xdm::tree::{Detached, strip_element_only};
 use super::native::{Call, Options};
 use super::*;
+#[cfg(feature = "xml")]
+use crate::xdm::tree::{Detached, strip_element_only};
 
 const PARSING: [(&str, &str); 9] = [
     ("trust-external", "xs:boolean?"),
@@ -189,7 +189,10 @@ fn serialize_schema_node(
             .into_iter()
             .find(|&c| view.kind(c) == Some(XdmNodeKind::Element))
             .ok_or_else(|| {
-                Error::new(ErrorCode::Fodc0009, "schema document has no element")
+                Error::new(
+                    ErrorCode::Fodc0009,
+                    "schema document has no element",
+                )
             })?,
         Some(XdmNodeKind::Element) => id,
         _ => {
@@ -209,10 +212,7 @@ fn serialize_schema_node(
 }
 
 #[cfg(feature = "xml")]
-fn xsd_validator(
-    o: &Options,
-    c: &Call<'_, '_, '_>,
-) -> Result<Sequence> {
+fn xsd_validator(o: &Options, c: &Call<'_, '_, '_>) -> Result<Sequence> {
     const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
     const BUILTIN_XML_XSD: &[u8] = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://www.w3.org/XML/1998/namespace">
   <xs:attribute name="lang" type="xs:string"/>
@@ -289,7 +289,9 @@ fn xsd_validator(
             {
                 let locs: Vec<String> = seq
                     .iter()
-                    .filter_map(|it| it.as_atomic().map(Atomic::to_xpath_string))
+                    .filter_map(|it| {
+                        it.as_atomic().map(Atomic::to_xpath_string)
+                    })
                     .collect();
                 for (loc, bytes) in resolver.schemas("", &locs)? {
                     if !out.iter().any(|(u, _)| u == &loc) {
@@ -331,8 +333,7 @@ fn xsd_validator(
             roots.push(loc.as_str());
         }
         if !has_xml {
-            compiler =
-                compiler.document("__builtin_xml.xsd", BUILTIN_XML_XSD);
+            compiler = compiler.document("__builtin_xml.xsd", BUILTIN_XML_XSD);
             roots.push("__builtin_xml.xsd");
         }
         Some(alloc::sync::Arc::new(
@@ -409,10 +410,16 @@ pub(in crate::xpath::eval) fn xsd_validate(
     const XS_NS: &str = "http://www.w3.org/2001/XMLSchema";
 
     let Some(Item::Function(holder)) = vals[0].first() else {
-        return Err(Error::new(ErrorCode::Xpty0004, "missing validator config"));
+        return Err(Error::new(
+            ErrorCode::Xpty0004,
+            "missing validator config",
+        ));
     };
     let Some(cfg) = holder.downcast_ref::<XsdValidatorConfig>() else {
-        return Err(Error::new(ErrorCode::Xpty0004, "invalid validator config"));
+        return Err(Error::new(
+            ErrorCode::Xpty0004,
+            "invalid validator config",
+        ));
     };
     if vals[1].is_empty() {
         return Ok(Sequence::empty());
@@ -479,9 +486,10 @@ pub(in crate::xpath::eval) fn xsd_validate(
                     let holder = doc.new_element("_exege_fragment")?;
                     doc.set_root(holder)?;
                     let _ = doc.set_attribute(holder, aname, &text);
-                    let Some(attr_id) = doc
-                        .attribute_node(holder, (aname.uri(), aname.local_name()))
-                    else {
+                    let Some(attr_id) = doc.attribute_node(
+                        holder,
+                        (aname.uri(), aname.local_name()),
+                    ) else {
                         return Err(Error::new(
                             ErrorCode::Fodc0009,
                             "cannot construct attribute node",
@@ -568,7 +576,9 @@ pub(in crate::xpath::eval) fn xsd_validate(
                 }
             } else if matches!(
                 view.kind(ch),
-                Some(XdmNodeKind::Comment | XdmNodeKind::ProcessingInstruction)
+                Some(
+                    XdmNodeKind::Comment | XdmNodeKind::ProcessingInstruction
+                )
             ) {
                 children.push(ch);
             }
@@ -649,10 +659,10 @@ pub(in crate::xpath::eval) fn xsd_validate(
                         false,
                         None,
                         Detached {
-                        types,
-                        schema: cfg.schema.clone(),
-                        ..Default::default()
-                    },
+                            types,
+                            schema: cfg.schema.clone(),
+                            ..Default::default()
+                        },
                     );
                     m.insert(
                         Atomic::string("typed-node"),
@@ -1081,12 +1091,8 @@ fn document(
         let id = c.ctx.docs.add_variant(doc, &variant(o, url)?, detached);
         return Ok(Node::dom(id, node).into());
     }
-    let id = c.ctx.docs.store_detached(
-        doc,
-        fragment,
-        base.as_deref(),
-        detached,
-    );
+    let id =
+        c.ctx.docs.store_detached(doc, fragment, base.as_deref(), detached);
     Ok(Sequence::from(Node::dom(id, node)))
 }
 
@@ -1109,11 +1115,10 @@ fn validate_doc(
                 .ok_or_else(|| invalid(format!("invalid type '{t}'")))?;
             OwnedName::new(uri, local)
         } else if let Some((pfx, local)) = t.split_once(':') {
-            let uri = c
-                .ctx
-                .static_ctx
-                .namespace_uri(pfx)
-                .ok_or_else(|| invalid(format!("unbound prefix '{pfx}'")))?;
+            let uri =
+                c.ctx.static_ctx.namespace_uri(pfx).ok_or_else(|| {
+                    invalid(format!("unbound prefix '{pfx}'"))
+                })?;
             OwnedName::new(uri, local)
         } else {
             OwnedName::new(c.ctx.static_ctx.default_element_namespace(), t)
@@ -1128,7 +1133,9 @@ fn validate_doc(
         return Err(invalid("document has no element child".into()));
     };
     let mut schema = c.ctx.static_ctx.schema().cloned();
-    if schema.is_none() && type_name.as_ref().is_some_and(|q| q.as_name().uri() == XS_NS) {
+    if schema.is_none()
+        && type_name.as_ref().is_some_and(|q| q.as_name().uri() == XS_NS)
+    {
         if let Ok(builtin) = exi::grammar::GrammarSet::builtin_types() {
             schema = Some(alloc::sync::Arc::new(builtin));
         }
@@ -1185,18 +1192,17 @@ fn validate_doc(
     let Some(strings) = c.ctx.docs.strings() else {
         return Err(Error::new(ErrorCode::Fodc0009, "no string table"));
     };
-    let expected_type = type_name
-        .as_ref()
-        .and_then(|q| schema.type_id(q.as_name().uri(), q.as_name().local_name()));
+    let expected_type = type_name.as_ref().and_then(|q| {
+        schema.type_id(q.as_name().uri(), q.as_name().local_name())
+    });
     if type_name.is_some() && expected_type.is_none() {
         return Err(Error::new(
             ErrorCode::Fodc0008,
             "unknown validation type",
         ));
     }
-    let grammars = schema
-        .attach(strings)
-        .map_err(|e| invalid(e.to_string()))?;
+    let grammars =
+        schema.attach(strings).map_err(|e| invalid(e.to_string()))?;
     let res = doc
         .validate_node(el, &grammars, mode, expected_type)
         .map_err(|e| invalid(e.to_string()))?;

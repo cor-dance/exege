@@ -45,7 +45,11 @@ fn parse_order(s: &str) -> Result<bool> {
     }
 }
 
-fn check_slice(len: usize, offset: i64, size: Option<i64>) -> Result<(usize, usize)> {
+fn check_slice(
+    len: usize,
+    offset: i64,
+    size: Option<i64>,
+) -> Result<(usize, usize)> {
     if offset < 0 {
         return Err(bin_err("index-out-of-range", "negative offset"));
     }
@@ -60,8 +64,9 @@ fn check_slice(len: usize, offset: i64, size: Option<i64>) -> Result<(usize, usi
             return Err(bin_err("negative-size", "negative size"));
         }
         Some(n) => {
-            let sz = usize::try_from(n)
-                .map_err(|_| bin_err("index-out-of-range", "size too large"))?;
+            let sz = usize::try_from(n).map_err(|_| {
+                bin_err("index-out-of-range", "size too large")
+            })?;
             if start.checked_add(sz).is_none_or(|e| e > len) {
                 return Err(bin_err(
                     "index-out-of-range",
@@ -135,7 +140,10 @@ pub(crate) fn encode_str(s: &str, enc: Encoding) -> Result<Vec<u8>> {
                 if ch as u32 > 0x7F {
                     return Err(bin_err(
                         "conversion-error",
-                        format!("character U+{:04X} not in US-ASCII", ch as u32),
+                        format!(
+                            "character U+{:04X} not in US-ASCII",
+                            ch as u32
+                        ),
                     ));
                 }
                 out.push(ch as u8);
@@ -164,10 +172,11 @@ pub(crate) fn encode_str(s: &str, enc: Encoding) -> Result<Vec<u8>> {
 pub(crate) fn decode_bytes(bytes: &[u8], enc: Encoding) -> Result<String> {
     match enc {
         Encoding::Utf8 => {
-            let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-            core::str::from_utf8(slice)
-                .map(String::from)
-                .map_err(|_| bin_err("conversion-error", "invalid UTF-8 sequence"))
+            let slice =
+                bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+            core::str::from_utf8(slice).map(String::from).map_err(|_| {
+                bin_err("conversion-error", "invalid UTF-8 sequence")
+            })
         }
         Encoding::Utf16 => {
             if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
@@ -229,12 +238,18 @@ fn infer_encoding(
         return ("UTF-8".into(), 3);
     }
     if bytes.starts_with(&[0xFE, 0xFF])
-        && matches!(fallback, Encoding::Utf8 | Encoding::Utf16 | Encoding::Utf16Be)
+        && matches!(
+            fallback,
+            Encoding::Utf8 | Encoding::Utf16 | Encoding::Utf16Be
+        )
     {
         return ("UTF-16BE".into(), 2);
     }
     if bytes.starts_with(&[0xFF, 0xFE])
-        && matches!(fallback, Encoding::Utf8 | Encoding::Utf16 | Encoding::Utf16Le)
+        && matches!(
+            fallback,
+            Encoding::Utf8 | Encoding::Utf16 | Encoding::Utf16Le
+        )
     {
         return ("UTF-16LE".into(), 2);
     }
@@ -574,7 +589,10 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
             let Some(bytes) = bin_arg(c, 0) else {
                 return Ok(Sequence::empty());
             };
-            Ok(bytes.iter().map(|&b| Item::from(Atomic::integer(b as i64))).collect())
+            Ok(bytes
+                .iter()
+                .map(|&b| Item::from(Atomic::integer(b as i64)))
+                .collect())
         }
         "from-octets" => {
             let mut out = Vec::with_capacity(c.vals[0].len());
@@ -745,7 +763,8 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
                 ));
             };
             let be = parse_order(
-                &c.string(1).unwrap_or_else(|| "most-significant-first".into()),
+                &c.string(1)
+                    .unwrap_or_else(|| "most-significant-first".into()),
             )?;
             let bytes = if be { d.to_be_bytes() } else { d.to_le_bytes() };
             Ok(b64(bytes.to_vec()))
@@ -758,7 +777,8 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
                 ));
             };
             let be = parse_order(
-                &c.string(1).unwrap_or_else(|| "most-significant-first".into()),
+                &c.string(1)
+                    .unwrap_or_else(|| "most-significant-first".into()),
             )?;
             let bytes = if be { f.to_be_bytes() } else { f.to_le_bytes() };
             Ok(b64(bytes.to_vec()))
@@ -777,7 +797,8 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
             let size = usize::try_from(size_i)
                 .map_err(|_| bin_err("negative-size", "size too large"))?;
             let be = parse_order(
-                &c.string(2).unwrap_or_else(|| "most-significant-first".into()),
+                &c.string(2)
+                    .unwrap_or_else(|| "most-significant-first".into()),
             )?;
             let mut bytes = pack_be_int(n, size);
             if !be {
@@ -795,7 +816,8 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
             let offset = require_int_arg(c, 1)?;
             let (start, _) = check_slice(bytes.len(), offset, Some(8))?;
             let be = parse_order(
-                &c.string(2).unwrap_or_else(|| "most-significant-first".into()),
+                &c.string(2)
+                    .unwrap_or_else(|| "most-significant-first".into()),
             )?;
             let arr: [u8; 8] = bytes[start..start + 8].try_into().unwrap();
             let d = if be {
@@ -816,7 +838,8 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
             let offset = require_int_arg(c, 1)?;
             let (start, _) = check_slice(bytes.len(), offset, Some(4))?;
             let be = parse_order(
-                &c.string(2).unwrap_or_else(|| "most-significant-first".into()),
+                &c.string(2)
+                    .unwrap_or_else(|| "most-significant-first".into()),
             )?;
             let arr: [u8; 4] = bytes[start..start + 4].try_into().unwrap();
             let f = if be {
@@ -838,7 +861,8 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
             let size = require_int_arg(c, 2)?;
             let (start, count) = check_slice(bytes.len(), offset, Some(size))?;
             let be = parse_order(
-                &c.string(3).unwrap_or_else(|| "most-significant-first".into()),
+                &c.string(3)
+                    .unwrap_or_else(|| "most-significant-first".into()),
             )?;
             let mut slice = bytes[start..start + count].to_vec();
             if !be {
@@ -931,7 +955,9 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
                 if bit < 0 || bit >= total_bits {
                     return Err(bin_err(
                         "index-out-of-range",
-                        format!("bit index {bit} out of range 0..{total_bits}"),
+                        format!(
+                            "bit index {bit} out of range 0..{total_bits}"
+                        ),
                     ));
                 }
                 let idx = (bit / 8) as usize;

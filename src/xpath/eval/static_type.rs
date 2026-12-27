@@ -194,10 +194,7 @@ enum SItem {
     Any,
     Node(SNode),
     Atomic(SAtomic),
-    Function {
-        params: Option<Vec<SType>>,
-        ret: Option<Box<SType>>,
-    },
+    Function { params: Option<Vec<SType>>, ret: Option<Box<SType>> },
     Union(Vec<SItem>),
 }
 
@@ -299,9 +296,7 @@ impl SItem {
     }
 
     fn is_definitely_atomic(&self) -> bool {
-        self.flatten()
-            .iter()
-            .all(|x| matches!(x, SItem::Atomic(_)))
+        self.flatten().iter().all(|x| matches!(x, SItem::Atomic(_)))
     }
 
     fn is_subtype_of(&self, target: &SItem) -> bool {
@@ -506,8 +501,7 @@ fn empty_err() -> Error {
 }
 
 fn resolve_var(q: &QNameRef, sc: &StaticContext) -> OwnedName {
-    sc.resolve_var_name(q)
-        .unwrap_or_else(|_| OwnedName::new("", q.local()))
+    sc.resolve_var_name(q).unwrap_or_else(|_| OwnedName::new("", q.local()))
 }
 
 fn lookup_var(env: &[(OwnedName, SType)], name: &OwnedName) -> Option<SType> {
@@ -565,9 +559,14 @@ fn infer(
             }
             acc
         }
-        Expr::Step(step) => {
-            infer_step(&SNode::AnyNode, step.axis, &step.test, sc, env, &step.predicates)?
-        }
+        Expr::Step(step) => infer_step(
+            &SNode::AnyNode,
+            step.axis,
+            &step.test,
+            sc,
+            env,
+            &step.predicates,
+        )?,
         Expr::Path { base, step } => {
             let base_ty = infer(base, sc, env, allow_empty)?;
             if base_ty.card.is_empty() {
@@ -722,13 +721,9 @@ fn infer(
             );
             let mut arg_tys = Vec::with_capacity(args.len());
             for a in args {
-                let is_empty_lit = matches!(a, Expr::Sequence(v) if v.is_empty());
-                let t = infer(
-                    a,
-                    sc,
-                    env,
-                    arg_allow_empty || is_empty_lit,
-                )?;
+                let is_empty_lit =
+                    matches!(a, Expr::Sequence(v) if v.is_empty());
+                let t = infer(a, sc, env, arg_allow_empty || is_empty_lit)?;
                 arg_tys.push(t);
             }
             if !local.is_empty() {
@@ -787,8 +782,7 @@ fn infer(
         }
         Expr::CastAs { expr, ty } => {
             let _ = infer(expr, sc, env, true)?;
-            let card =
-                if ty.optional { Card::ZeroOrOne } else { Card::One };
+            let card = if ty.optional { Card::ZeroOrOne } else { Card::One };
             let item = match &ty.item {
                 Some(i) => SItem::from_item_type(i, sc),
                 None => {
@@ -1028,7 +1022,8 @@ fn infer_step(
     predicates: &[Expr],
 ) -> Result<SType> {
     let target = snode_from_test(test, sc);
-    let is_element_like = matches!(test, NodeTest::Name(_) | NodeTest::Element(_));
+    let is_element_like =
+        matches!(test, NodeTest::Name(_) | NodeTest::Element(_));
     let empty = match (base, axis) {
         (SNode::Document, Axis::Attribute | Axis::Parent | Axis::Ancestor) => {
             true
@@ -1037,7 +1032,10 @@ fn infer_step(
             if is_element_like
                 || matches!(
                     target,
-                    SNode::Attribute | SNode::Text | SNode::Comment | SNode::Pi(_)
+                    SNode::Attribute
+                        | SNode::Text
+                        | SNode::Comment
+                        | SNode::Pi(_)
                 ) =>
         {
             true
@@ -1076,13 +1074,13 @@ fn infer_step(
     let item = match axis {
         Axis::Attribute => SItem::Node(SNode::Attribute),
         Axis::Namespace => SItem::Node(SNode::Namespace),
-        Axis::Parent | Axis::Ancestor => SItem::Node(
-            if target == SNode::AnyNode {
+        Axis::Parent | Axis::Ancestor => {
+            SItem::Node(if target == SNode::AnyNode {
                 SNode::AnyNode
             } else {
                 target
-            },
-        ),
+            })
+        }
         Axis::SelfAxis => SItem::Node(match (base, &target) {
             (SNode::AnyNode, t) => t.clone(),
             (b, SNode::AnyNode) => b.clone(),
@@ -1096,11 +1094,7 @@ fn infer_step(
 fn check_ebv(ty: &SType, is_where: bool) -> Result<()> {
     if ty.card.is_definitely_many() && !ty.item.is_node() {
         return Err(Error::new(
-            if is_where {
-                ErrorCode::Forg0006
-            } else {
-                ErrorCode::Xpty0004
-            },
+            if is_where { ErrorCode::Forg0006 } else { ErrorCode::Xpty0004 },
             "effective boolean value not defined for multi-item sequence",
         ));
     }
@@ -1160,12 +1154,12 @@ fn check_binary(op: BinaryOp, lt: &SType, rt: &SType) -> Result<SType> {
             Ok(SType::atomic(SAtomic::Boolean, Card::ZeroOrOne))
         }
         GenEq | GenNe | GenLt | GenLe | GenGt | GenGe | Is | Precedes
-        | Follows | And | Or => {
-            Ok(SType::atomic(SAtomic::Boolean, Card::One))
-        }
+        | Follows | And | Or => Ok(SType::atomic(SAtomic::Boolean, Card::One)),
         Concat => Ok(SType::atomic(SAtomic::String, Card::One)),
         To => Ok(SType::atomic(SAtomic::Integer, Card::ZeroOrMore)),
-        Union | Intersect | Except => Ok(SType::node(SNode::AnyNode, Card::ZeroOrMore)),
+        Union | Intersect | Except => {
+            Ok(SType::node(SNode::AnyNode, Card::ZeroOrMore))
+        }
         SimpleMap => Ok(rt.clone()),
         Otherwise => Ok(lt.clone().union(rt.clone())),
     }
@@ -1173,8 +1167,14 @@ fn check_binary(op: BinaryOp, lt: &SType, rt: &SType) -> Result<SType> {
 
 fn fn_return(local: &str) -> SType {
     match local {
-        "true" | "false" | "not" | "boolean" | "empty" | "exists"
-        | "has-children" | "unparsed-text-available" => {
+        "true"
+        | "false"
+        | "not"
+        | "boolean"
+        | "empty"
+        | "exists"
+        | "has-children"
+        | "unparsed-text-available" => {
             SType::atomic(SAtomic::Boolean, Card::One)
         }
         "count" | "function-arity" => {
@@ -1302,10 +1302,17 @@ fn check_fn_call(
                 return Err(type_err("argument must be node()*"));
             }
         }
-        ("unparsed-text" | "unparsed-text-lines" | "unparsed-text-available", args) => {
+        (
+            "unparsed-text"
+            | "unparsed-text-lines"
+            | "unparsed-text-available",
+            args,
+        ) => {
             if let Some(href) = args.first() {
                 if href.card.may_be_many()
-                    || !href.item.is_subtype_of(&SItem::Atomic(SAtomic::String))
+                    || !href
+                        .item
+                        .is_subtype_of(&SItem::Atomic(SAtomic::String))
                 {
                     return Err(type_err("href must be xs:string?"));
                 }
@@ -1323,12 +1330,12 @@ fn check_fn_call(
         }
         ("avg" | "max" | "min" | "sum", [seq]) => {
             if let SItem::Union(items) = &seq.item {
-                let has_str = items.iter().any(|i| {
-                    matches!(i, SItem::Atomic(a) if a.is_string_like())
-                });
-                let has_num = items.iter().any(|i| {
-                    matches!(i, SItem::Atomic(a) if a.is_numeric())
-                });
+                let has_str = items.iter().any(
+                    |i| matches!(i, SItem::Atomic(a) if a.is_string_like()),
+                );
+                let has_num = items
+                    .iter()
+                    .any(|i| matches!(i, SItem::Atomic(a) if a.is_numeric()));
                 if has_str && has_num {
                     return Err(Error::new(
                         ErrorCode::Forg0006,
@@ -1338,7 +1345,8 @@ fn check_fn_call(
             }
         }
         ("boolean" | "not", [v])
-            if v.card.is_definitely_many() && v.item.is_definitely_atomic() =>
+            if v.card.is_definitely_many()
+                && v.item.is_definitely_atomic() =>
         {
             return Err(Error::new(
                 ErrorCode::Forg0006,

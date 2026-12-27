@@ -148,7 +148,10 @@ fn analyze(
                     "analyze-string-result" => {
                         types.insert(
                             el,
-                            OwnedName::new(FN_NS, "analyze-string-result-type"),
+                            OwnedName::new(
+                                FN_NS,
+                                "analyze-string-result-type",
+                            ),
                         );
                     }
                     "match" => {
@@ -173,7 +176,10 @@ fn analyze(
         for attr in view.attributes(el) {
             if let Some(an) = view.node_name(attr) {
                 if an.uri().is_empty() && an.local_name() == "nr" {
-                    types.insert(attr, OwnedName::new(XS_NS, "positiveInteger"));
+                    types.insert(
+                        attr,
+                        OwnedName::new(XS_NS, "positiveInteger"),
+                    );
                 }
             }
         }

@@ -240,8 +240,8 @@ fn describe_simple(
         inner = inner.concat(describe_simple(schema, m, c)?);
     }
     // The base type of a type for names has no constructor either.
-    let constructs = !atomic
-        || field("constructor").is_some_and(|f| !f.is_empty());
+    let constructs =
+        !atomic || field("constructor").is_some_and(|f| !f.is_empty());
     Ok(Sequence::one(record(
         "schema-type-record",
         [
@@ -250,10 +250,7 @@ fn describe_simple(
             ("base-type", returns(base)?),
             ("primitive-type", primitive.unwrap_or_default()),
             ("variety", native::text(variety)),
-            (
-                "members",
-                if atomic { empty() } else { returns(inner)? },
-            ),
+            ("members", if atomic { empty() } else { returns(inner)? }),
             ("simple-content-type", empty()),
             (
                 "matches",
@@ -276,7 +273,8 @@ fn describe_simple(
                         functions::named(q.clone(), 1, c.ctx)
                     }
                     None if constructs => {
-                        let cast = Callable::Cast { schema: schema.clone(), ty };
+                        let cast =
+                            Callable::Cast { schema: schema.clone(), ty };
                         Item::Function(XdmFunction::new(None, 1, cast)).into()
                     }
                     _ => empty(),
@@ -287,10 +285,7 @@ fn describe_simple(
 }
 
 /// Describes the built-in schema types used by `fn:json-to-xml`.
-fn describe_fn(
-    name: &str,
-    c: &Call<'_, '_, '_>,
-) -> Result<Option<Sequence>> {
+fn describe_fn(name: &str, c: &Call<'_, '_, '_>) -> Result<Option<Sequence>> {
     let (canonical, is_simple, base_expr, prim_expr, variety) = match name {
         "mapType" => (
             "mapType",

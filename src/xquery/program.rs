@@ -628,8 +628,7 @@ fn link_schemas(
             roots.push(loc.as_str());
         }
         if !has_xml {
-            compiler =
-                compiler.document("__builtin_xml.xsd", BUILTIN_XML_XSD);
+            compiler = compiler.document("__builtin_xml.xsd", BUILTIN_XML_XSD);
             roots.push("__builtin_xml.xsd");
         }
         let set = compiler.compile_documents(roots).map_err(|e| {
@@ -849,10 +848,7 @@ fn link(
         if let Some(body) = &m.body {
             checker.expr(body)?;
             if m.statics.is_static_typing() {
-                crate::xpath::eval::static_type::check_expr(
-                    body,
-                    &m.statics,
-                )?;
+                crate::xpath::eval::static_type::check_expr(body, &m.statics)?;
             }
         }
     }

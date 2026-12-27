@@ -1448,10 +1448,9 @@ impl<'a> Parser<'a> {
         // Skip the tag name and see if the next token looks like tag
         // syntax (`>`, `/>`, or attribute name `=`) rather than an
         // expression operator like `/<a div 3`.
-        let after = rest
-            .trim_start_matches(|c: char| {
-                c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')
-            });
+        let after = rest.trim_start_matches(|c: char| {
+            c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')
+        });
         if after.starts_with('>') || after.starts_with("/>") {
             return true;
         }
@@ -1842,14 +1841,10 @@ impl<'a> Parser<'a> {
                 let q = self.parse_qname()?;
                 #[cfg(feature = "xquery")]
                 if let Some(xq) = &self.xq {
-                    if let QNameRef::Prefixed {
-                        prefix: Some(p),
-                        local,
-                    } = &q
-                    {
+                    if let QNameRef::Prefixed { prefix: Some(p), local } = &q {
                         let uri = xq.uri(p)?;
-                        let name = exi::OwnedName::new(&uri, local)
-                            .with_prefix(p);
+                        let name =
+                            exi::OwnedName::new(&uri, local).with_prefix(p);
                         return Ok(Expr::Literal(Atomic::QName(name)));
                     }
                     return Ok(Expr::QName(xq.resolve(q, NameUse::Plain)?));

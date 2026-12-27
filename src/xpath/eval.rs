@@ -729,9 +729,9 @@ impl StaticContext {
                 })?;
                 NodeTest::Element(Some(NameTest::UriWildcard(uri.into())))
             }
-            NodeTest::Document(Some(inner)) => {
-                NodeTest::Document(Some(Box::new(self.expand_node_test(inner)?)))
-            }
+            NodeTest::Document(Some(inner)) => NodeTest::Document(Some(
+                Box::new(self.expand_node_test(inner)?),
+            )),
             NodeTest::Choice(tests) => NodeTest::Choice(
                 tests
                     .iter()
@@ -871,9 +871,7 @@ impl StaticContext {
                         .is_some()
         } else {
             library::available(uri, local, arity)
-                || uri == XS_NS
-                    && arity <= 1
-                    && cast::constructor(local)
+                || uri == XS_NS && arity <= 1 && cast::constructor(local)
                 || arity <= 1
                     && self
                         .schema
@@ -1680,7 +1678,10 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
     /// # Ok::<(), exege::Error>(())
     /// ```
     #[cfg(all(feature = "std", not(target_os = "unknown")))]
-    pub fn with_file_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+    pub fn with_file_dir(
+        mut self,
+        dir: impl Into<std::path::PathBuf>,
+    ) -> Self {
         self.file_dir = Some(dir.into());
         self
     }
@@ -3397,8 +3398,7 @@ pub(crate) fn validate_node_test(
 /// Whether `local` names a built-in atomic type.
 #[cfg(feature = "xslt")]
 pub(crate) fn atomic_type_named(local: &str) -> bool {
-    cast::constructor(local)
-        || matches!(local, "anyAtomicType" | "NOTATION")
+    cast::constructor(local) || matches!(local, "anyAtomicType" | "NOTATION")
 }
 
 /// Whether `st` is a generalized atomic type (XPath 3.1/4.0 §2.5.4):
@@ -3418,7 +3418,9 @@ fn is_generalized_atomic(
     }
     let members = s.simple_union_members(st);
     if !members.is_empty() {
-        return members.iter().all(|&m| is_generalized_atomic(s, m, depth + 1));
+        return members
+            .iter()
+            .all(|&m| is_generalized_atomic(s, m, depth + 1));
     }
     let mut cur = s.simple_base(st);
     for _ in 0..32 {
@@ -4729,7 +4731,12 @@ pub(crate) fn match_node_test(
                 return false;
             };
             let matches_name = view.node_name(*id).is_some_and(|vn| {
-                schema.substitutes(vn.uri(), vn.local_name(), n.uri(), n.local_name())
+                schema.substitutes(
+                    vn.uri(),
+                    vn.local_name(),
+                    n.uri(),
+                    n.local_name(),
+                )
             });
             if !matches_name {
                 return false;
@@ -8298,9 +8305,8 @@ fn cast_simple_id(
                 }
             }
         }
-        let label = name
-            .map(|n| n.as_name().local_name())
-            .unwrap_or("union type");
+        let label =
+            name.map(|n| n.as_name().local_name()).unwrap_or("union type");
         return Err(Error::new(
             ErrorCode::Forg0001,
             format!("invalid value for {label}"),
@@ -8312,14 +8318,8 @@ fn cast_simple_id(
         })?;
         let mut out = Sequence::empty();
         for word in text.split_ascii_whitespace() {
-            let seq = cast_simple_id(
-                schema,
-                item_ty,
-                word,
-                None,
-                ctx,
-                depth + 1,
-            )?;
+            let seq =
+                cast_simple_id(schema, item_ty, word, None, ctx, depth + 1)?;
             for item in seq {
                 out.push(item);
             }
@@ -8328,7 +8328,13 @@ fn cast_simple_id(
     }
     let owned = schema.check_simple_value(st, text).map_err(|_| {
         let label = name
-            .map(|n| format!("{{{}}}{}", n.as_name().uri(), n.as_name().local_name()))
+            .map(|n| {
+                format!(
+                    "{{{}}}{}",
+                    n.as_name().uri(),
+                    n.as_name().local_name()
+                )
+            })
             .unwrap_or_else(|| "simple type".into());
         Error::new(ErrorCode::Forg0001, format!("invalid value for {label}"))
     })?;
@@ -8345,9 +8351,8 @@ fn cast_simple_id(
             if bn.as_name().uri() == XS_NS {
                 let local = bn.as_name().local_name();
                 if cast::constructor(local) {
-                    let src = atom
-                        .cloned()
-                        .unwrap_or_else(|| Atomic::string(text));
+                    let src =
+                        atom.cloned().unwrap_or_else(|| Atomic::string(text));
                     if let Ok(a) = cast::convert(src, local, ctx) {
                         return Ok(Sequence::from(a));
                     }
