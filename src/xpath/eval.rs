@@ -4619,6 +4619,42 @@ fn visit_axis(
         }
         return;
     }
+    if matches!(axis, Axis::Following | Axis::Preceding) {
+        // The children of an element follow its attributes and
+        // namespaces, which have no siblings.
+        let (start, attached) = match node {
+            Node::Dom { id, .. }
+                if view.kind(*id) == Some(XdmNodeKind::Attribute) =>
+            {
+                let Some(owner) = view.parent(*id) else { return };
+                (owner, true)
+            }
+            Node::Dom { id, .. } => (*id, false),
+            Node::Namespace(_) if view.is_holder() => return,
+            Node::Namespace(ns) => (ns.parent(), true),
+        };
+        if attached
+            && axis == Axis::Following
+            && !view.walk(start, true).all(&mut emit)
+        {
+            return;
+        }
+        for ancestor in
+            core::iter::once(start).chain(view.ancestor_iter(start))
+        {
+            for sib in view.siblings(ancestor, axis.is_reverse()) {
+                let more = if axis == Axis::Preceding {
+                    view.reverse_subtree(sib).all(&mut emit)
+                } else {
+                    emit(sib) && view.walk(sib, true).all(&mut emit)
+                };
+                if !more {
+                    return;
+                }
+            }
+        }
+        return;
+    }
     let Node::Dom { id, .. } = *node else { return };
     match axis {
         Axis::Child | Axis::Descendant | Axis::DescendantOrSelf => {
@@ -4636,24 +4672,6 @@ fn visit_axis(
         }
         Axis::FollowingSibling | Axis::PrecedingSibling => {
             view.siblings(id, axis.is_reverse()).all(emit);
-        }
-        Axis::Following | Axis::Preceding => {
-            if view.kind(id) == Some(XdmNodeKind::Attribute) {
-                return;
-            }
-            for ancestor in core::iter::once(id).chain(view.ancestor_iter(id))
-            {
-                for sib in view.siblings(ancestor, axis.is_reverse()) {
-                    let more = if axis == Axis::Preceding {
-                        view.reverse_subtree(sib).all(&mut emit)
-                    } else {
-                        emit(sib) && view.walk(sib, true).all(&mut emit)
-                    };
-                    if !more {
-                        return;
-                    }
-                }
-            }
         }
         _ => {}
     }

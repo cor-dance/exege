@@ -2474,3 +2474,31 @@ fn ixml_names_may_end_with_a_full_stop() {
         assert_eq!(eval_str(&expr, &doc), xml, "{grammar}");
     }
 }
+
+#[test]
+fn following_and_preceding_start_at_attributes_and_namespaces() {
+    let strings = pool();
+    let xml =
+        br#"<r><p><q/></p><a xmlns:n="urn:n" x="1"><b/><c/></a><d/></r>"#;
+    let doc = Document::parse_xml(&strings, xml).unwrap();
+    // The children of the owner follow its attributes and namespaces.
+    for from in ["//@x", "//a/namespace::n"] {
+        for (axis, names) in [
+            ("following", "b c d"),
+            ("preceding", "p q"),
+            ("following-or-self", "b c d"),
+        ] {
+            let expr = format!(
+                "string-join({from}/{axis}::node()[self::*]/name(), ' ')"
+            );
+            assert_eq!(eval_str(&expr, &doc), names, "{expr}");
+        }
+        assert_eq!(
+            eval_str(&format!("{from}/following::*[1]/name()"), &doc),
+            "b"
+        );
+    }
+    assert_eq!(eval_str("count(//a/following::*)", &doc), "1");
+    let alone = "parse-xml('<e y=\"1\"><f/></e>')//@y/following::*/name()";
+    assert_eq!(eval_str(alone, &doc), "f");
+}
