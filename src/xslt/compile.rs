@@ -1911,6 +1911,16 @@ impl<'g> ModuleResolver<'g> for DirResolver<'g> {
     }
 }
 
+/// Where a schema document is: a URI when `base` is one, so that a
+/// resolver knows it again as the base of what the schema includes.
+#[cfg(feature = "xml")]
+fn schema_uri(href: &str, base: Option<&str>) -> Box<str> {
+    crate::xpath::eval::resolve_ref(href, base)
+        .or_else(|_| normalize_relative_path(href, base))
+        .unwrap_or_else(|_| href.into())
+        .into()
+}
+
 fn normalize_relative_path(
     href: &str,
     base_uri: Option<&str>,
@@ -8955,19 +8965,20 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                     }
                 }
                 let bytes = serialize_subtree(doc, schema_el)?;
-                let id: Box<str> =
-                    format!("__inline_schema_{}.xsd", self.schema_docs.len())
-                        .into();
-                self.schema_docs.push((id.clone(), bytes));
+                // Beside the stylesheet, so that what it includes is
+                // found there.
+                let id =
+                    format!("__inline_schema_{}.xsd", self.schema_docs.len());
+                let base = module_base(schema_el, view, state, base_uri);
+                let id = schema_uri(&id, base.as_deref());
+                self.schema_docs.push((id.clone(), bytes.clone()));
+                self.collect_schema_refs(&id, &bytes);
                 self.schema_roots.push(id);
                 return Ok(());
             }
             if let Some(href) = loc {
                 let base = module_base(el, view, state, base_uri);
-                let norm: Box<str> =
-                    normalize_relative_path(&href, base.as_deref())
-                        .unwrap_or_else(|_| href.clone())
-                        .into();
+                let norm = schema_uri(&href, base.as_deref());
                 let bytes = if let Some((_, b)) = self
                     .opts
                     .schemas
@@ -9063,9 +9074,7 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
             let Some(loc) = doc.attribute(el, "schemaLocation") else {
                 continue;
             };
-            let norm: Box<str> = normalize_relative_path(&loc, Some(base))
-                .unwrap_or_else(|_| loc.clone())
-                .into();
+            let norm = schema_uri(&loc, Some(base));
             if self.schema_docs.iter().any(|(u, _)| u == &norm) {
                 continue;
             }

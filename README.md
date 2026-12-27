@@ -177,8 +177,8 @@ At revisions `201a6e46` (3.1) and `722ef047` (4.0):
 |---|---|---|---|---|
 | XPath 3.1 | 22425 | 2 | 53 | 99.99% |
 | XPath 4.0 | 33747 | 14 | 53 | 99.96% |
-| XQuery 3.1 | 31313 | 141 | 90 | 99.55% |
-| XQuery 4.0 | 47341 | 300 | 852 | 99.37% |
+| XQuery 3.1 | 31313 | 147 | 84 | 99.53% |
+| XQuery 4.0 | 47346 | 338 | 809 | 99.29% |
 
 The 14 cases that fail for XPath 4.0 have a missing file or stray white
 space, or contradict the drafts or HTML.

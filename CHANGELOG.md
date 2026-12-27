@@ -80,6 +80,8 @@ All notable changes to `exege` are documented in this file.
   of one ID counts.
 - `fn:abs` and unary minus failed for integers beyond 128 bits.
 - `fn:doc` gave the first result again when called with other options.
+- `xsl:import-schema` finds what a schema includes when the stylesheet's
+  base is a `file:` or `http:` URI, and what an inline schema includes.
 - `xsl:attribute` with `validation="strict"` or `"lax"` reports an
   invalid value as `XTTE1510` or `XTTE1515`. It was `XTTE1540`.
 - Canonical XML wrote `>` in attribute values as `&gt;`.

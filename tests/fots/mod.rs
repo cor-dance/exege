@@ -112,9 +112,6 @@ pub fn environment(
                 }
             }
             "schema" => {
-                if attr(child, "xsd-version").as_deref() == Some("1.1") {
-                    return Err("xsd-version 1.1".into());
-                }
                 if let Some(file) = attr(child, "file") {
                     env.schemas.push((
                         attr(child, "uri").unwrap_or_default(),

@@ -2213,3 +2213,43 @@ fn stylesheets_call_xpath_40_functions() {
       </xsl:template>"#;
     assert_eq!(run_or_error(style), Err(ErrorCode::Xpst0017));
 }
+
+/// A schema and an inline schema include others beside the stylesheet.
+#[test]
+#[cfg(feature = "xml")]
+fn schemas_include_others_by_uri() {
+    let strings = pool();
+    let xs = "xmlns:xs='http://www.w3.org/2001/XMLSchema'";
+    let part = format!(
+        "<xs:schema {xs}><xs:simpleType name='t'>\
+         <xs:restriction base='xs:integer'/></xs:simpleType></xs:schema>"
+    );
+    let main = format!(
+        "<xs:schema {xs}><xs:include schemaLocation='t.xsd'/></xs:schema>"
+    );
+    for import in [
+        "<xsl:import-schema schema-location='xsd/main.xsd'/>".to_string(),
+        format!(
+            "<xsl:import-schema>{}</xsl:import-schema>",
+            main.replace("t.xsd", "xsd/t.xsd")
+        ),
+    ] {
+        let sheet = format!(
+            "<xsl:stylesheet version='3.0' {xs} \
+             xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>{import}\
+             <xsl:template match='/'><o><xsl:value-of \
+             select=\"'7' castable as t, 'x' castable as t\"/></o>\
+             </xsl:template></xsl:stylesheet>"
+        );
+        let sheet = Document::parse_xml(&strings, sheet.as_bytes()).unwrap();
+        let opts = CompileOptions::new()
+            .with_base_uri("file:///a/s.xsl")
+            .with_schema("file:///a/xsd/main.xsd", main.as_bytes())
+            .with_schema("file:///a/xsd/t.xsd", part.as_bytes());
+        let sheet = Stylesheet::compile_with(&sheet, &opts).unwrap();
+        let input = Document::parse_xml(&strings, b"<in/>").unwrap();
+        let out = sheet.transform(&input).unwrap();
+        let text = out.content(out.root().unwrap());
+        assert_eq!(text, "true false");
+    }
+}
