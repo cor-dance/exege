@@ -48,6 +48,9 @@ jobs:
           rustup toolchain install 1.87.0 --profile minimal
           cargo +1.87.0 check --lib --all-features
       - run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Check the fuzz targets, a workspace of their own
+        run: cargo check
+        working-directory: exege/fuzz
       - name: Check documentation
         env:
           RUSTDOCFLAGS: -D warnings
