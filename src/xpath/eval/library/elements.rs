@@ -1,10 +1,16 @@
 // Conversion of elements to maps and back (F&O 4.0 §14.6).
 //
 // A layout says how the content of an element is represented. It comes
-// from the conversion plan, from the plan's fallback, or from the
-// element itself. This crate has no typed elements, so the rules for
-// elements validated by a schema do not apply.
+// from the conversion plan, from the type that a schema gave the
+// element (§14.6.6), from the plan's fallback, or from the element
+// itself. `exi` does not say which attributes and children a type has,
+// so the element itself decides where the type would by those.
 use alloc::collections::BTreeSet;
+
+use exi::grammar::{
+    GrammarSet,
+    informed::{SimpleTypeId, TypeContent},
+};
 
 use super::native::Call;
 use super::*;
@@ -267,6 +273,60 @@ fn infer(values: &[&str], ctx: &DynamicContext<'_, '_>) -> &'static str {
     if castable(values, "boolean", ctx) { "boolean" } else { "string" }
 }
 
+/// Whether validation gave a node a type that says something.
+fn is_typed(view: &TreeView<'_, '_>, id: NodeId) -> bool {
+    match view.type_annotation(id).map(OwnedName::as_name) {
+        Some(n) if n.uri() == XS_NS => !matches!(
+            n.local_name(),
+            "untyped" | "untypedAtomic" | "anyType" | "anySimpleType"
+        ),
+        Some(_) => true,
+        None => view.schema_type(id).is_some(),
+    }
+}
+
+/// Whether the typed value of a node is a list.
+fn is_list(view: &TreeView<'_, '_>, id: NodeId) -> bool {
+    fn list(s: &GrammarSet, ty: SimpleTypeId) -> bool {
+        core::iter::successors(Some(ty), |t| s.simple_base(*t))
+            .take(32)
+            .any(|t| s.simple_list_item(t).is_some())
+    }
+    let name = view.type_annotation(id).map(OwnedName::as_name);
+    name.is_some_and(|n| {
+        n.uri() == XS_NS
+            && matches!(n.local_name(), "NMTOKENS" | "IDREFS" | "ENTITIES")
+    }) || match (view.schema(), view.type_content(id)) {
+        (Some(s), Some(TypeContent::Simple(ty))) => list(s, ty),
+        _ => false,
+    }
+}
+
+/// The layout for the type of an element (§14.6.6).
+fn typed_layout(
+    view: &TreeView<'_, '_>,
+    id: NodeId,
+) -> (Layout, Option<String>) {
+    let bare = attributes(view, id).is_empty();
+    let pick = |plain, plus| if bare { plain } else { plus };
+    let layout = match view.type_content(id) {
+        Some(TypeContent::Empty) => pick(Layout::Empty, Layout::EmptyPlus),
+        Some(TypeContent::Mixed) => Layout::Mixed,
+        Some(TypeContent::ElementOnly) if elements(view, id).is_empty() => {
+            Layout::Record
+        }
+        Some(TypeContent::ElementOnly) => return choose(&[(view, id)]),
+        // Without the schema, only a simple type is known by its name.
+        _ => pick(Layout::Simple, Layout::SimplePlus),
+    };
+    (layout, None)
+}
+
+/// What stands for the content of an element with `xsi:nil`.
+fn null() -> Sequence {
+    Atomic::QName(OwnedName::new(FN_NS, "null")).into()
+}
+
 fn elements(view: &TreeView<'_, '_>, id: NodeId) -> Vec<NodeId> {
     let element = |i: &NodeId| view.kind(*i) == Some(XdmNodeKind::Element);
     view.children(id).into_iter().filter(element).collect()
@@ -443,12 +503,12 @@ impl<'g> Rules<'_, '_, 'g, '_> {
         let name = view.node_name(id).map(expanded).unwrap_or_default();
         let entry = self.elements.get(&name);
         let fallback = self.elements.get("*");
-        let chosen = match entry.or(fallback) {
-            Some(e) => e.clone(),
-            None => {
-                let (layout, child) = choose(&[(view, id)]);
-                Entry { layout, child, ty: None }
-            }
+        let own = |(layout, child)| Entry { layout, child, ty: None };
+        let chosen = match (entry, fallback) {
+            (Some(e), _) => e.clone(),
+            _ if is_typed(view, id) => own(typed_layout(view, id)),
+            (_, Some(e)) => e.clone(),
+            _ => own(choose(&[(view, id)])),
         };
         let mut tries = vec![chosen];
         if entry.is_some() {
@@ -481,7 +541,7 @@ impl<'g> Rules<'_, '_, 'g, '_> {
         let children = elements(view, id);
         let blank = !has_text(view, id, false);
         let name_of = |i: NodeId| view.node_name(i).map(expanded);
-        let text = view.string_value(id);
+        let nil = view.is_nilled(id);
         let fits = match e.layout {
             Layout::Empty | Layout::EmptyPlus => children.is_empty() && blank,
             Layout::Simple | Layout::SimplePlus => children.is_empty(),
@@ -508,18 +568,18 @@ impl<'g> Rules<'_, '_, 'g, '_> {
             attrs = self.attributes(view, id, "@")?;
         }
         Ok(Some(match e.layout {
+            Layout::Empty | Layout::Simple | Layout::List if nil => null(),
             Layout::Empty => native::text(""),
-            Layout::Simple => self.content(&text, e.ty.as_deref())?,
+            Layout::Simple => self.content(view, id, e.ty.as_deref())?,
             Layout::EmptyPlus | Layout::SimplePlus | Layout::Record => {
                 for (k, v) in attrs {
                     entries.add(k, v);
                 }
-                if e.layout == Layout::SimplePlus {
-                    let mut key = self.content_key.clone();
-                    while entries.0.iter().any(|(k, _)| *k == key) {
-                        key.insert(0, '#');
-                    }
-                    entries.add(key, self.content(&text, e.ty.as_deref())?);
+                if nil {
+                    self.add_content(&mut entries, null());
+                } else if e.layout == Layout::SimplePlus {
+                    let value = self.content(view, id, e.ty.as_deref())?;
+                    self.add_content(&mut entries, value);
                 }
                 for i in &children {
                     if let Some(value) = self.value(doc, view, *i)? {
@@ -539,7 +599,9 @@ impl<'g> Rules<'_, '_, 'g, '_> {
                 for (k, v) in attrs {
                     entries.add(k, v);
                 }
-                if let Some(first) = children.first() {
+                if nil {
+                    self.add_content(&mut entries, null());
+                } else if let Some(first) = children.first() {
                     entries.add(key(*first), array(members));
                 } else if let Some(child) = &e.child {
                     let key = self.child_key(child, view, id);
@@ -550,6 +612,9 @@ impl<'g> Rules<'_, '_, 'g, '_> {
             Layout::Sequence | Layout::Mixed => {
                 let mut members: Vec<Sequence> =
                     attrs.into_iter().map(|(k, v)| single(&k, v)).collect();
+                if nil {
+                    members.push(single(&self.content_key, null()));
+                }
                 for i in view.children(id) {
                     let text = view.string_value(i);
                     match view.kind(i) {
@@ -609,20 +674,53 @@ impl<'g> Rules<'_, '_, 'g, '_> {
         Ok(single_atomic(&v, c.ctx)?.to_xpath_string())
     }
 
-    /// Simple content in the type of the plan, or in the type that it
-    /// has the form of.
-    fn content(&self, text: &str, ty: Option<&str>) -> Result<Sequence> {
-        let untyped = || Sequence::from(Atomic::untyped(text));
-        if is_blank(text) {
-            return Ok(untyped());
+    /// Adds the content of an element beside its attributes.
+    fn add_content(&self, entries: &mut Entries, value: Sequence) {
+        let mut key = self.content_key.clone();
+        while entries.0.iter().any(|(k, _)| *k == key) {
+            key.insert(0, '#');
         }
-        let ty = ty.unwrap_or_else(|| infer(&[text], self.call.ctx));
+        entries.add(key, value);
+    }
+
+    /// Simple content in the type of the plan, in the type that a
+    /// schema gave it, or in the type that it has the form of
+    /// (§14.6.9).
+    fn content(
+        &self,
+        view: &TreeView<'_, '_>,
+        id: NodeId,
+        ty: Option<&str>,
+    ) -> Result<Sequence> {
+        let text = &*view.string_value(id);
+        let typed = is_typed(view, id);
+        let mut value = Atomic::untyped(text);
+        if typed {
+            // Content of elements only has no typed value.
+            let mut values = view
+                .atomize(id, AtomizationMode::Untyped)
+                .unwrap_or_else(|_| vec![value.clone()]);
+            if is_list(view, id) {
+                let members = values.into_iter().map(Sequence::from);
+                return Ok(array(members.collect()));
+            }
+            if values.len() != 1 {
+                return Ok(values.into_iter().map(Item::from).collect());
+            }
+            value = values.remove(0);
+        }
+        let ty = match ty {
+            _ if is_blank(text) => "string",
+            Some(ty) => ty,
+            None if typed => "string",
+            None => infer(&[text], self.call.ctx),
+        };
         if ty == "string" {
-            return Ok(untyped());
+            return Ok(value.into());
         }
-        match cast::convert(Atomic::untyped(text), ty, self.call.ctx) {
+        match cast::convert(value.clone(), ty, self.call.ctx) {
             Ok(a) => Ok(a.into()),
-            Err(_) if self.liberal => Ok(untyped()),
+            Err(_) if self.liberal => Ok(value.into()),
             Err(_) => Err(Error::new(
                 ErrorCode::Fojs0010,
                 format!("'{text}' is no {ty}"),
@@ -651,7 +749,7 @@ impl<'g> Rules<'_, '_, 'g, '_> {
                 (_, Format::Lexical) => lexical(name, &local),
                 (uri, _) => format!("Q{{{uri}}}{local}"),
             };
-            let value = self.content(&view.string_value(i), ty)?;
+            let value = self.content(view, i, ty)?;
             out.push((format!("{marker}{key}"), value));
         }
         Ok(out)

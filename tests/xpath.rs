@@ -2636,3 +2636,64 @@ fn types_that_a_schema_defines() {
         assert_eq!(items.join(" "), want, "{expr}");
     }
 }
+
+/// F&O 4.0 §14.6.6: the types of a schema decide how elements are
+/// converted.
+#[cfg(all(feature = "std", feature = "xml"))]
+#[test]
+fn element_to_map_uses_schema_types() {
+    let xsd = br#"<xs:schema
+      xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:element name="r"><xs:complexType><xs:sequence>
+        <xs:element name="flag" type="xs:boolean"/>
+        <xs:element name="day" type="xs:date" nillable="true"
+          maxOccurs="2"/>
+        <xs:element name="many"><xs:simpleType>
+          <xs:list itemType="xs:integer"/></xs:simpleType></xs:element>
+      </xs:sequence><xs:attribute name="n" type="xs:string"/>
+      </xs:complexType></xs:element>
+    </xs:schema>"#;
+    let xml = br#"<r n="7"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      ><flag>0</flag><day>2026-01-02</day><day xsi:nil="true"
+      /><many>5</many></r>"#;
+    let strings = pool();
+    let set = exi::grammar::GrammarSet::from_xsd(xsd).unwrap();
+    let set = std::sync::Arc::new(set);
+    let doc = Document::parse_xml(&strings, xml).unwrap();
+    let found = {
+        let grammars = set.attach(&strings).unwrap();
+        doc.validate(&grammars, exi::validate::ValidationMode::Strict)
+    };
+    let found = found.unwrap();
+    let node = doc.document_node();
+    let mut docs = DocSet::new().with_strings(&strings);
+    let id = docs.add_validated(doc, found, set.clone());
+    let ctx = DynamicContext::new(docs)
+        .with_static(StaticContext::new().with_schema(set))
+        .with_context_item(exege::xdm::Node::dom(id, node).into());
+    for (expr, want) in [
+        ("element-to-map(//flag)", "{'flag': false()}"),
+        ("element-to-map(//day[1])", "{'day': xs:date('2026-01-02')}"),
+        ("element-to-map(//day[2])", "{'day': #fn:null}"),
+        ("element-to-map(//many)", "{'many': [5]}"),
+        // The string "7" is not taken for a number.
+        ("element-to-map(/)?r(1)", "{'@n': '7'}"),
+        // A plan for the name wins over the type, `*` does not.
+        (
+            "element-to-map(//flag, {'plan': {'flag':
+               {'layout': 'simple', 'type': 'integer'}}})",
+            "{'flag': 0}",
+        ),
+        (
+            "element-to-map(//flag, {'plan': {'*': {'layout': 'xml'}}})",
+            "{'flag': false()}",
+        ),
+    ] {
+        let test = format!("deep-equal({expr}, {want})");
+        let value = parse(&test).and_then(|e| e.evaluate(&ctx));
+        let value = value.unwrap_or_else(|e| panic!("{expr}: {e}"));
+        let same = value.first().unwrap().as_atomic().unwrap();
+        assert_eq!(same.to_xpath_string(), "true", "{expr}");
+    }
+}

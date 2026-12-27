@@ -27,6 +27,8 @@ All notable changes to `exege` are documented in this file.
   them, an element of element-only content has none (`FOTY0012`), and
   `fn:schema-type`, `fn:node-type-annotation` and
   `fn:atomic-type-annotation` describe the types of the schema.
+- `fn:element-to-map` uses the types of a schema: typed values, lists as
+  arrays, and `#fn:null` for `xsi:nil`.
 - **The `exege` command (`cli` feature)**: `exege xpath`, `exege xslt`
   and `exege xquery` for XML and EXI files.
 - XPath 1.0 compatibility mode, for stylesheets and elements with
