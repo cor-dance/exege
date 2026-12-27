@@ -1,7 +1,7 @@
 # exege
 
 `exege` is a Rust crate targeting the W3C XPath 4.0, XQuery 4.0, and
-XSLT 4.0 drafts, built on [`exi`](https://github.com/arcriley/exi).
+XSLT 4.0 drafts, built on [`exi`](https://github.com/cor-dance/exi).
 
 ## What it does
 
