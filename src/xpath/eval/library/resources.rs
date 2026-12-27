@@ -279,9 +279,9 @@ fn xsd_validator(
             }
             out
         }
+        #[cfg(feature = "xquery")]
         _ => {
             let mut out = Vec::new();
-            #[cfg(feature = "xquery")]
             if let (Some(seq), Some(resolver)) =
                 (o.get("schema-location"), c.ctx.modules.as_ref())
             {
@@ -304,6 +304,8 @@ fn xsd_validator(
             }
             out
         }
+        #[cfg(not(feature = "xquery"))]
+        _ => Vec::new(),
     };
 
     let schema = if !schema_docs.is_empty() {
