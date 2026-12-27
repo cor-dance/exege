@@ -79,7 +79,7 @@ const ELEMENTS: &[Element] = &[
     ("expose", false, "component!: names!: \
          visibility!:=public,private,final,abstract", ""),
     ("fallback", true, "", "."),
-    ("field", false, "name!: as: fixed:b select:", "."),
+    ("field", false, "name!: as: fixed:b required:b select:", "."),
     ("for-each", true, "select!: separator:@", "sort* ."),
     ("for-each-group", true, "select!: group-by: group-adjacent: group-starting-with: \
          group-ending-with: split-when: merge-when: composite:b \
@@ -155,7 +155,7 @@ const ELEMENTS: &[Element] = &[
     ("perform-sort", true, "select:", "sort+ ."),
     ("preserve-space", false, "elements!:", ""),
     ("processing-instruction", true, "name!:@n select:", "."),
-    ("record", true, "name!:q select: duplicates:", "."),
+    ("record", true, "", "."),
     ("record-type", false, "name!:q extends:q constructor:b \
          visibility:=private,public where:", "field*"),
     ("result-document", true, "format:@q href:@ select: \
@@ -370,6 +370,16 @@ fn check_attributes(
         // Forwards compatibility ends before XSLT 4.0, so a version
         // that is no number is always wrong.
         let value = view.string_value(attr);
+        if local == "record" {
+            if name.uri().is_empty() {
+                continue;
+            }
+            if name.uri() == XSL_NS
+                && (key == "duplicates" || STANDARD.contains(&key))
+            {
+                continue;
+            }
+        }
         if key == "version"
             && local != "output"
             && value.trim().parse::<f64>().is_err()

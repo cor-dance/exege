@@ -3442,6 +3442,11 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                 .map(|v| parse_xsl_bool(&v, "fixed"))
                 .transpose()?
                 .unwrap_or(false);
+            let required = doc
+                .attribute(child, "required")
+                .map(|v| parse_xsl_bool(&v, "required"))
+                .transpose()?
+                .unwrap_or(true);
             let init = doc.attribute(child, "select");
             let content = has_content(child, view);
             if init.is_some() && content {
@@ -3462,7 +3467,7 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
             let field = crate::xpath::ast::RecordField {
                 name: raw.into(),
                 ty,
-                optional: false,
+                optional: !required,
             };
             match fields.iter().position(|f| *f.name == *raw) {
                 Some(i) if i < base => {
@@ -5704,6 +5709,7 @@ fn update_state(
     is_xsl: bool,
 ) -> Result<CompileState> {
     let doc = view.document();
+    let is_xsl = is_xsl && doc.node_name(el) != "record";
     let mut state = parent.clone();
     let attr = |name: &str| {
         if is_xsl {
@@ -8084,36 +8090,34 @@ fn compile_xsl_instr(
             }))
         }
         "record" => {
-            let raw = doc.attribute(el, "name").unwrap_or_default();
-            let name = type_name(&raw, el, view, &state)?;
-            if sc.named_type(&name).is_none() {
-                return Err(Error::new(
-                    ErrorCode::Xpst0051,
-                    format!("no record type {raw}"),
-                ));
+            let mut body = Vec::new();
+            let mut duplicates = None;
+            for attr in view.attributes(el) {
+                let Some(aname) = view.node_name(attr) else { continue };
+                if aname.uri() == XSL_NS && aname.local_name() == "duplicates"
+                {
+                    let raw = view.string_value(attr);
+                    duplicates = Some(xpath(&raw, el, view, &state)?);
+                    continue;
+                }
+                if !aname.uri().is_empty() {
+                    continue;
+                }
+                let raw_key = aname.local_name();
+                let key_name = raw_key.strip_prefix('_').unwrap_or(raw_key);
+                let val_src = view.string_value(attr);
+                let select = xpath(&val_src, el, view, &state)?;
+                body.push(Instruction::MapEntry {
+                    key: Expr::Literal(crate::xdm::Atomic::string(key_name)),
+                    value: vec![Instruction::Sequence {
+                        select,
+                        static_ctx: sc.clone(),
+                    }],
+                    static_ctx: sc.clone(),
+                });
             }
-            let map = Instruction::Map {
-                body: compile_branch(el, "select", view, &state, &sc)?,
-                duplicates: doc
-                    .attribute(el, "duplicates")
-                    .map(|s| xpath(&s, el, view, &state))
-                    .transpose()?,
-                static_ctx: sc.clone(),
-            };
-            let q = name.as_name();
-            Instruction::Record {
-                ty: SequenceType::Items {
-                    item: crate::xpath::ItemType::Atomic(
-                        crate::xpath::QNameRef::Braced {
-                            uri: q.uri().into(),
-                            local: q.local_name().into(),
-                        },
-                    ),
-                    occurrence: crate::xpath::Occurrence::One,
-                },
-                map: Box::new(map),
-                static_ctx: sc,
-            }
+            body.extend(compile_body(el, view, &state)?);
+            Instruction::Map { body, duplicates, static_ctx: sc }
         }
         "analyze-string" => {
             let raw_sel = doc.attribute(el, "select").ok_or_else(|| {

@@ -1246,8 +1246,25 @@ impl<'a> Parser<'a> {
         if self.is_kw("array") && self.peek_at(1) == Some(&TokenKind::LParen) {
             self.advance(2);
             if self.eat(&TokenKind::Star) {
+                let occ = if self.eat(&TokenKind::Question) {
+                    Some(Occurrence::ZeroOrOne)
+                } else if self.eat(&TokenKind::Star) {
+                    Some(Occurrence::ZeroOrMore)
+                } else if self.eat(&TokenKind::Plus) {
+                    Some(Occurrence::OneOrMore)
+                } else {
+                    None
+                };
                 self.expect(&TokenKind::RParen, "')'")?;
-                return Ok(ItemType::AnyArray);
+                return Ok(match occ {
+                    None => ItemType::AnyArray,
+                    Some(occurrence) => {
+                        ItemType::Array(Box::new(SequenceType::Items {
+                            item: ItemType::AnyItem,
+                            occurrence,
+                        }))
+                    }
+                });
             }
             let member = self.parse_sequence_type()?;
             self.expect(&TokenKind::RParen, "')'")?;
@@ -2504,10 +2521,15 @@ impl<'a> Parser<'a> {
             self.expect(&TokenKind::LParen, "'('")?;
             let members = if self.eat(&TokenKind::Star) {
                 let any = (ItemPattern::Expr(Expr::ContextItem), Vec::new());
-                SequencePattern {
-                    pattern: Some(Box::new(any)),
-                    occurrence: Occurrence::ZeroOrMore,
-                }
+                let occurrence = if self.eat(&TokenKind::Question) {
+                    Occurrence::ZeroOrOne
+                } else if self.eat(&TokenKind::Plus) {
+                    Occurrence::OneOrMore
+                } else {
+                    let _ = self.eat(&TokenKind::Star);
+                    Occurrence::ZeroOrMore
+                };
+                SequencePattern { pattern: Some(Box::new(any)), occurrence }
             } else {
                 self.parse_sequence_pattern()?
             };
