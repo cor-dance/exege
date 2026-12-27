@@ -636,8 +636,9 @@ impl<'g> Set<'_, 'g> {
                 let mut c = exi::xsd::XsdCompiler::new();
                 let mut has_xml = false;
                 for (u, b) in &schemas {
-                    if b.windows(XML_NS.len()).any(|w| w == XML_NS.as_bytes())
-                    {
+                    // Schemas that only import it do not define it.
+                    let own = format!("targetNamespace=\"{XML_NS}\"");
+                    if b.windows(own.len()).any(|w| w == own.as_bytes()) {
                         has_xml = true;
                     }
                     c = c.document(u, b);
