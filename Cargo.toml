@@ -20,10 +20,10 @@ crate-type = ["rlib"]
 [dependencies]
 html5ever = { version = "0.40", optional = true }
 unicode-normalization = { version = "0.1.26", default-features = false }
-exi = { version = "0.5.0", default-features = false, features = ["dom"] }
+exi = { version = "0.6.0", default-features = false, features = ["dom"] }
 
 [dev-dependencies]
-exi = { version = "0.5.0", default-features = false, features = ["dom", "xml"] }
+exi = { version = "0.6.0", default-features = false, features = ["dom", "xml"] }
 
 [features]
 default = ["std", "xml", "xslt"]
@@ -61,7 +61,7 @@ name = "xpath"
 harness = false
 required-features = ["std"]
 
-# The exi checkout next to this one. Remove when the exi after 0.5.0 is
+# The exi checkout next to this one. Remove when exi 0.6.0 is
 # on crates.io.
 [patch.crates-io]
 exi = { path = "../exi" }
