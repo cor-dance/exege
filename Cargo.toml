@@ -60,3 +60,8 @@ required-features = ["cli"]
 name = "xpath"
 harness = false
 required-features = ["std"]
+
+# The exi checkout next to this one. Remove when the exi after 0.5.0 is
+# on crates.io.
+[patch.crates-io]
+exi = { path = "../exi" }
