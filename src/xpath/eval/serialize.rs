@@ -607,7 +607,12 @@ impl Params {
                 }
                 continue;
             };
-            let Some(k) = kind(name) else { continue };
+            let Some(k) = kind(name) else {
+                if !ctx.static_ctx.xpath31 {
+                    return Err(type_error(name));
+                }
+                continue;
+            };
             let strings = match k {
                 Kind::CharMap if !ctx.static_ctx.xpath31 => {
                     let ty = library::map_of_strings();

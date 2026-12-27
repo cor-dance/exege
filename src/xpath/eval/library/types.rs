@@ -57,6 +57,11 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
         ("type-of", _) => type_of(c),
         ("schema-type", Some(Item::Atomic(Atomic::QName(q)))) => {
             let q = q.as_name();
+            if q.uri() == FN_NS {
+                if let Some(res) = describe_fn(q.local_name(), c)? {
+                    return Ok(res);
+                }
+            }
             match TYPES.iter().find(|(n, _)| *n == q.local_name()) {
                 Some((n, _)) if q.uri() == XS_NS => describe(n, c),
                 _ => Ok(Sequence::empty()),
@@ -66,12 +71,129 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
             describe(name_of(a), c)
         }
         (_, Some(Item::Node(Node::Dom { doc, id }))) => {
-            let element =
-                c.ctx.view(*doc)?.kind(*id) == Some(XdmNodeKind::Element);
+            let view = c.ctx.view(*doc)?;
+            if let Some(t) = view.type_annotation(*id) {
+                let q = t.as_name();
+                if q.uri() == XS_NS {
+                    if let Some((n, _)) =
+                        TYPES.iter().find(|(n, _)| *n == q.local_name())
+                    {
+                        return describe(n, c);
+                    }
+                }
+                if q.uri() == FN_NS {
+                    if let Some(res) = describe_fn(q.local_name(), c)? {
+                        return Ok(res);
+                    }
+                }
+            }
+            let element = view.kind(*id) == Some(XdmNodeKind::Element);
             describe(if element { "untyped" } else { "untypedAtomic" }, c)
         }
         _ => Ok(Sequence::empty()),
     }
+}
+
+/// Describes the built-in schema types used by `fn:json-to-xml`.
+fn describe_fn(
+    name: &str,
+    c: &Call<'_, '_, '_>,
+) -> Result<Option<Sequence>> {
+    let (canonical, is_simple, base_expr, prim_expr, variety) = match name {
+        "mapType" => (
+            "mapType",
+            false,
+            "fn() { schema-type(#xs:anyType) }",
+            None,
+            Some("element-only"),
+        ),
+        "arrayType" => (
+            "arrayType",
+            false,
+            "fn() { schema-type(#xs:anyType) }",
+            None,
+            Some("element-only"),
+        ),
+        "stringType" => (
+            "stringType",
+            true,
+            "fn() { schema-type(#xs:string) }",
+            Some("fn() { schema-type(#xs:string) }"),
+            Some("atomic"),
+        ),
+        "booleanType" => (
+            "booleanType",
+            true,
+            "fn() { schema-type(#xs:boolean) }",
+            Some("fn() { schema-type(#xs:boolean) }"),
+            Some("atomic"),
+        ),
+        "nullType" => (
+            "nullType",
+            false,
+            "fn() { schema-type(#xs:anyType) }",
+            None,
+            Some("empty"),
+        ),
+        "finiteNumberType" => (
+            "finiteNumberType",
+            true,
+            "fn() { schema-type(#xs:double) }",
+            Some("fn() { schema-type(#xs:double) }"),
+            Some("atomic"),
+        ),
+        "numberType" => (
+            "numberType",
+            true,
+            "fn() { schema-type(#fn:finiteNumberType) }",
+            Some("fn() { schema-type(#xs:double) }"),
+            Some("atomic"),
+        ),
+        "analyze-string-result-type" => (
+            "analyze-string-result-type",
+            false,
+            "fn() { schema-type(#xs:anyType) }",
+            None,
+            Some("element-only"),
+        ),
+        "match-type" | "group-type" => (
+            if name == "match-type" { "match-type" } else { "group-type" },
+            false,
+            "fn() { schema-type(#xs:anyType) }",
+            None,
+            Some("mixed"),
+        ),
+        "lookahead-group-type" => (
+            "lookahead-group-type",
+            false,
+            "fn() { schema-type(#xs:anyType) }",
+            None,
+            Some("empty"),
+        ),
+        _ => return Ok(None),
+    };
+    let q = OwnedName::new(FN_NS, canonical).with_prefix("fn");
+    let empty = Sequence::empty;
+    Ok(Some(Sequence::one(record(
+        "schema-type-record",
+        [
+            ("name", Atomic::QName(q).into()),
+            ("is-simple", native::truth(is_simple)),
+            ("base-type", c.expression(base_expr, &[])?),
+            (
+                "primitive-type",
+                match prim_expr {
+                    Some(e) => c.expression(e, &[])?,
+                    None => empty(),
+                },
+            ),
+            ("variety", variety.map(native::text).unwrap_or_default()),
+            ("members", empty()),
+            ("simple-content-type", empty()),
+            ("matches", empty()),
+            ("constructor", empty()),
+        ],
+    ))))
 }
 
 fn describe(name: &'static str, c: &Call<'_, '_, '_>) -> Result<Sequence> {

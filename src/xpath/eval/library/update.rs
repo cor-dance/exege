@@ -737,7 +737,7 @@ fn step(item: &Item, names: &Names, c: &Call<'_, '_, '_>) -> Result<String> {
             return Ok(match n.prefix().filter(|p| !p.is_empty()) {
                 Some(p) => format!("namespace::{p}"),
                 None => format!(
-                    "namespace::*[{}() = \"\"]",
+                    "namespace::*[{}()=\"\"]",
                     names.function("local-name")
                 ),
             });

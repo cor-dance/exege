@@ -231,7 +231,7 @@ fn run_case(
     let modules = Rc::new(Modules::new(doc, case, base, &env.schemas));
 
     let mut ctx = DynamicContext::new(docs)
-        .with_max_sequence_len(1 << 20)
+        .with_max_sequence_len(1 << 22)
         .with_max_call_depth(5200)
         .with_module_resolver(modules.clone())
         .with_text_resolver(Rc::new(Files {

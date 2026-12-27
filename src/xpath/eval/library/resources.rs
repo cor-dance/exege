@@ -767,7 +767,8 @@ fn doc(c: &Call<'_, '_, '_>, o: &Options) -> Result<Sequence> {
     let invalid = |e: Error| Error::new(ErrorCode::Fodc0002, e.to_string());
     let base = c.ctx.static_ctx.base_uri();
     let uri = uri::resolve_ref(&uri, base).map_err(invalid)?;
-    if let Some(id) = c.ctx.docs.find_url(&variant(o, &uri)?) {
+    let key = variant(o, &uri)?;
+    if let Some(id) = c.ctx.docs.find_url(&key) {
         let node = c.ctx.view(id)?.document_node();
         return Ok(Node::dom(id, node).into());
     }

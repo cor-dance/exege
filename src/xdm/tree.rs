@@ -781,20 +781,34 @@ impl<'d, 'g> TreeView<'d, 'g> {
                 }
                 if let Some(tname) = self.type_annotation(id) {
                     let q = tname.as_name();
-                    if q.uri() == "http://www.w3.org/2001/XMLSchema"
-                        && !matches!(
-                            q.local_name(),
+                    let xs_local = if q.uri() == "http://www.w3.org/2001/XMLSchema"
+                    {
+                        Some(q.local_name())
+                    } else if q.uri() == "http://www.w3.org/2005/xpath-functions"
+                    {
+                        match q.local_name() {
+                            "numberType" | "finiteNumberType" => Some("double"),
+                            "booleanType" => Some("boolean"),
+                            "stringType" => Some("string"),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(local) = xs_local {
+                        if !matches!(
+                            local,
                             "untyped"
                                 | "untypedAtomic"
                                 | "anyType"
                                 | "anySimpleType"
-                        )
-                    {
-                        if let Ok(a) = Atomic::parse_xs(
-                            q.local_name(),
-                            &self.string_value(id),
                         ) {
-                            return Ok(vec![a]);
+                            if let Ok(a) = Atomic::parse_xs(
+                                local,
+                                &self.string_value(id),
+                            ) {
+                                return Ok(vec![a]);
+                            }
                         }
                     }
                 }

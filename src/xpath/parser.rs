@@ -2175,7 +2175,7 @@ impl<'a> Parser<'a> {
             && (self.is_kw("attribute") || self.is_kw("schema-attribute"))
         {
             Axis::Attribute
-        } else if !self.is_xquery()
+        } else if (!self.is_xquery() || !self.is_31())
             && self.is_kind_test_ahead()
             && self.is_kw("namespace-node")
         {
