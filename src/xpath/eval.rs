@@ -6576,6 +6576,21 @@ fn eval_engine_call<'g>(
     if local == "random-number-generator" && vals.len() <= 1 {
         return rng::call(vals, ctx);
     }
+    eval_fn_call(qn, vals, ctx, host)
+}
+
+/// Runs one of the remaining functions in the `fn` namespace.
+///
+/// Apart from [`eval_engine_call`] because its stack frame is large, and
+/// a host's recursive functions never need it.
+#[inline(never)]
+fn eval_fn_call<'g>(
+    qn: &OwnedName,
+    vals: &[Sequence],
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
+) -> Result<Sequence> {
+    let local = qn.as_name().local_name();
     match (local, vals) {
         ("position" | "last", []) if ctx.position == 0 => {
             Err(Error::new(ErrorCode::Xpdy0002, "focus is absent"))
