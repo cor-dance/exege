@@ -1,4 +1,6 @@
 // Functions that read documents and text (F&O 4.0 §17).
+#[cfg(feature = "xml")]
+use crate::xdm::Detached;
 use super::native::{Call, Options};
 use super::*;
 
@@ -403,7 +405,6 @@ pub(in crate::xpath::eval) fn xsd_validate(
     vals: &[Sequence],
     ctx: &DynamicContext<'_, '_>,
 ) -> Result<Sequence> {
-    use crate::xdm::tree::Detached;
     use exi::grammar::GrammarSet;
     const XS_NS: &str = "http://www.w3.org/2001/XMLSchema";
 
@@ -494,7 +495,12 @@ pub(in crate::xpath::eval) fn xsd_validate(
                         doc,
                         false,
                         None,
-                        Detached { holder: true, isolated: Vec::new(), types },
+                        Detached {
+                            holder: true,
+                            types,
+                            schema: cfg.schema.clone(),
+                            ..Default::default()
+                        },
                     );
                     m.insert(
                         Atomic::string("typed-node"),
@@ -642,7 +648,11 @@ pub(in crate::xpath::eval) fn xsd_validate(
                         doc,
                         false,
                         None,
-                        Detached { holder: false, isolated: Vec::new(), types },
+                        Detached {
+                        types,
+                        schema: cfg.schema.clone(),
+                        ..Default::default()
+                    },
                     );
                     m.insert(
                         Atomic::string("typed-node"),
@@ -671,7 +681,11 @@ pub(in crate::xpath::eval) fn xsd_validate(
                     doc,
                     false,
                     None,
-                    Detached { holder: false, isolated: Vec::new(), types },
+                    Detached {
+                        types,
+                        schema: cfg.schema.clone(),
+                        ..Default::default()
+                    },
                 );
                 m.insert(
                     Atomic::string("typed-node"),
@@ -1065,36 +1079,24 @@ fn document(
     for id in blank {
         doc.unlink(id);
     }
-    let validated_types = if let Some(v) =
-        o.string("xsd-validation").filter(|v| v != "skip")
-    {
-        validate_doc(&mut doc, &v, o, base.as_deref(), c)?
-    } else {
-        BTreeMap::new()
+    let detached = match o.string("xsd-validation") {
+        Some(v) if v != "skip" => {
+            validate_doc(&mut doc, &v, o, base.as_deref(), c)?
+        }
+        _ => Default::default(),
     };
     let node = doc.document_node();
-    if !validated_types.is_empty() {
-        if let Some(url) = url {
-            doc.set_url(url);
-        }
-        let id = c.ctx.docs.store_detached(
-            doc,
-            fragment,
-            url.or(base.as_deref()),
-            crate::xdm::Detached {
-                holder: false,
-                isolated: Vec::new(),
-                types: validated_types,
-            },
-        );
-        return Ok(Node::dom(id, node).into());
-    }
     if let Some(url) = url {
         doc.set_url(url);
-        let id = c.ctx.docs.add_variant(doc, &variant(o, url)?);
+        let id = c.ctx.docs.add_variant(doc, &variant(o, url)?, detached);
         return Ok(Node::dom(id, node).into());
     }
-    let id = c.ctx.docs.store_created(doc, fragment, base.as_deref());
+    let id = c.ctx.docs.store_detached(
+        doc,
+        fragment,
+        base.as_deref(),
+        detached,
+    );
     Ok(Sequence::from(Node::dom(id, node)))
 }
 
@@ -1105,7 +1107,7 @@ fn validate_doc(
     o: &Options,
     base: Option<&str>,
     c: &Call<'_, '_, '_>,
-) -> Result<BTreeMap<exi::dom::NodeId, OwnedName>> {
+) -> Result<Detached> {
     use exi::validate::ValidationMode;
     const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
     let invalid = |msg: String| Error::new(ErrorCode::Fodc0014, msg);
@@ -1185,7 +1187,7 @@ fn validate_doc(
     }
     let Some(schema) = schema else {
         return if mode == ValidationMode::Lax {
-            Ok(BTreeMap::new())
+            Ok(Detached::default())
         } else {
             Err(invalid("no schema available for validation".into()))
         };
@@ -1212,7 +1214,7 @@ fn validate_doc(
     for (nid, tn) in res.element_types.into_iter().chain(res.attribute_types) {
         types.insert(nid, tn);
     }
-    Ok(types)
+    Ok(Detached { types, schema: Some(schema.clone()), ..Default::default() })
 }
 
 #[cfg(not(feature = "xml"))]
@@ -1300,7 +1302,7 @@ fn properties() -> Sequence {
         }
     };
     add("xpath-version", decimal("4.0"));
-    add("xsd-version", decimal("1.0"));
+    add("xsd-version", decimal("1.1"));
     add("product-name", Some(Atomic::string("exege")));
     add("product-version", Some(Atomic::string(env!("CARGO_PKG_VERSION"))));
     for (name, has) in [

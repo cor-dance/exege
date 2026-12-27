@@ -1233,6 +1233,7 @@ impl Writer<'_, '_, '_, '_> {
             _ if text || raw => self.out.push(c),
             '&' => self.out.push_str("&amp;"),
             '<' => self.out.push_str("&lt;"),
+            '>' if attr && self.p.canonical => self.out.push(c),
             '>' => self.out.push_str("&gt;"),
             '"' if attr => self.out.push_str("&quot;"),
             '\r' => self.out.push_str("&#xD;"),

@@ -693,10 +693,8 @@ fn ids(
                 let (is_id, is_ref) = is_id_type(t);
                 if want_id && is_id {
                     let value = view.string_value(id);
-                    let hit = value
-                        .split_ascii_whitespace()
-                        .any(|tok| wanted.remove(tok));
-                    if hit {
+                    // A list counts only when it has one item.
+                    if wanted.remove(value.trim()) {
                         let target = if local == "element-with-id" {
                             view.parent(id)
                                 .filter(|&p| {

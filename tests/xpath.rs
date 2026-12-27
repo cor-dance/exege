@@ -2502,3 +2502,139 @@ fn following_and_preceding_start_at_attributes_and_namespaces() {
     let alone = "parse-xml('<e y=\"1\"><f/></e>')//@y/following::*/name()";
     assert_eq!(eval_str(alone, &doc), "f");
 }
+
+/// Evaluates by the rules of XPath 3.1: the value, or the error code.
+fn answer31(expr: &str) -> String {
+    let strings = pool();
+    let mut sc = StaticContext::new();
+    sc.set_xpath31_compatibility(true);
+    let docs = DocSet::new().with_strings(&strings);
+    let ctx = DynamicContext::new(docs).with_static(sc);
+    match exege::xpath::parse_xpath31(expr).and_then(|e| e.evaluate(&ctx)) {
+        Ok(v) => {
+            let items = v.iter().map(|i| {
+                i.as_atomic().map(Atomic::to_xpath_string).unwrap_or_default()
+            });
+            items.collect::<Vec<_>>().join(" ")
+        }
+        Err(e) => e.code().as_str().into(),
+    }
+}
+
+#[test]
+fn xpath_31_rules() {
+    for (expr, want) in [
+        // The types that XSD 1.1 adds.
+        ("xs:dateTimeStamp('2026-01-01T00:00:00Z')", "2026-01-01T00:00:00Z"),
+        ("'2026-01-01T00:00:00' castable as xs:dateTimeStamp", "false"),
+        ("xs:error(())", ""),
+        ("xs:error(1)", "FORG0001"),
+        // A `let` clause does not follow another.
+        ("let $a := 1, $b := $a return $b", "1"),
+        ("let $a := 1 let $b := $a return $b", "XPST0003"),
+        ("map{} castable as xs:integer", "FOTY0013"),
+        ("format-integer(1, '1;o(-en)')", "1st"),
+        ("format-integer(1, 'Ww;o(-er)', 'de')", "Erster"),
+        (
+            "filter#2 instance of function(function(*), item()*) as item()*",
+            "false",
+        ),
+        (
+            "filter#2 instance of \
+             function(item()*, function(item()*) as xs:boolean) as item()*",
+            "true",
+        ),
+    ] {
+        assert_eq!(answer31(expr), want, "{expr}");
+    }
+}
+
+#[test]
+#[cfg(feature = "xml")]
+fn long_integers_change_sign() {
+    check(&[
+        (
+            "-340282349999999991754788743781432688640",
+            "-340282349999999991754788743781432688640",
+        ),
+        (
+            "abs(-340282349999999991754788743781432688640)",
+            "340282349999999991754788743781432688640",
+        ),
+        ("-xs:short(5)", "-5"),
+    ]);
+}
+
+#[test]
+#[cfg(feature = "xml")]
+fn canonical_attributes_keep_greater_than_signs() {
+    check(&[(
+        "serialize(parse-xml('<a b=\"&gt;\">&gt;</a>'), {'canonical': true()})",
+        "<a b=\">\">&gt;</a>",
+    )]);
+}
+
+/// Values of nodes, and what describes their types, come from the
+/// schema that validated them.
+#[test]
+#[cfg(feature = "xml")]
+fn types_that_a_schema_defines() {
+    let xsd = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:simpleType name="size"><xs:restriction base="xs:integer">
+        <xs:maxInclusive value="99"/></xs:restriction></xs:simpleType>
+      <xs:simpleType name="sizes"><xs:list itemType="size"/></xs:simpleType>
+      <xs:simpleType name="either">
+        <xs:union memberTypes="xs:integer xs:date"/></xs:simpleType>
+      <xs:simpleType name="ids"><xs:list itemType="xs:ID"/></xs:simpleType>
+      <xs:element name="r"><xs:complexType><xs:sequence>
+        <xs:element name="one" type="size"/>
+        <xs:element name="many" type="sizes"/>
+        <xs:element name="day" type="either"/>
+        <xs:element name="name" type="xs:QName"/>
+        <xs:element name="id" type="ids" maxOccurs="2"/>
+      </xs:sequence></xs:complexType></xs:element>
+    </xs:schema>"#;
+    let xml = br#"<r xmlns:p="urn:p"><one>7</one><many>1 2 3</many>
+      <day>2026-01-02</day><name>p:n</name><id>x</id><id>y z</id></r>"#;
+    let strings = pool();
+    let set = exi::grammar::GrammarSet::from_xsd(xsd).unwrap();
+    let set = std::sync::Arc::new(set);
+    let doc = Document::parse_xml(&strings, xml).unwrap();
+    let found = {
+        let grammars = set.attach(&strings).unwrap();
+        doc.validate(&grammars, exi::validate::ValidationMode::Strict)
+    };
+    let found = found.unwrap();
+    let types = found.element_types.into_iter().chain(found.attribute_types);
+    let node = doc.document_node();
+    let mut docs = DocSet::new().with_strings(&strings);
+    let id = docs.add_owned(doc);
+    docs.set_types(id, types.collect());
+    docs.set_schema(id, set.clone());
+    let ctx = DynamicContext::new(docs)
+        .with_static(StaticContext::new().with_schema(set))
+        .with_context_item(exege::xdm::Node::dom(id, node).into());
+    for (expr, want) in [
+        ("data(//one) instance of xs:integer", "true"),
+        ("sum(//many)", "6"),
+        ("data(//day) instance of xs:date", "true"),
+        ("namespace-uri-from-QName(//name)", "urn:p"),
+        // A list is an ID only when it has one item.
+        ("count(element-with-id('x')), count(id('y'))", "1 0"),
+        ("string(node-type-annotation(//one)?name)", "size"),
+        ("string(atomic-type-annotation(//one)?name)", "size"),
+        ("string(node-type-annotation(//one)?base-type()?name)", "xs:integer"),
+        ("node-type-annotation(//one)?constructor('8')", "8"),
+        ("node-type-annotation(//many)?variety", "list"),
+        ("string(schema-type(#sizes)?members()?name)", "size"),
+        ("count(schema-type(#either)?members())", "2"),
+    ] {
+        let value = parse(expr).and_then(|e| e.evaluate(&ctx));
+        let value = value.unwrap_or_else(|e| panic!("{expr}: {e}"));
+        let items: Vec<_> = value
+            .iter()
+            .map(|i| i.as_atomic().unwrap().to_xpath_string())
+            .collect();
+        assert_eq!(items.join(" "), want, "{expr}");
+    }
+}

@@ -386,7 +386,7 @@ pub(super) fn integer(
     let (token, modifier) = picture.rsplit_once(';').unwrap_or((&picture, ""));
     // `o(-e)` names a form of the word, which English does not have.
     let plain = match (modifier.find('('), modifier.rfind(')')) {
-        (Some(a @ 1), Some(b)) if b > a + 1 && !ctx.static_ctx.xpath31 => {
+        (Some(a @ 1), Some(b)) if b > a + 1 => {
             format!("{}{}", &modifier[..a], &modifier[b + 1..])
         }
         _ => modifier.to_string(),

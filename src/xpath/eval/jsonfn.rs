@@ -418,7 +418,7 @@ fn json_to_xml<'g>(
             doc,
             false,
             ctx.static_ctx.base_uri(),
-            crate::xdm::tree::Detached { holder: false, isolated: Vec::new(), types },
+            crate::xdm::tree::Detached { types, ..Default::default() },
         );
         return Ok(Sequence::from(Node::dom(id, node)));
     }

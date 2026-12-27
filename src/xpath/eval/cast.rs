@@ -322,6 +322,8 @@ pub(super) fn constructor(local: &str) -> bool {
                 | "nonPositiveInteger"
                 | "decimal"
                 | "numeric"
+                | "error"
+                | "dateTimeStamp"
                 | "IDREFS"
                 | "NMTOKENS"
                 | "ENTITIES"

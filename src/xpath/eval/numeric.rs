@@ -198,6 +198,16 @@ pub(super) fn unary(name: &str, a: Atomic, precision: i64) -> Result<Atomic> {
         {
             return Ok(a);
         }
+        if let (true, "abs" | "minus") = (integer, name) {
+            // An integer can have more digits than `fixed` takes.
+            let text = a.to_xpath_string();
+            let text = match text.strip_prefix('-') {
+                Some(rest) => rest.to_string(),
+                None if name == "abs" => text,
+                None => format!("-{text}"),
+            };
+            return Ok(Atomic::Integer(Integer::parse(&text)?));
+        }
         let (x, scale) = fixed(&a)?;
         if name == "abs" || name == "minus" {
             let n =

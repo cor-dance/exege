@@ -3114,6 +3114,7 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
             holder: false,
             isolated: core::mem::take(&mut self.isolated),
             types: core::mem::take(&mut self.types),
+            schema: None,
         }
     }
 }
@@ -5815,7 +5816,7 @@ fn copy_item<'g>(
         graft.copy(&view, *id, None, false)?
     };
     let detached =
-        Detached { holder: false, isolated, types: Default::default() };
+        Detached { holder: false, isolated, ..Default::default() };
     let doc =
         ctx.docs().store_detached(dst, document, base.as_deref(), detached);
     Ok(Item::Node(Node::dom(doc, copy)))
@@ -5895,7 +5896,7 @@ fn snapshot<'g>(
     }
     let base = node_base(&Node::dom(node.doc_id(), top), ctx)?;
     let detached =
-        Detached { holder: false, isolated, types: Default::default() };
+        Detached { holder: false, isolated, ..Default::default() };
     let doc =
         ctx.docs().store_detached(dst, document, base.as_deref(), detached);
     Ok(Item::Node(match node {

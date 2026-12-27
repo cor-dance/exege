@@ -315,7 +315,11 @@ fn validate(
                         doc,
                         !is_doc,
                         None,
-                        Detached { holder: false, isolated: Vec::new(), types },
+                        Detached {
+                types,
+                schema: ctx.static_context().schema().cloned(),
+                ..Default::default()
+            },
                     );
                     return Ok(Sequence::one(Item::from(Node::dom(
                         doc_id, ret_id,
@@ -355,7 +359,11 @@ fn validate(
             doc,
             false,
             None,
-            Detached { holder: false, isolated: Vec::new(), types },
+            Detached {
+                types,
+                schema: ctx.static_context().schema().cloned(),
+                ..Default::default()
+            },
         );
         Ok(Sequence::one(Item::from(Node::dom(doc_id, ret_id))))
     }

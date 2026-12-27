@@ -1,6 +1,7 @@
 // Types of values (F&O 4.0 §19.1).
 use super::native::Call;
 use super::*;
+use exi::grammar::{GrammarSet, informed::SimpleTypeId};
 
 /// The built-in types and their base types, by the hierarchy of
 /// XSD 1.1.
@@ -64,7 +65,12 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
             }
             match TYPES.iter().find(|(n, _)| *n == q.local_name()) {
                 Some((n, _)) if q.uri() == XS_NS => describe(n, c),
-                _ => Ok(Sequence::empty()),
+                _ => match c.ctx.static_ctx.schema() {
+                    Some(s) if s.has_type(q.uri(), q.local_name()) => {
+                        describe_named(s, q, c)
+                    }
+                    _ => Ok(Sequence::empty()),
+                },
             }
         }
         ("atomic-type-annotation", Some(Item::Atomic(a))) => {
@@ -86,12 +92,152 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
                         return Ok(res);
                     }
                 }
+                if let Some(schema) = view.schema() {
+                    return describe_named(schema, q, c);
+                }
             }
             let element = view.kind(*id) == Some(XdmNodeKind::Element);
             describe(if element { "untyped" } else { "untypedAtomic" }, c)
         }
         _ => Ok(Sequence::empty()),
     }
+}
+
+/// Describes the type of the values of a node, if it is a simple type
+/// that a schema defines. Atomizing the node loses this type.
+pub(super) fn of_values(
+    value: &Sequence,
+    c: &Call<'_, '_, '_>,
+) -> Result<Option<Sequence>> {
+    let (1, Some(Item::Node(Node::Dom { doc, id }))) =
+        (value.len(), value.first())
+    else {
+        return Ok(None);
+    };
+    let view = c.ctx.view(*doc)?;
+    let (Some(schema), Some(t)) = (view.schema(), view.type_annotation(*id))
+    else {
+        return Ok(None);
+    };
+    let q = t.as_name();
+    match schema.simple_type_id(q.uri(), q.local_name()) {
+        Some(ty) if q.uri() != XS_NS => {
+            describe_simple(schema, ty, c).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Describes a type that a schema defines.
+fn describe_named(
+    schema: &GrammarSet,
+    q: exi::Name<'_>,
+    c: &Call<'_, '_, '_>,
+) -> Result<Sequence> {
+    if let Some(ty) = schema.simple_type_id(q.uri(), q.local_name()) {
+        return describe_simple(schema, ty, c);
+    }
+    // exi does not say what a complex type derives from or contains.
+    let empty = Sequence::empty;
+    Ok(Sequence::one(record(
+        "schema-type-record",
+        [
+            ("name", Atomic::QName(q.to_owned()).into()),
+            ("is-simple", native::truth(false)),
+            (
+                "base-type",
+                c.expression("fn() { schema-type(#xs:anyType) }", &[])?,
+            ),
+            ("primitive-type", empty()),
+            ("variety", empty()),
+            ("members", empty()),
+            ("simple-content-type", empty()),
+            ("matches", empty()),
+            ("constructor", empty()),
+        ],
+    )))
+}
+
+/// Describes a simple type of a schema.
+fn describe_simple(
+    schema: &GrammarSet,
+    ty: SimpleTypeId,
+    c: &Call<'_, '_, '_>,
+) -> Result<Sequence> {
+    let name = schema.simple_name(ty);
+    if let Some(q) = name.map(OwnedName::as_name).filter(|q| q.uri() == XS_NS)
+    {
+        let row = TYPES.iter().find(|(n, _)| *n == q.local_name());
+        return describe(row.map_or("anySimpleType", |(n, _)| n), c);
+    }
+    let empty = Sequence::empty;
+    // Each function returns a record made here.
+    let returns = |v| c.expression("fn() { $v }", &[("v", v)]);
+    let members = schema.simple_union_members(ty);
+    let item = schema.simple_list_item(ty);
+    let base = match schema.simple_base(ty) {
+        Some(base) => describe_simple(schema, base, c)?,
+        None => describe("anySimpleType", c)?,
+    };
+    let field = |name: &str| match base.first() {
+        Some(Item::Map(m)) => m.get(&Atomic::string(name)).cloned(),
+        _ => None,
+    };
+    let atomic = item.is_none() && members.is_empty();
+    let primitive = field("primitive-type").filter(|_| atomic);
+    let variety = match item {
+        Some(_) => "list",
+        None if atomic => "atomic",
+        None => "union",
+    };
+    let mut inner = Sequence::empty();
+    for &m in item.iter().chain(members) {
+        inner = inner.concat(describe_simple(schema, m, c)?);
+    }
+    // The base type of a type for names has no constructor either.
+    let constructs = !atomic
+        || field("constructor").is_some_and(|f| !f.is_empty());
+    Ok(Sequence::one(record(
+        "schema-type-record",
+        [
+            (
+                "name",
+                name.map_or_else(empty, |q| Atomic::QName(q.clone()).into()),
+            ),
+            ("is-simple", native::truth(true)),
+            ("base-type", returns(base)?),
+            ("primitive-type", primitive.unwrap_or_default()),
+            ("variety", native::text(variety)),
+            (
+                "members",
+                if atomic { empty() } else { returns(inner)? },
+            ),
+            ("simple-content-type", empty()),
+            (
+                "matches",
+                // Values do not carry the name of such a type, so none
+                // is known to be an instance of it.
+                if atomic {
+                    c.expression(
+                        "fn($v as xs:anyAtomicType) as xs:boolean \
+                            { false() }",
+                        &[],
+                    )?
+                } else {
+                    empty()
+                },
+            ),
+            (
+                "constructor",
+                match name {
+                    Some(q) if constructs => {
+                        functions::named(q.clone(), 1, c.ctx)
+                    }
+                    _ => empty(),
+                },
+            ),
+        ],
+    )))
 }
 
 /// Describes the built-in schema types used by `fn:json-to-xml`.

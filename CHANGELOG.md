@@ -17,7 +17,12 @@ All notable changes to `exege` are documented in this file.
   entities. `fn:id` and `fn:idref` use the ID types of a DTD.
 - `html` feature: `fn:parse-html` and `fn:html-doc`.
 - `fn:format-dateTime` knows time zones by name (Unix, with `std`).
-- `tests/w3c_xpath.rs` runs the QT4CG catalogue for XPath 4.0.
+- `tests/w3c_fots.rs` runs the W3C and QT4CG catalogues for XPath and
+  XQuery, 3.1 and 4.0. It replaces `w3c_xpath.rs` and `w3c_xquery.rs`.
+- `DocSet::set_schema` keeps the schema that a document was validated
+  with. Nodes then have the values of its list, union and derived types,
+  and `fn:schema-type`, `fn:node-type-annotation` and
+  `fn:atomic-type-annotation` describe its simple types.
 - **The `exege` command (`cli` feature)**: `exege xpath`, `exege xslt`
   and `exege xquery` for XML and EXI files.
 - XPath 1.0 compatibility mode, for stylesheets and elements with
@@ -63,6 +68,15 @@ All notable changes to `exege` are documented in this file.
 
 ### Fixed
 
+- XPath 3.1: `xs:error` and `xs:dateTimeStamp` are known, a `let` clause
+  cannot follow another without a comma, `castable` refuses functions
+  with `FOTY0013`, `fn:format-integer` takes modifiers such as `o(-er)`,
+  and the types of functions such as `fn:filter#2` are those of 3.1.
+- `fn:element-with-id` found elements by any ID in a list. Only a list
+  of one ID counts.
+- `fn:abs` and unary minus failed for integers beyond 128 bits.
+- `fn:doc` gave the first result again when called with other options.
+- Canonical XML wrote `>` in attribute values as `&gt;`.
 - `following` and `preceding` from an attribute or namespace node were
   empty. They start from its element, whose children follow it.
 - Stylesheets can call the functions that XPath 4.0 adds, such as

@@ -420,6 +420,12 @@ pub(super) fn call<'g>(
             vals.pop();
         }
     }
+    if f.row.name == "atomic-type-annotation" {
+        let c = native::Call { vals, ctx, host };
+        if let Some(res) = types::of_values(&vals[0], &c).transpose() {
+            return Some(res);
+        }
+    }
     for (i, v) in vals.iter_mut().enumerate() {
         match f.param(i) {
             Some(ty) if *ty == any() => {}

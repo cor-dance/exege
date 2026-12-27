@@ -873,8 +873,7 @@ impl StaticContext {
             library::available(uri, local, arity)
                 || uri == XS_NS
                     && arity <= 1
-                    && (cast::constructor(local)
-                        || matches!(local, "dateTimeStamp" | "error"))
+                    && cast::constructor(local)
                 || arity <= 1
                     && self
                         .schema
@@ -2585,7 +2584,8 @@ pub(crate) fn eval_expr<'g>(
                             | ErrorCode::Xpst0051
                             | ErrorCode::Xpst0081
                             | ErrorCode::Xpst0003
-                    ) =>
+                    ) || ctx.static_ctx.xpath31
+                        && e.code() == ErrorCode::Foty0013 =>
                 {
                     Err(e)
                 }
@@ -2974,7 +2974,7 @@ fn eval_cast_single(
         return coerce::cast(seq, &ItemType::Atomic(name), ty.optional, ctx);
     }
     let qn = ctx.static_ctx.resolve_element_name(&ty.name)?;
-    if qn.as_name().uri() == XS_NS && !ctx.static_ctx.xpath31 {
+    if qn.as_name().uri() == XS_NS {
         match (qn.as_name().local_name(), seq.len()) {
             ("error", 0) if ty.optional => return Ok(Sequence::empty()),
             ("error", n) => {
@@ -3332,7 +3332,6 @@ pub(crate) fn validate_node_test(
                             | "untyped"
                             | "anyAtomicType"
                             | "NOTATION"
-                            | "dateTimeStamp"
                     ));
             let in_schema = ctx
                 .schema
@@ -3373,7 +3372,7 @@ pub(crate) fn validate_node_test(
 #[cfg(feature = "xslt")]
 pub(crate) fn atomic_type_named(local: &str) -> bool {
     cast::constructor(local)
-        || matches!(local, "anyAtomicType" | "NOTATION" | "dateTimeStamp")
+        || matches!(local, "anyAtomicType" | "NOTATION")
 }
 
 /// Whether `st` is a generalized atomic type (XPath 3.1/4.0 §2.5.4):
@@ -3420,10 +3419,7 @@ fn validate_atomic_type(q: &QNameRef, ctx: &StaticContext) -> Result<()> {
     if name.as_name().uri() == XS_NS
         && !matches!(local, "NMTOKENS" | "IDREFS" | "ENTITIES")
         && (cast::constructor(local)
-            || matches!(
-                local,
-                "anyAtomicType" | "NOTATION" | "dateTimeStamp" | "error"
-            ))
+            || matches!(local, "anyAtomicType" | "NOTATION"))
     {
         return Ok(());
     }

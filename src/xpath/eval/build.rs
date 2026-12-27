@@ -433,8 +433,7 @@ fn namespace<'g>(
     let id = b.doc.new_element(FRAGMENT)?;
     let holder = Detached {
         holder: true,
-        isolated: Vec::new(),
-        types: Default::default(),
+        ..Default::default()
     };
     let doc = ctx.docs().store_detached(b.doc, false, None, holder);
     let prefix = (!prefix.is_empty()).then_some(&*prefix);
@@ -457,9 +456,8 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
     fn finish(self, id: NodeId, fragment: bool) -> Sequence {
         let base = self.ctx.static_context().base_uri();
         let detached = Detached {
-            holder: false,
             isolated: self.isolated,
-            types: Default::default(),
+            ..Default::default()
         };
         let docs = self.ctx.docs();
         let doc = docs.store_detached(self.doc, fragment, base, detached);
@@ -479,8 +477,7 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
         let docs = self.ctx.docs();
         let holder = Detached {
             holder: true,
-            isolated: Vec::new(),
-            types: Default::default(),
+            ..Default::default()
         };
         let doc = docs.store_detached(self.doc, false, None, holder);
         Ok(Sequence::from(Node::dom(doc, id)))

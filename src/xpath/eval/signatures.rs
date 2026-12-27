@@ -564,6 +564,38 @@ fn named_signature(local: &str) -> Option<(SequenceType, SequenceType)> {
     })
 }
 
+/// The parameters of the XPath 3.1 functions that take a function,
+/// whose callbacks have fewer parameters than in 4.0, and the result.
+fn higher_order(local: &str) -> Option<&'static [&'static str]> {
+    Some(match local {
+        "filter" => {
+            &["item()*", "function(item()) as xs:boolean", "item()*"]
+        }
+        "for-each" => {
+            &["item()*", "function(item()) as item()*", "item()*"]
+        }
+        "for-each-pair" => &[
+            "item()*",
+            "item()*",
+            "function(item(), item()) as item()*",
+            "item()*",
+        ],
+        "fold-left" => &[
+            "item()*",
+            "item()*",
+            "function(item()*, item()) as item()*",
+            "item()*",
+        ],
+        "fold-right" => &[
+            "item()*",
+            "item()*",
+            "function(item(), item()*) as item()*",
+            "item()*",
+        ],
+        _ => return None,
+    })
+}
+
 pub(super) fn matches(
     it: &Item,
     params: &[SequenceType],
@@ -711,6 +743,22 @@ pub(super) fn matches(
                     return Ok(
                         subtype(&params[0], &input) && subtype(&output, ret)
                     );
+                }
+            }
+            Some(Callable::Named { name, .. })
+                if name.as_name().uri() == FN_NS =>
+            {
+                if let Some([inputs @ .., output]) =
+                    higher_order(name.as_name().local_name())
+                {
+                    for (p, input) in params.iter().zip(inputs) {
+                        let input = library::sequence_type_of(input)?;
+                        if !fits(p, &input, ctx) {
+                            return Ok(false);
+                        }
+                    }
+                    let output = library::sequence_type_of(output)?;
+                    return Ok(subtype(&output, ret));
                 }
             }
             _ => {}

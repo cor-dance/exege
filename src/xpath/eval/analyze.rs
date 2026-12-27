@@ -182,7 +182,7 @@ fn analyze(
         doc,
         false,
         None,
-        crate::xdm::tree::Detached { holder: false, isolated: Vec::new(), types },
+        crate::xdm::tree::Detached { types, ..Default::default() },
     );
     Ok(Sequence::from(Node::dom(id, root)))
 }

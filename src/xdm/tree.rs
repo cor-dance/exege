@@ -36,6 +36,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::{Cell, OnceCell, RefCell};
@@ -43,12 +44,16 @@ use core::cmp::Ordering;
 
 use exi::OwnedName;
 use exi::dom::{Document, NodeId, NodeKind};
+use exi::grammar::{GrammarSet, informed::SimpleTypeId};
 use exi::strings::GlobalStrings;
 use exi::{GlobalName, Name, Value};
 
 use crate::xdm::atomic::{Atomic, exi_value_to_f64};
 use crate::xdm::item::{DocId, Item, NamespaceNode, Node, Sequence};
 use crate::{Error, ErrorCode, Result};
+
+const XS_NS: &str = "http://www.w3.org/2001/XMLSchema";
+const FN_NS: &str = "http://www.w3.org/2005/xpath-functions";
 
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 
@@ -781,35 +786,26 @@ impl<'d, 'g> TreeView<'d, 'g> {
                 }
                 if let Some(tname) = self.type_annotation(id) {
                     let q = tname.as_name();
-                    let xs_local = if q.uri() == "http://www.w3.org/2001/XMLSchema"
-                    {
-                        Some(q.local_name())
-                    } else if q.uri() == "http://www.w3.org/2005/xpath-functions"
-                    {
-                        match q.local_name() {
-                            "numberType" | "finiteNumberType" => Some("double"),
-                            "booleanType" => Some("boolean"),
-                            "stringType" => Some("string"),
-                            _ => None,
-                        }
+                    let text = self.string_value(id);
+                    let value = if q.uri() == XS_NS {
+                        self.builtin_value(id, q.local_name(), &text)
+                    } else if q.uri() == FN_NS {
+                        let local = match q.local_name() {
+                            "numberType" | "finiteNumberType" => "double",
+                            "booleanType" => "boolean",
+                            "stringType" => "string",
+                            _ => "untyped",
+                        };
+                        self.builtin_value(id, local, &text)
                     } else {
-                        None
+                        self.schema()
+                            .and_then(|s| {
+                                s.simple_type_id(q.uri(), q.local_name())
+                            })
+                            .and_then(|ty| self.schema_value(id, ty, &text, 0))
                     };
-                    if let Some(local) = xs_local {
-                        if !matches!(
-                            local,
-                            "untyped"
-                                | "untypedAtomic"
-                                | "anyType"
-                                | "anySimpleType"
-                        ) {
-                            if let Ok(a) = Atomic::parse_xs(
-                                local,
-                                &self.string_value(id),
-                            ) {
-                                return Ok(vec![a]);
-                            }
-                        }
+                    if let Some(value) = value {
+                        return Ok(value);
                     }
                 }
                 if mode == AtomizationMode::Typed {
@@ -1228,6 +1224,86 @@ impl<'d, 'g> TreeView<'d, 'g> {
         self.detached?.types.get(&id)
     }
 
+    /// The schema whose types the nodes have, if known.
+    pub(crate) fn schema(&self) -> Option<&'d Arc<GrammarSet>> {
+        self.detached?.schema.as_ref()
+    }
+
+    /// The typed value of a node of the built-in type `local`. `None`
+    /// for a type that is not simple, or text not valid for it.
+    fn builtin_value(
+        &self,
+        id: NodeId,
+        local: &str,
+        text: &str,
+    ) -> Option<Vec<Atomic>> {
+        let member = match local {
+            "untyped" | "untypedAtomic" | "anyType" | "anySimpleType" => {
+                return None;
+            }
+            "IDREFS" => "IDREF",
+            "NMTOKENS" => "NMTOKEN",
+            "ENTITIES" => "ENTITY",
+            "QName" | "NOTATION" => {
+                let text = text.trim();
+                let (prefix, name) = match text.split_once(':') {
+                    Some((p, name)) => (Some(p), name),
+                    None => (None, text),
+                };
+                let uri = self.doc.search_ns(id, prefix);
+                if prefix.is_some() && uri.is_none() {
+                    return None;
+                }
+                let mut q = OwnedName::new(uri.unwrap_or_default(), name);
+                if let Some(p) = prefix {
+                    q = q.with_prefix(p);
+                }
+                return Some(vec![Atomic::QName(q)]);
+            }
+            _ => return Some(vec![Atomic::parse_xs(local, text).ok()?]),
+        };
+        text.split_ascii_whitespace()
+            .map(|word| Atomic::parse_xs(member, word).ok())
+            .collect()
+    }
+
+    /// The typed value of a node of a simple type that a schema
+    /// defines (XDM 4.0 §6.2.2): an item of a list each, the first
+    /// member of a union that fits, or else the value of the built-in
+    /// type that it restricts.
+    fn schema_value(
+        &self,
+        id: NodeId,
+        ty: SimpleTypeId,
+        text: &str,
+        depth: usize,
+    ) -> Option<Vec<Atomic>> {
+        let schema = self.schema()?;
+        if depth > 32 {
+            return None;
+        }
+        if let Some(name) = schema.simple_name(ty).map(OwnedName::as_name) {
+            if name.uri() == XS_NS {
+                return self.builtin_value(id, name.local_name(), text);
+            }
+        }
+        let value = |ty, text| self.schema_value(id, ty, text, depth + 1);
+        if let Some(item) = schema.simple_list_item(ty) {
+            let words = text.split_ascii_whitespace();
+            let items: Option<Vec<_>> = words.map(|w| value(item, w)).collect();
+            return Some(items?.into_iter().flatten().collect());
+        }
+        let members = schema.simple_union_members(ty);
+        if !members.is_empty() {
+            let mut members = members.iter();
+            return members.find_map(|&m| {
+                schema.check_simple_value(m, text).ok()?;
+                value(m, text)
+            });
+        }
+        value(schema.simple_base(ty)?, text)
+    }
+
     pub(crate) fn has_types(&self) -> bool {
         self.detached.is_some_and(|d| !d.types.is_empty())
     }
@@ -1349,7 +1425,7 @@ struct CreatedDoc<'g> {
 }
 
 /// How a constructed tree differs from the DOM that holds it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Detached {
     /// The root element only holds the namespaces its attribute's
     /// name needs. The attribute has no parent.
@@ -1358,6 +1434,19 @@ pub(crate) struct Detached {
     pub(crate) isolated: Vec<NodeId>,
     /// Schema type annotations assigned by validation.
     pub(crate) types: BTreeMap<NodeId, OwnedName>,
+    /// The schema that defines the types.
+    pub(crate) schema: Option<Arc<GrammarSet>>,
+}
+
+impl core::fmt::Debug for Detached {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Detached")
+            .field("holder", &self.holder)
+            .field("isolated", &self.isolated)
+            .field("types", &self.types)
+            .field("schema", &self.schema.is_some())
+            .finish()
+    }
 }
 
 struct Chunk<'g> {
@@ -1586,10 +1675,15 @@ impl<'d, 'g> DocSet<'d, 'g> {
     /// Adds a document that `fn:doc` read with other options than
     /// usual. `key` finds it again, and its URL alone does not.
     #[cfg(feature = "xml")]
-    pub(crate) fn add_variant(&self, doc: Document<'g>, key: &str) -> DocId {
+    pub(crate) fn add_variant(
+        &self,
+        doc: Document<'g>,
+        key: &str,
+        detached: Detached,
+    ) -> DocId {
         let url: Box<str> = doc.url().unwrap_or_default().into();
         let known = self.created.urls.borrow().contains_key(&url);
-        let id = self.add_created(doc);
+        let id = self.store_detached(doc, false, None, detached);
         let mut urls = self.created.urls.borrow_mut();
         if !known {
             urls.remove(&url);
@@ -1704,6 +1798,41 @@ impl<'d, 'g> DocSet<'d, 'g> {
             Rc::make_mut(&mut self.docs).get_mut(id.0 as usize)
         {
             entry.detached_mut().types = types;
+        }
+    }
+
+    /// Records the schema that defines the types of registered document
+    /// `id`, so that nodes have the values its simple types give them.
+    ///
+    /// ```
+    /// # use std::{collections::BTreeMap, sync::Arc};
+    /// # use exi::{OwnedName, dom::Document, strings::{GlobalConfig, GlobalStrings}};
+    /// use exege::xdm::{Atomic, AtomizationMode, DocSet};
+    /// # #[cfg(feature = "xml")] {
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let schema = exi::grammar::GrammarSet::from_xsd(
+    ///     br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+    ///       <xs:simpleType name="sizes"><xs:list itemType="xs:integer"/></xs:simpleType>
+    ///     </xs:schema>"#,
+    /// )?;
+    /// let doc = Document::parse_xml(&strings, b"<n>7 9</n>")?;
+    /// let root = doc.root().unwrap();
+    /// let mut docs = DocSet::new();
+    /// let id = docs.add_owned(doc);
+    /// docs.set_types(id, BTreeMap::from([(root, OwnedName::new("", "sizes"))]));
+    /// docs.set_schema(id, Arc::new(schema));
+    /// assert_eq!(
+    ///     docs.get(id).unwrap().atomize(root, AtomizationMode::Typed)?,
+    ///     [Atomic::integer(7), Atomic::integer(9)]
+    /// );
+    /// # }
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    pub fn set_schema(&mut self, id: DocId, schema: Arc<GrammarSet>) {
+        if let Some(entry) =
+            Rc::make_mut(&mut self.docs).get_mut(id.0 as usize)
+        {
+            entry.detached_mut().schema = Some(schema);
         }
     }
 

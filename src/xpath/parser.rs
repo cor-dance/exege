@@ -537,7 +537,7 @@ impl<'a> Parser<'a> {
     /// `return` and its expression. XPath 4.0 also allows another
     /// clause here.
     fn parse_return(&mut self) -> Result<Expr> {
-        if self.is_clause_ahead() {
+        if !self.is_31() && self.is_clause_ahead() {
             return self.parse_clause();
         }
         self.expect_kw("return")?;
