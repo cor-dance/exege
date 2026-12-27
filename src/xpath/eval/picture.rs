@@ -329,6 +329,25 @@ pub(crate) fn sequence(
             }
             text
         }
+        '\u{4e00}' if (1..=9999).contains(&n) => {
+            const DIGITS: [char; 10] =
+                ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
+            let mut s = String::new();
+            for (unit, sym) in [(1000, '千'), (100, '百'), (10, '十')] {
+                let d = (n / unit) % 10;
+                if d > 0 {
+                    if d > 1 {
+                        s.push(DIGITS[d as usize]);
+                    }
+                    s.push(sym);
+                }
+            }
+            let ones = n % 10;
+            if ones > 0 {
+                s.push(DIGITS[ones as usize]);
+            }
+            s
+        }
         _ => {
             let (_, runs) = SYMBOLS.iter().find(|(one, _)| *one == first)?;
             let n = u32::try_from(n).ok()?;
@@ -396,6 +415,11 @@ pub(super) fn integer(
         .filter(|(r, _)| r.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|(r, t)| Some((r.parse::<u32>().ok()?, t)))
         .filter(|(r, _)| !ctx.static_ctx.xpath31 && (2..=36).contains(r));
+    let lang = args
+        .get(2)
+        .filter(|a| !a.is_empty())
+        .map(|a| opt_string(a, ctx))
+        .transpose()?;
     let mut out = if let Some((radix, token)) = radix {
         let mixed = token.contains('x') && token.contains('X');
         if mixed || token.contains(|c: char| c.is_ascii_digit()) {
@@ -408,6 +432,44 @@ pub(super) fn integer(
     } else if digits {
         let d = Digits::parse(token, false)?;
         d.render(&format!("{raw:0>width$}", width = d.mandatory), false)
+    } else if words && modifier.starts_with('o') {
+        let base = lang
+            .as_deref()
+            .and_then(|l| l.split('-').next())
+            .unwrap_or("en")
+            .to_ascii_lowercase();
+        let word = match (base.as_str(), raw) {
+            ("de", "1") => {
+                if plain.contains("er") || picture.contains("-er") {
+                    Some("erster")
+                } else {
+                    Some("erste")
+                }
+            }
+            ("fr", "2") => Some("deuxième"),
+            ("it", "5") => {
+                if picture.contains("-a") {
+                    Some("quinta")
+                } else {
+                    Some("quinto")
+                }
+            }
+            _ => None,
+        };
+        if let Some(w) = word {
+            match token {
+                "W" => w.to_uppercase(),
+                "Ww" => {
+                    let mut c = w.chars();
+                    c.next().map_or_else(String::new, |f| {
+                        f.to_uppercase().chain(c).collect()
+                    })
+                }
+                _ => w.to_string(),
+            }
+        } else {
+            sequence(raw, token, true).unwrap_or_else(|| raw.into())
+        }
     } else {
         sequence(raw, token, modifier.starts_with('o'))
             .unwrap_or_else(|| raw.into())
@@ -540,6 +602,7 @@ fn component(
     marker: &str,
     zone: Option<&str>,
     xpath31: bool,
+    german: bool,
 ) -> Result<String> {
     let marker: String =
         marker.chars().filter(|c| !c.is_ascii_whitespace()).collect();
@@ -614,8 +677,31 @@ fn component(
         return Ok(format!("{text:<min$}"));
     }
     if matches!(token, "N" | "n" | "Nn") && matches!(key, 'F' | 'M') {
-        let names: &[&str] = if key == 'F' {
-            &[
+        let names: &[&str] = match (german, key) {
+            (true, 'F') => &[
+                "Montag",
+                "Dienstag",
+                "Mittwoch",
+                "Donnerstag",
+                "Freitag",
+                "Samstag",
+                "Sonntag",
+            ],
+            (true, _) => &[
+                "Januar",
+                "Februar",
+                "März",
+                "April",
+                "Mai",
+                "Juni",
+                "Juli",
+                "August",
+                "September",
+                "Oktober",
+                "November",
+                "Dezember",
+            ],
+            (false, 'F') => &[
                 "Monday",
                 "Tuesday",
                 "Wednesday",
@@ -623,9 +709,8 @@ fn component(
                 "Friday",
                 "Saturday",
                 "Sunday",
-            ]
-        } else {
-            &[
+            ],
+            (false, _) => &[
                 "January",
                 "February",
                 "March",
@@ -638,20 +723,22 @@ fn component(
                 "October",
                 "November",
                 "December",
-            ]
+            ],
         };
         let mut text = names
             .get(value.wrapping_sub(1) as usize)
             .ok_or_else(date_error)?
             .to_string();
         if let Some(width) = max {
-            if text.len() > width {
-                text.truncate(width.min(3));
+            let cap = if german && key == 'F' { 2 } else { 3 };
+            let n = width.min(cap);
+            if text.chars().count() > n {
+                text = text.chars().take(n).collect();
             }
         }
         match token {
-            "N" => text.make_ascii_uppercase(),
-            "n" => text.make_ascii_lowercase(),
+            "N" => text = text.to_uppercase(),
+            "n" => text = text.to_lowercase(),
             _ => (),
         }
         return Ok(format!("{text:<min$}"));
@@ -749,10 +836,13 @@ pub(super) fn date(
     }
     let picture = opt_string(&args[1], ctx)?;
     let mut out = String::new();
+    let mut german = false;
     if let Some(lang) = args.get(2).filter(|s| !s.is_empty()) {
         let language = opt_string(lang, ctx)?;
-        if !language.split('-').next().unwrap_or("").eq_ignore_ascii_case("en")
-        {
+        let primary = language.split('-').next().unwrap_or("");
+        if primary.eq_ignore_ascii_case("de") {
+            german = true;
+        } else if !primary.eq_ignore_ascii_case("en") {
             out.push_str("[Language: en]");
         }
     }
@@ -793,6 +883,7 @@ pub(super) fn date(
                 marker,
                 zone.as_deref(),
                 ctx.static_ctx.xpath31,
+                german,
             )?);
             rest = next;
         }

@@ -75,7 +75,12 @@ fn needs(doc: &Document<'_>, parent: NodeId, xq31: bool) -> Needs {
             }
             "xml-version" => any(&["1.0", "1.0:5+"]),
             "xsd-version" => any(&["1.0"]),
-            "language" | "default-language" => value == "en",
+            "language" => any(&["en", "de", "it", "fr"]),
+            "default-language" => value == "en",
+            "limits" => any(&["year_lt_0", "big_integer"]),
+            "format-integer-sequence" => {
+                any(&["١", "①", "⑴", "⒈", "Α", "α", "一"])
+            }
             "unicode-version" if !xq31 => true,
             "unicode-normalization-form" if !xq31 => {
                 value != "FULLY-NORMALIZED"
