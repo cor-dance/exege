@@ -655,7 +655,8 @@ impl<'g> Set<'_, 'g> {
             }
         } else {
             None
-        };
+        }
+        .map(std::sync::Arc::new);
         for (n, principal, input) in &inputs {
             let id = docs.add(input);
             if let Some(mode) = match d.attribute(*n, "validation").as_deref()
@@ -680,6 +681,7 @@ impl<'g> Set<'_, 'g> {
                     types.insert(nid, tn);
                 }
                 docs.set_types(id, types);
+                docs.set_schema(id, set.clone());
             }
             if *principal && source.is_none() {
                 source = Some((*n, Node::dom(id, input.document_node())));
@@ -926,8 +928,7 @@ impl<'g> Set<'_, 'g> {
             messages: messages.0.take(),
             var,
             base: base_output,
-            schema: sheet_schema
-                .or_else(|| env_grammars.map(std::sync::Arc::new)),
+            schema: sheet_schema.or(env_grammars),
         };
         self.check(result, &outcome, None)
     }

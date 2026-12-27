@@ -147,75 +147,50 @@ by which the slowest sample exceeds the fastest. Each run replaces
 `target/bench/xpath.csv`. Save a copy before changing revisions and use
 the same Rust toolchain, `exi` checkout and machine for both runs.
 
-## W3C XPath tests
+## W3C XPath and XQuery tests
 
-The opt-in runner reads the W3C FOTS 3.1 catalog. To run one test set
-from the repository root, use
+One opt-in runner reads both catalogs: the W3C's for 3.1 and the
+QT4CG's for 4.0.
 
 ```sh
 git clone --depth 1 https://github.com/w3c/qt3tests.git target/w3c-tests
-W3C_SET=fn-true cargo test --release --test w3c_xpath -- --ignored --nocapture
-```
-
-Set `W3C_TESTS` to use another checkout containing `catalog.xml`.
-Omit `W3C_SET` to run the full catalog. Record the checkout revision
-with `git -C target/w3c-tests rev-parse HEAD` when comparing runs.
-
-The runner reports failures and skips by case name. Failures make the
-command exit unsuccessfully. It supports inline XPath with an absent
-context item. It skips unsupported environments, dependencies and
-assertions. Some assertions use exege itself to evaluate XPath against
-`$result`, so the counts are a compatibility baseline for the supported
-subset. Normal Cargo tests use a small offline fixture.
-
-## W3C XQuery tests
-
-The XQuery runner reads the same catalog, with the same `W3C_TESTS` and
-`W3C_SET` variables. It uses six threads unless `W3C_JOBS` says
-otherwise.
-
-```sh
-cargo test --release --all-features --test w3c_xquery -- --ignored --nocapture
-```
-
-It reports two totals: every case that applies to XQuery 3.1, most of
-which are plain XPath, and the cases only XQuery can run. Each comes as
-a share of the cases run and of all that apply.
-
-At revision `201a6e46`:
-
-| Cases | Passed | Failed | Skipped | Of those run | Of all |
-|---|---|---|---|---|---|
-| All for XQuery 3.1 | 29983 | 96 | 1470 | 99.68% | 95.04% |
-| XQuery only | 8120 | 91 | 964 | 98.89% | 88.50% |
-
-Skipped cases need something `exege` does not have: schema import and
-`validate`, static typing, XSD 1.1, XML 1.1 and a few others. The
-runner lists them by reason. Two cases that change a large map once per
-key count as failures without being run, because each change copies the
-map.
-
-## XPath 4.0 tests
-
-`tests/w3c_xpath.rs` also runs the QT4CG catalogue, with
-
-```sh
 git clone --depth 1 https://github.com/qt4cg/qt4tests target/qt4/tests
-W3C_TESTS=target/qt4/tests W3C_XPATH_VERSION=4.0 \
-  cargo test --release --all-features --test w3c_xpath -- --ignored --nocapture
+W3C_LANG=xpath-3.1 cargo test --release --all-features --test w3c_fots -- --ignored --nocapture
+W3C_LANG=xpath-4.0 W3C_TESTS=target/qt4/tests \
+  cargo test --release --all-features --test w3c_fots -- --ignored --nocapture
 ```
 
-Set `W3C_SHARD` to `0/8` up to `7/8` to run it in parts.
+| Variable | Meaning |
+|---|---|
+| `W3C_LANG` | `xpath-3.1`, `xpath-4.0`, `xquery-3.1` (default) or `xquery-4.0` |
+| `W3C_TESTS` | The checkout with `catalog.xml`, `target/w3c-tests` by default |
+| `W3C_SET` | The name of one test set, such as `fn-true` |
+| `W3C_JOBS` | Threads, six by default |
 
-At revision `ff629d9`, 32,385 cases pass and 16 fail. The runner skips
-cases for XQuery only, for schema types, for XML 1.1 and for the EXPath
-file and binary modules. What fails:
+Failures make the command exit unsuccessfully, and the runner lists
+skipped cases by reason. Some assertions use exege itself to evaluate
+XPath against `$result`. Normal Cargo tests use a small offline fixture.
+
+At revisions `201a6e46` (3.1) and `722ef047` (4.0):
+
+| Cases | Passed | Failed | Skipped | Of those run |
+|---|---|---|---|---|
+| XPath 3.1 | 22404 | 8 | 68 | 99.96% |
+| XPath 4.0 | 33719 | 27 | 68 | 99.92% |
+| XQuery 3.1 | 31243 | 178 | 123 | 99.43% |
+| XQuery 4.0 | 47254 | 350 | 889 | 99.26% |
+
+What fails for XPath 4.0:
 
 | Cases | Reason |
 |---|---|
-| 1 | `map-to-element` with an `xml:` element name, which `exi` refuses |
-| 9 | The case has character references that only XQuery expands, extra white space in the expected XML, or a missing file |
-| 6 | The case expects something else than the current drafts or HTML say |
+| 11 | `exi` does not say what a complex type contains, or name anonymous types |
+| 2 | An element name with the prefix `xml`, which `exi` refuses |
+| 14 | The case has a missing file or stray white space, or contradicts the drafts or HTML |
+
+Skipped cases need something `exege` does not have, such as XML 1.1, or
+need it to lack something it has. The XQuery totals
+leave out the set `app-Demos`, whose case `itunes` does not finish.
 
 ## XSLT 4.0 tests
 

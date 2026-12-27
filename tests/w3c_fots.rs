@@ -1,9 +1,10 @@
-// W3C XQuery catalog runner. See README.md for the external suite.
+// W3C XPath and XQuery catalog runner. See README.md for the external
+// suite.
 //
-// It reports two numbers. The first covers every case that applies to
-// XQuery 3.1, most of which are plain XPath. The second covers the
-// cases that only XQuery can run. A case is skipped only when it needs
-// an optional feature exege does not have.
+// It reports every case that applies to the language, most of which are
+// plain XPath, and for XQuery also the cases that only XQuery can run.
+// A case is skipped only when it needs an optional feature exege does
+// not have.
 
 #![cfg(feature = "xquery")]
 
@@ -24,7 +25,9 @@ use std::{
 };
 
 use exege::xdm::{DocSet, Item, Node, Sequence};
-use exege::xpath::{DecimalFormat, DynamicContext, StaticContext};
+use exege::xpath::{
+    DecimalFormat, DynamicContext, StaticContext, parse, parse_xpath31,
+};
 use exege::xquery::Query;
 use exi::OwnedName;
 use exi::dom::{Document, NodeId};
@@ -38,6 +41,26 @@ const STACK: usize = 4 << 30;
 /// How long one case may take.
 const PATIENCE: Duration = Duration::from_secs(40);
 
+/// The language that runs the cases.
+#[derive(Clone, Copy)]
+struct Lang {
+    xpath: bool,
+    /// Whether by the rules of 3.1.
+    v31: bool,
+}
+
+impl Lang {
+    /// What the `spec` dependency of its cases names.
+    fn specs(self) -> &'static [&'static str] {
+        match (self.xpath, self.v31) {
+            (true, true) => &["XP20+", "XP30+", "XP31+", "XP31"],
+            (true, false) => &["XP20+", "XP30+", "XP31+", "XP40+", "XP40"],
+            (false, true) => &["XQ10+", "XQ30+", "XQ31+", "XQ31"],
+            (false, false) => &["XQ10+", "XQ30+", "XQ31+", "XQ40+", "XQ40"],
+        }
+    }
+}
+
 /// Why a case or set does not run.
 #[derive(Clone, Default)]
 struct Needs {
@@ -49,9 +72,11 @@ struct Needs {
     missing: Option<String>,
     /// Whether `feature staticTyping` is requested.
     static_typing: bool,
+    /// Whether to run in XPath 1.0 compatibility mode.
+    compat: bool,
 }
 
-fn needs(doc: &Document<'_>, parent: NodeId, xq31: bool) -> Needs {
+fn needs(doc: &Document<'_>, parent: NodeId, lang: Lang) -> Needs {
     let mut out = Needs::default();
     for id in elements(doc, parent) {
         if doc.node_name(id) != "dependency" {
@@ -66,25 +91,22 @@ fn needs(doc: &Document<'_>, parent: NodeId, xq31: bool) -> Needs {
             doc.attribute(id, "satisfied").as_deref() != Some("false");
         let have = match kind.as_str() {
             "spec" => {
-                let specs: &[&str] = if xq31 {
-                    &["XQ10+", "XQ30+", "XQ31+", "XQ31"]
-                } else {
-                    &["XQ10+", "XQ30+", "XQ31+", "XQ40+", "XQ40"]
-                };
-                out.other |= any(specs) != wanted;
+                out.other |= any(lang.specs()) != wanted;
                 out.xquery_only |= !value.contains("XP");
                 continue;
             }
             "xml-version" => any(&["1.0", "1.0:5+"]),
-            "xsd-version" => any(&["1.0"]),
+            "xsd-version" => any(&["1.1"]),
             "language" => any(&["en", "de", "it", "fr"]),
             "default-language" => value == "en",
             "limits" => any(&["year_lt_0", "big_integer"]),
             "format-integer-sequence" => {
                 any(&["١", "①", "⑴", "⒈", "Α", "α", "一"])
             }
-            "unicode-version" if !xq31 => true,
-            "unicode-normalization-form" if !xq31 => {
+            // The cases for 3.1 hold only for Unicode 5.2 to 7.0. They
+            // expect code points to be unassigned or uncased.
+            "unicode-version" => !lang.v31,
+            "unicode-normalization-form" => {
                 value != "FULLY-NORMALIZED"
             }
             "feature" => {
@@ -99,26 +121,27 @@ fn needs(doc: &Document<'_>, parent: NodeId, xq31: bool) -> Needs {
                     "schemaValidation",
                     "typedData",
                     "staticTyping",
-                ]) || !xq31
-                    && any(&[
-                        "advanced-uca-fallback",
-                        "dtd-validation-option",
-                        "expath-file",
-                        "fn-invisible-xml",
-                        "infoset-dtd",
-                        "namespace-axis",
-                        "non_empty_sequence_collection",
-                        "non_unicode_codepoint_collation",
-                        "olson-timezone",
-                        "simple-uca-fallback",
-                    ])
+                    "advanced-uca-fallback",
+                    "dtd-validation-option",
+                    "expath-file",
+                    "fn-invisible-xml",
+                    "infoset-dtd",
+                    "namespace-axis",
+                    "non_empty_sequence_collection",
+                    "non_unicode_codepoint_collation",
+                    "olson-timezone",
+                    "simple-uca-fallback",
+                ]) || lang.xpath
+                    && wanted
+                    && any(&["xpath-1.0-compatibility"])
                     || cfg!(feature = "xslt")
                         && any(&["fn-transform-XSLT", "fn-transform-XSLT30"])
             }
             _ => false,
         };
-        if kind == "feature" && wanted && any(&["staticTyping"]) {
-            out.static_typing = true;
+        if kind == "feature" && wanted {
+            out.static_typing |= any(&["staticTyping"]);
+            out.compat |= any(&["xpath-1.0-compatibility"]);
         }
         if have != wanted && out.missing.is_none() {
             let not = if wanted { "" } else { "no " };
@@ -135,9 +158,9 @@ fn run_case(
     case: NodeId,
     envs: &Envs,
     path: &Path,
-    xq31: bool,
+    lang: Lang,
     sandpit: Option<&Path>,
-    static_typing: bool,
+    needs: &Needs,
 ) -> Verdict {
     let base = path.parent().unwrap();
     let env = match case_env(doc, case, envs, base) {
@@ -215,6 +238,9 @@ fn run_case(
             let id = docs.add_owned(d);
             if !types.is_empty() {
                 docs.set_types(id, types);
+                if let Some(set) = &schema_set {
+                    docs.set_schema(id, set.clone());
+                }
             }
             Ok::<_, String>(Item::from(Node::dom(id, root)))
         };
@@ -222,6 +248,8 @@ fn run_case(
     for (role, path, uri, validation) in &env.sources {
         match load(path, uri, validation.as_deref()) {
             Ok(node) => sources.push((role.as_str(), node)),
+            // `fn:doc` reads it again and reports the error.
+            Err(_) if role.is_empty() => {}
             Err(e) => return Skip(format!("source: {e}")),
         }
     }
@@ -255,16 +283,21 @@ fn run_case(
     };
     let assertion = doc.first_element_child(child("result")).unwrap();
     let mut sc = StaticContext::new();
-    sc.set_xpath31_compatibility(xq31);
-    if static_typing {
+    sc.set_xpath31_compatibility(lang.v31);
+    sc.set_compat(needs.compat);
+    if needs.static_typing {
         sc = sc.with_static_typing(true);
     }
     if let Some(set) = &schema_set {
         sc = sc.with_schema(set.clone());
     }
+    let test = child("test");
+    let file = doc.attribute(test, "file").map(|file| base.join(file));
     match &env.static_base {
         Some(uri) => sc.set_base_uri(uri.as_deref()),
-        None => sc.set_base_uri(Some(&file_url(path))),
+        None => sc.set_base_uri(Some(&file_url(
+            file.as_deref().unwrap_or(path),
+        ))),
     }
     for (prefix, uri) in &env.namespaces {
         if prefix.is_empty() {
@@ -336,13 +369,26 @@ fn run_case(
         ctx = ctx.with_collection((!uri.is_empty()).then_some(uri), nodes);
     }
 
-    let test = child("test");
-    let text = match doc.attribute(test, "file") {
-        Some(file) => fs::read_to_string(base.join(file)).unwrap(),
+    let text = match file {
+        Some(file) => fs::read_to_string(file).unwrap(),
         None => doc.content(test),
     };
     // The suite leaves it to the runner to supply this collation.
     let text = text.replace(CASEBLIND, HTML_ASCII);
+    if lang.xpath {
+        let expr = if lang.v31 { parse_xpath31(&text) } else { parse(&text) };
+        let result = expr.and_then(|e| e.evaluate(&ctx));
+        let serialize = |v: &Sequence| {
+            let text = evaluate(&ctx, "serialize($result)", Some(v))?;
+            Ok(text.first().unwrap().as_atomic().unwrap().to_xpath_string())
+        };
+        return match check(
+            doc, assertion, &result, &ctx, base, Some(&serialize),
+        ) {
+            Skip(reason) => Fail(reason),
+            verdict => verdict,
+        };
+    }
     let query = Query::compile_with(&text, &sc, Some(&*modules));
     let result = query.clone().and_then(|q| q.evaluate_in(&ctx));
     let serialize = |v: &Sequence| query.clone()?.serialize(v, &ctx);
@@ -402,7 +448,7 @@ fn run_set(
     path: &Path,
     catalog_envs: &Envs,
     progress: &Mutex<Option<(String, Instant)>>,
-    xq31: bool,
+    lang: Lang,
 ) -> Report {
     let mut report = Report::default();
     let base = path.parent().unwrap();
@@ -410,7 +456,7 @@ fn run_set(
     let root = doc.root().unwrap();
     let mut envs = named_envs(&doc, base);
     envs.extend(catalog_envs.iter().cloned());
-    let set = needs(&doc, root, xq31);
+    let set = needs(&doc, root, lang);
     let cases: Vec<_> =
         elements(&doc, root).filter(|&id| doc.node_name(id) == "test-case").collect();
     let sandpit_dir = envs
@@ -425,13 +471,15 @@ fn run_set(
         });
     for case in cases {
         let label = doc.attribute(case, "name").unwrap();
-        let own = needs(&doc, case, xq31);
+        let mut own = needs(&doc, case, lang);
+        own.static_typing |= set.static_typing;
+        own.compat |= set.compat;
         if set.other || own.other {
             continue;
         }
         *progress.lock().unwrap() =
             Some((format!("{name}/{label}"), Instant::now()));
-        let verdict = match set.missing.clone().or(own.missing) {
+        let verdict = match set.missing.clone().or(own.missing.take()) {
             Some(reason) => Skip(reason),
             // A panic fails this case even if it expected an error.
             None => catch_unwind(AssertUnwindSafe(|| {
@@ -441,9 +489,9 @@ fn run_set(
                     case,
                     &envs,
                     path,
-                    xq31,
+                    lang,
                     sandpit_dir.as_deref(),
-                    set.static_typing || own.static_typing,
+                    &own,
                 )
             }))
             .unwrap_or_else(|_| Fail("panic".into())),
@@ -491,7 +539,7 @@ fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 /// Prints the failures and totals.
-fn summarize(reports: Vec<Option<Report>>, xq31: bool) -> Score {
+fn summarize(reports: Vec<Option<Report>>, lang: Lang) -> Score {
     let mut all = Report::default();
     for report in reports.into_iter().flatten() {
         for line in report.lines {
@@ -508,25 +556,75 @@ fn summarize(reports: Vec<Option<Report>>, xq31: bool) -> Score {
     for (reason, n) in reasons {
         eprintln!("SKIPPED {n}: {reason}");
     }
-    let label = if xq31 { "XQuery 3.1" } else { "XQuery 4.0" };
-    eprintln!("{}", all.all.report(label));
-    eprintln!("{}", all.xquery_only.report("XQuery only"));
+    let name = if lang.xpath { "XPath" } else { "XQuery" };
+    let version = if lang.v31 { "3.1" } else { "4.0" };
+    eprintln!("{}", all.all.report(&format!("{name} {version}")));
+    if !lang.xpath {
+        eprintln!("{}", all.xquery_only.report("XQuery only"));
+    }
     all.all
+}
+
+#[test]
+fn catalog_cases() {
+    let strings = GlobalStrings::new(GlobalConfig::new()).unwrap();
+    let xml = br#"<test-set>
+    <environment name="j"><namespace prefix="j" uri="http://www.w3.org/2005/xpath-functions"/></environment>
+    <test-case><test>1 + 2</test><result><all-of>
+    <any-of><assert-eq>4</assert-eq><assert-eq>3</assert-eq></any-of>
+    <assert-type>xs:integer</assert-type>
+    <assert-string-value>3</assert-string-value>
+    </all-of></result></test-case>
+    <test-case><test>1 idiv 0</test><result><error code="FOAR0001"/></result></test-case>
+    <test-case><test>1</test><result><assert-true/></result></test-case>
+    <test-case><environment ref="j"/><test>json-to-xml('[1]')/j:array</test>
+    <result><assert-xml><![CDATA[<array xmlns="http://www.w3.org/2005/xpath-functions"><number>1</number></array>]]></assert-xml></result></test-case>
+    <test-case><test>json-to-xml('[1]')/*/*</test><result><assert-string-value>1</assert-string-value></result></test-case>
+    <test-case><environment ref="missing"/><test>1</test></test-case>
+    </test-set>"#;
+    let doc = Document::parse_xml(&strings, xml).unwrap();
+    let base = Path::new("./cases.xml");
+    let envs = named_envs(&doc, base);
+    for (xpath, v31) in
+        [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let lang = Lang { xpath, v31 };
+        let results: Vec<_> = elements(&doc, doc.root().unwrap())
+            .filter(|&id| doc.node_name(id) == "test-case")
+            .map(|id| {
+                run_case(
+                    &strings,
+                    &doc,
+                    id,
+                    &envs,
+                    base,
+                    lang,
+                    None,
+                    &Needs::default(),
+                )
+            })
+            .collect();
+        assert!(
+            matches!(
+                results.as_slice(),
+                [Pass, Pass, Fail(_), Pass, Pass, Skip(_)]
+            ),
+            "{results:?}"
+        );
+    }
 }
 
 #[test]
 #[ignore = "requires a local W3C FOTS checkout"]
 fn w3c_catalog() {
-    let dir = std::env::var("W3C_TESTS")
-        .unwrap_or_else(|_| "target/w3c-tests".into());
-    let dir = Path::new(&dir);
+    let dir = &suite();
     let filter = std::env::var("W3C_SET").ok();
-    let version =
-        std::env::var("W3C_XQUERY_VERSION").unwrap_or_else(|_| "3.1".into());
-    let xq31 = match version.as_str() {
-        "3.1" => true,
-        "4.0" => false,
-        _ => panic!("W3C_XQUERY_VERSION must be 3.1 or 4.0"),
+    let lang = match std::env::var("W3C_LANG").as_deref() {
+        Err(_) | Ok("xquery-3.1") => Lang { xpath: false, v31: true },
+        Ok("xquery-4.0") => Lang { xpath: false, v31: false },
+        Ok("xpath-3.1") => Lang { xpath: true, v31: true },
+        Ok("xpath-4.0") => Lang { xpath: true, v31: false },
+        Ok(other) => panic!("W3C_LANG cannot be {other}"),
     };
     let workers = std::env::var("W3C_JOBS")
         .map_or(6, |n| n.parse().expect("W3C_JOBS is a number"));
@@ -557,7 +655,7 @@ fn w3c_catalog() {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some((name, path)) = sets.get(i) else { break };
                     let report =
-                        run_set(&strings, name, path, &envs, progress, xq31);
+                        run_set(&strings, name, path, &envs, progress, lang);
                     send.send((i, report)).unwrap();
                 }
             };
@@ -590,14 +688,14 @@ fn w3c_catalog() {
                 && (done + stuck.len() == sets.len()
                     || (left && stuck.len() == workers))
             {
-                summarize(reports, xq31);
+                summarize(reports, lang);
                 for label in stuck {
                     eprintln!("{label} does not finish; its set is missing");
                 }
                 std::process::exit(1);
             }
         }
-        summarize(reports, xq31)
+        summarize(reports, lang)
     });
     assert!(score.total() > 0, "no cases selected");
     assert_eq!(score.failed, 0);

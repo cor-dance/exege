@@ -50,14 +50,11 @@ pub struct Env {
     pub context_item: Option<String>,
     pub collections: Vec<Collection>,
     pub sandpit: Option<PathBuf>,
-    /// Something only the XQuery runner sets up.
-    pub xquery_only: Option<&'static str>,
 }
 
 /// A collection's URI, empty for the default, with its files and
 /// queries.
 #[derive(Clone)]
-#[allow(dead_code)] // Only the XQuery runner reads these.
 pub struct Collection {
     pub uri: String,
     pub files: Vec<(PathBuf, Option<String>)>,
@@ -69,6 +66,24 @@ pub type Format = (Option<(String, String)>, Vec<(String, String)>);
 
 /// Named environments, each parsed or with the reason it is skipped.
 pub type Envs = Vec<(String, Result<Env, String>)>;
+
+/// The directory of the suite.
+pub fn suite() -> PathBuf {
+    std::env::var_os("W3C_TESTS")
+        .map_or_else(|| "target/w3c-tests".into(), PathBuf::from)
+}
+
+/// The suite's copies of the schemas for what functions return.
+fn fn_schemas() -> impl Iterator<Item = PathBuf> {
+    [
+        "fn/json-to-xml/schema-for-json.xsd",
+        "fn/analyze-string/analyze-string.xsd",
+        "fn/csv-to-xml/schema-for-csv.xsd",
+    ]
+    .into_iter()
+    .map(|file| suite().join(file))
+    .filter(|path| path.exists())
+}
 
 pub fn environment(
     doc: &Document<'_>,
@@ -84,11 +99,16 @@ pub fn environment(
                 attr(child, "prefix").unwrap_or_default(),
                 attr(child, "uri").unwrap_or_default(),
             )),
-            // The fn namespace schema describes json-to-xml output.
-            // Push it if the environment gives a file, otherwise skip it.
+            // The environment may leave out the file of the schema for
+            // the fn namespace.
             "schema" if attr(child, "uri").as_deref() == Some(FN_NS) => {
-                if let Some(file) = attr(child, "file") {
-                    env.schemas.push((FN_NS.into(), base.join(file)));
+                match attr(child, "file") {
+                    Some(file) => {
+                        env.schemas.push((FN_NS.into(), base.join(file)));
+                    }
+                    None => env.schemas.extend(
+                        fn_schemas().map(|path| (FN_NS.into(), path)),
+                    ),
                 }
             }
             "schema" => {
@@ -114,8 +134,8 @@ pub fn environment(
             )),
             "source" if attr(child, "file").is_some() => {
                 let role = attr(child, "role").unwrap_or_default();
-                let by_uri = role.is_empty() && attr(child, "uri").is_some();
-                if role != "." && !role.starts_with('$') && !by_uri {
+                if !matches!(role.as_str(), "" | ".") && !role.starts_with('$')
+                {
                     return Err(format!("source role {role:?}"));
                 }
                 env.sources.push((
@@ -144,11 +164,9 @@ pub fn environment(
                 if attr(child, "default").as_deref() == Some("true") {
                     env.default_collation = attr(child, "uri");
                 }
-                env.xquery_only = Some("environment collation");
             }
             "context-item" => {
                 env.context_item = attr(child, "select");
-                env.xquery_only = Some("environment context-item");
             }
             "collection" => {
                 let mut c = Collection {
@@ -167,7 +185,6 @@ pub fn environment(
                     }
                 }
                 env.collections.push(c);
-                env.xquery_only = Some("environment collection");
             }
             "decimal-format" => {
                 let mut name = None;
@@ -226,13 +243,11 @@ pub const CASEBLIND: &str =
 pub const HTML_ASCII: &str = "http://www.w3.org/2005/xpath-functions/collation/html-ascii-case-insensitive";
 
 /// The modules and schemas a case supplies, by namespace and location.
-#[cfg(feature = "xquery")]
 pub struct Modules {
     modules: Vec<(String, String, PathBuf)>,
     schemas: Vec<(String, PathBuf)>,
 }
 
-#[cfg(feature = "xquery")]
 impl Modules {
     pub fn new(
         doc: &Document<'_>,
@@ -258,7 +273,6 @@ impl Modules {
     }
 }
 
-#[cfg(feature = "xquery")]
 pub fn collect_schema_files(
     path: &Path,
     out: &mut Vec<(String, Vec<u8>)>,
@@ -300,7 +314,6 @@ pub fn collect_schema_files(
     Ok(())
 }
 
-#[cfg(feature = "xquery")]
 impl exege::xquery::ModuleResolver for Modules {
     fn modules(
         &self,
@@ -347,14 +360,8 @@ impl exege::xquery::ModuleResolver for Modules {
             }
         }
         if out.is_empty() && uri == FN_NS {
-            for rel in [
-                "target/qt4/tests/fn/json-to-xml/schema-for-json.xsd",
-                "target/qt4/tests/fn/analyze-string/analyze-string.xsd",
-            ] {
-                let p = Path::new(rel);
-                if p.exists() {
-                    let _ = collect_schema_files(p, &mut out);
-                }
+            for path in fn_schemas() {
+                let _ = collect_schema_files(&path, &mut out);
             }
         }
         Ok(out)
