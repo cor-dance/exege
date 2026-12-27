@@ -814,7 +814,7 @@ pub(super) fn decode(data: &[u8], encoding: Option<&str>) -> Option<String> {
             let b = [b[0], b[1]];
             if big { u16::from_be_bytes(b) } else { u16::from_le_bytes(b) }
         });
-        (data.len() % 2 == 0).then_some(())?;
+        data.len().is_multiple_of(2).then_some(())?;
         char::decode_utf16(units).collect::<core::result::Result<_, _>>().ok()
     };
     match data {

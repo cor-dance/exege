@@ -1641,7 +1641,7 @@ impl<'g> XsltHost<'_, '_, 'g> {
 pub(crate) const SYSTEM_PROPERTIES: &[(&str, &str)] = &[
     ("version", "4.0"),
     ("vendor", "exege"),
-    ("vendor-url", "https://github.com/arcriley/exege"),
+    ("vendor-url", "https://github.com/cor-dance/exege"),
     ("product-name", "exege"),
     ("product-version", env!("CARGO_PKG_VERSION")),
     ("is-schema-aware", if cfg!(feature = "xml") { "yes" } else { "no" }),

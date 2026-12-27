@@ -8,7 +8,7 @@ relationship to `exi`, and what is still open.
 
 - `exege` is a Rust crate targeting the W3C **XPath 4.0, XQuery 4.0,
   and XSLT 4.0** drafts, built on `exi`.
-- Hosted at https://github.com/arcriley/exege
+- Hosted at https://github.com/cor-dance/exege
 - License `MIT OR Apache-2.0`.
 - Edition 2024, `rust-version = "1.87"`.
 - One crate with features, no workspace.

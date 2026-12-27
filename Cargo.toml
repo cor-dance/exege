@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.87"
 license = "MIT OR Apache-2.0"
 description = "XPath, XSLT, and XQuery built on exi"
-repository = "https://github.com/arcriley/exege"
+repository = "https://github.com/cor-dance/exege"
 include = [
     "/src/**",
     "/README.md",

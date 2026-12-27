@@ -2476,6 +2476,7 @@ fn ixml_names_may_end_with_a_full_stop() {
 }
 
 #[test]
+#[cfg(feature = "xml")]
 fn following_and_preceding_start_at_attributes_and_namespaces() {
     let strings = pool();
     let xml =

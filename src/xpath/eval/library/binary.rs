@@ -200,7 +200,7 @@ pub(crate) fn decode_bytes(bytes: &[u8], enc: Encoding) -> Result<String> {
 }
 
 fn decode_utf16(bytes: &[u8], big_endian: bool) -> Result<String> {
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return Err(bin_err(
             "conversion-error",
             "odd byte count in UTF-16 input",
