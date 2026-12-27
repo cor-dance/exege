@@ -2697,3 +2697,53 @@ fn element_to_map_uses_schema_types() {
         assert_eq!(same.to_xpath_string(), "true", "{expr}");
     }
 }
+
+/// XPath 4.0, `schema-element()`: `nillable` counts where the node's own name is
+/// declared, not at the head of its substitution group.
+#[cfg(all(feature = "std", feature = "xml"))]
+#[test]
+fn schema_element_uses_the_declaration_of_the_node() {
+    let xsd = br#"<xs:schema
+      xmlns:xs="http://www.w3.org/2001/XMLSchema">
+      <xs:element name="h1" type="xs:date" nillable="true"/>
+      <xs:element name="h2" type="xs:date" nillable="true"/>
+      <xs:element name="no" substitutionGroup="h1 h2" type="xs:date"/>
+      <xs:element name="yes" substitutionGroup="h1 h2" type="xs:date"
+        nillable="true"/>
+      <xs:element name="own" substitutionGroup="h1 h2"><xs:simpleType>
+        <xs:restriction base="xs:date"/></xs:simpleType></xs:element>
+      <xs:element name="r"><xs:complexType><xs:sequence>
+        <xs:element name="no" type="xs:date" nillable="true"/>
+        <xs:element name="yes" type="xs:date" nillable="true"/>
+      </xs:sequence></xs:complexType></xs:element>
+    </xs:schema>"#;
+    let xml = br#"<r xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+      <no xsi:nil="true"/><yes xsi:nil="true"/></r>"#;
+    let strings = pool();
+    let set = exi::grammar::GrammarSet::from_xsd(xsd).unwrap();
+    let set = std::sync::Arc::new(set);
+    let doc = Document::parse_xml(&strings, xml).unwrap();
+    let found = {
+        let grammars = set.attach(&strings).unwrap();
+        doc.validate(&grammars, exi::validate::ValidationMode::Strict)
+    };
+    let found = found.unwrap();
+    let node = doc.document_node();
+    let mut docs = DocSet::new().with_strings(&strings);
+    let id = docs.add_validated(doc, found, set.clone());
+    let ctx = DynamicContext::new(docs)
+        .with_static(StaticContext::new().with_schema(set))
+        .with_context_item(exege::xdm::Node::dom(id, node).into());
+    for head in ["h1", "h2"] {
+        let expr = format!("//schema-element({head}) ! name()");
+        let value = parse(&expr).unwrap().evaluate(&ctx).unwrap();
+        let names: Vec<_> = value
+            .iter()
+            .map(|i| i.as_atomic().unwrap().to_xpath_string())
+            .collect();
+        assert_eq!(names, ["yes"], "{head}");
+    }
+    // Without validation, a node does not have the unnamed type.
+    let expr = "parse-xml('<own>2026-01-02</own>')/schema-element(h1)";
+    assert!(parse(expr).unwrap().evaluate(&ctx).unwrap().is_empty());
+}

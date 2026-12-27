@@ -1256,6 +1256,14 @@ impl<'d, 'g> TreeView<'d, 'g> {
         Some((detached.schema.as_ref()?, *detached.type_ids.get(&id)?))
     }
 
+    /// Whether a node may have a type without a name that was not kept:
+    /// XSLT result trees have the names of types only.
+    pub(crate) fn may_have_lost_type(&self, id: NodeId) -> bool {
+        self.type_annotation(id).is_none()
+            && self.has_types()
+            && self.detached.is_some_and(|d| d.type_ids.is_empty())
+    }
+
     /// What the type that validation gave a node contains.
     pub(crate) fn type_content(&self, id: NodeId) -> Option<TypeContent> {
         match self.schema_type(id)? {

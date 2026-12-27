@@ -74,6 +74,9 @@ All notable changes to `exege` are documented in this file.
 
 ### Fixed
 
+- `schema-element(E)` looks at the declaration of the node's own name for
+  `nillable` and the type, not at `E`, and does not match an untyped node
+  when that type has no name.
 - XPath 3.1: `xs:error` and `xs:dateTimeStamp` are known, a `let` clause
   cannot follow another without a comma, `castable` refuses functions
   with `FOTY0013`, `fn:format-integer` takes modifiers such as `o(-er)`,

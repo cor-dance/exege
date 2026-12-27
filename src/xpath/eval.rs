@@ -4771,28 +4771,39 @@ pub(crate) fn match_node_test(
                 return false;
             }
             let Ok(name) = sc.resolve_element_name(q) else { return false };
-            let n = name.as_name();
+            let head = name.as_name();
             let Some(schema) = sc.schema.as_deref() else { return false };
+            let Some(n) = view.node_name(*id) else { return false };
+            if !schema.substitutes(
+                n.uri(),
+                n.local_name(),
+                head.uri(),
+                head.local_name(),
+            ) {
+                return false;
+            }
+            // The rest is about the declaration of the node's own name,
+            // not of the head of the substitution group.
             let Some(decl) = schema.global_element(n.uri(), n.local_name())
             else {
                 return false;
             };
-            let matches_name = view.node_name(*id).is_some_and(|vn| {
-                schema.substitutes(
-                    vn.uri(),
-                    vn.local_name(),
-                    n.uri(),
-                    n.local_name(),
-                )
-            });
-            if !matches_name {
-                return false;
-            }
             if view.is_nilled(*id) && !decl.nillable {
                 return false;
             }
             match decl.type_name {
-                None => true,
+                // A type without a name is known by its id only.
+                None => match view.schema_type(*id) {
+                    Some((set, crate::xdm::tree::SchemaType::Type(ty))) => {
+                        !core::ptr::eq(&**set, schema)
+                            || core::iter::successors(Some(ty), |t| {
+                                schema.type_base(*t)
+                            })
+                            .take(256)
+                            .any(|t| t == decl.ty)
+                    }
+                    _ => view.may_have_lost_type(*id),
+                },
                 Some(expected) => type_derives_from(
                     view.type_annotation(*id),
                     &expected,
