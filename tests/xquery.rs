@@ -262,7 +262,9 @@ fn xquery_40_features() {
         "14"
     );
     assert_eq!(text("let $x := 3 trace 'x' return $x + 1").unwrap(), "4");
-    assert_eq!(text("try { 42 } finally { 99 }").unwrap(), "42");
+    assert_eq!(text("try { 42 } finally { () }").unwrap(), "42");
+    // What `finally` returns must be empty (XQTY0153).
+    assert_eq!(text("try { 42 } finally { 99 }"), Err(ErrorCode::Xqty0153));
     assert_eq!(
         text(
             "try { 1 idiv 0 } catch * { local-name-from-QName($err:map?code) }"
