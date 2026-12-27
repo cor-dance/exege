@@ -1425,12 +1425,60 @@ impl<'a> Parser<'a> {
         Ok(expr)
     }
 
+    fn starts_direct_elem(&self) -> bool {
+        let Some(tok) = self.peek() else {
+            return false;
+        };
+        if tok.kind != TokenKind::Lt {
+            return false;
+        }
+        let rest = &self.lex.src[tok.start + 1..];
+        let mut chars = rest.chars();
+        let Some(ch) = chars.next() else {
+            return false;
+        };
+        // A direct constructor starts immediately after `<` with a
+        // name, comment (`<!--`), PI (`<?`), or CDATA (`<![`).
+        if matches!(ch, '!' | '?') {
+            return true;
+        }
+        if !(ch.is_ascii_alphabetic() || ch == '_' || !ch.is_ascii()) {
+            return false;
+        }
+        // Skip the tag name and see if the next token looks like tag
+        // syntax (`>`, `/>`, or attribute name `=`) rather than an
+        // expression operator like `/<a div 3`.
+        let after = rest
+            .trim_start_matches(|c: char| {
+                c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')
+            });
+        if after.starts_with('>') || after.starts_with("/>") {
+            return true;
+        }
+        let after_ws = after.trim_start_matches([' ', '\t', '\r', '\n']);
+        if after_ws.len() == after.len() {
+            return false;
+        }
+        let after_attr = after_ws.trim_start_matches(|c: char| {
+            c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')
+        });
+        after_attr.trim_start_matches([' ', '\t', '\r', '\n']).starts_with('=')
+    }
+
     fn starts_relative_step(&self) -> bool {
-        (self.is_xquery()
-            && matches!(
+        let xq_step = if self.is_31() {
+            matches!(
                 self.peek_kind(),
                 Some(TokenKind::Lt | TokenKind::StringConstructor)
-            ))
+            )
+        } else {
+            self.starts_direct_elem()
+                || matches!(
+                    self.peek_kind(),
+                    Some(TokenKind::StringConstructor)
+                )
+        };
+        (self.is_xquery() && xq_step)
             || matches!(
                 self.peek_kind(),
                 Some(
@@ -1791,7 +1839,22 @@ impl<'a> Parser<'a> {
                     self.advance(1);
                     return Ok(Expr::Literal(Atomic::QName(name)));
                 }
-                Ok(Expr::QName(self.var_name()?))
+                let q = self.parse_qname()?;
+                #[cfg(feature = "xquery")]
+                if let Some(xq) = &self.xq {
+                    if let QNameRef::Prefixed {
+                        prefix: Some(p),
+                        local,
+                    } = &q
+                    {
+                        let uri = xq.uri(p)?;
+                        let name = exi::OwnedName::new(&uri, local)
+                            .with_prefix(p);
+                        return Ok(Expr::Literal(Atomic::QName(name)));
+                    }
+                    return Ok(Expr::QName(xq.resolve(q, NameUse::Plain)?));
+                }
+                Ok(Expr::QName(q))
             }
             Some(TokenKind::Template(parts)) => {
                 let mut args = vec![Expr::Literal(Atomic::string(""))];
@@ -2324,7 +2387,11 @@ impl<'a> Parser<'a> {
                 };
                 if self.eat(&TokenKind::Comma) {
                     let type_name = self.type_name()?;
-                    let nillable = self.eat(&TokenKind::Question);
+                    let nillable = if name.as_ref() == "element" {
+                        self.eat(&TokenKind::Question)
+                    } else {
+                        false
+                    };
                     NodeTest::Typed {
                         test: Box::new(test),
                         type_name,

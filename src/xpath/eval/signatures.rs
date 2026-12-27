@@ -672,7 +672,11 @@ pub(super) fn matches(
                 let open = (0..bound.len()).filter(|&i| bound[i].is_none());
                 return Ok(open.zip(params).all(|(i, p)| {
                     f.param(i).is_none_or(|a| fits(p, a, ctx))
-                }) && subtype(&f.signature.ret, ret));
+                }) && subtype_ctx(
+                    &f.signature.ret,
+                    ret,
+                    Some(&ctx.static_ctx),
+                ));
             }
             Some(Callable::Named { name, .. }) if !ctx.static_ctx.xpath31 => {
                 let q = name.as_name();
@@ -691,7 +695,11 @@ pub(super) fn matches(
                     return Ok(params.iter().enumerate().all(|(i, p)| {
                         f.param(i).is_none_or(|a| fits(p, a, ctx))
                     }) && (never
-                        || subtype(&f.signature.ret, ret)));
+                        || subtype_ctx(
+                            &f.signature.ret,
+                            ret,
+                            Some(&ctx.static_ctx),
+                        )));
                 }
             }
             Some(Callable::Named { name, .. })

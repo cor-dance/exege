@@ -703,16 +703,39 @@ impl StaticContext {
                     .collect::<Result<_>>()?,
                 ret: Box::new(self.expand_sequence_type(ret)?),
             },
-            ItemType::Node(NodeTest::Element(Some(NameTest::Name(q)))) => {
+            ItemType::Node(t) => ItemType::Node(self.expand_node_test(t)?),
+            other => other.clone(),
+        })
+    }
+
+    fn expand_node_test(&self, test: &NodeTest) -> Result<NodeTest> {
+        Ok(match test {
+            NodeTest::Element(Some(NameTest::Name(q))) => {
                 let name = self.resolve_element_name(q)?;
                 let q = name.as_name();
-                let name = QNameRef::Braced {
+                NodeTest::Element(Some(NameTest::Name(QNameRef::Braced {
                     uri: q.uri().into(),
                     local: q.local_name().into(),
-                };
-                let name = NameTest::Name(name);
-                ItemType::Node(NodeTest::Element(Some(name)))
+                })))
             }
+            NodeTest::Element(Some(NameTest::PrefixWildcard(p))) => {
+                let uri = self.namespace_uri(p).ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Xpst0081,
+                        format!("unbound prefix '{p}'"),
+                    )
+                })?;
+                NodeTest::Element(Some(NameTest::UriWildcard(uri.into())))
+            }
+            NodeTest::Document(Some(inner)) => {
+                NodeTest::Document(Some(Box::new(self.expand_node_test(inner)?)))
+            }
+            NodeTest::Choice(tests) => NodeTest::Choice(
+                tests
+                    .iter()
+                    .map(|t| self.expand_node_test(t))
+                    .collect::<Result<_>>()?,
+            ),
             other => other.clone(),
         })
     }
@@ -2905,6 +2928,11 @@ fn eval_cast_single(
         );
     }
     if let Some(item) = ty.item.as_deref() {
+        if let ItemType::Choice(types) = item {
+            for t in types {
+                validate_cast_item(t, ctx)?;
+            }
+        }
         if !ctx.static_ctx.xpath31 {
             return coerce::cast(seq, item, ty.optional, ctx);
         }
@@ -2991,6 +3019,37 @@ fn eval_cast_single(
     eval_xs_cast(qn.as_name().local_name(), core::slice::from_ref(seq), ctx)
 }
 
+fn validate_cast_item(
+    item: &ItemType,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<()> {
+    match item {
+        ItemType::Atomic(name) => {
+            let qn = ctx.static_ctx.resolve_element_name(name)?;
+            if qn.as_name().uri() == XS_NS
+                && matches!(
+                    qn.as_name().local_name(),
+                    "NOTATION" | "anyAtomicType"
+                )
+            {
+                return Err(Error::new(
+                    ErrorCode::Xpst0080,
+                    "invalid cast target",
+                ));
+            }
+            Ok(())
+        }
+        ItemType::Choice(types) => {
+            for t in types {
+                validate_cast_item(t, ctx)?;
+            }
+            Ok(())
+        }
+        ItemType::Enum(_) => Ok(()),
+        _ => Err(Error::new(ErrorCode::Xpst0080, "invalid cast target")),
+    }
+}
+
 /// Casts to an XPath 4.0 item type: a choice, in the order given, an
 /// enumeration, or a type the coercion rules convert to.
 fn cast_item(
@@ -3002,6 +3061,11 @@ fn cast_item(
     if let ItemType::Atomic(name) = item {
         let ty = SingleType { name: name.clone(), item: None, optional };
         return eval_cast_single(seq, &ty, ctx);
+    }
+    if let ItemType::Choice(types) = item {
+        for t in types {
+            validate_cast_item(t, ctx)?;
+        }
     }
     if optional && seq.is_empty() {
         return Ok(Sequence::empty());
@@ -6668,7 +6732,10 @@ fn eval_engine_call<'g>(
             let name = q.as_name();
             Ok(match local {
                 "local-name-from-QName" => {
-                    Sequence::from(Atomic::string(name.local_name()))
+                    Sequence::from(Atomic::DerivedString(
+                        name.local_name().into(),
+                        crate::xdm::DerivedStringType::NcName,
+                    ))
                 }
                 "namespace-uri-from-QName" => {
                     Sequence::from(Atomic::any_uri(name.uri()))
@@ -6676,7 +6743,12 @@ fn eval_engine_call<'g>(
                 _ => name
                     .prefix()
                     .filter(|p| !p.is_empty())
-                    .map(|s| Sequence::from(Atomic::string(s)))
+                    .map(|s| {
+                        Sequence::from(Atomic::DerivedString(
+                            s.into(),
+                            crate::xdm::DerivedStringType::NcName,
+                        ))
+                    })
                     .unwrap_or_default(),
             })
         }

@@ -350,7 +350,10 @@ fn json_to_xml<'g>(
 ) -> Result<Sequence> {
     let checked = checked_options(options_seq, &JSON_TO_XML, ctx)?;
     let map = options(checked.as_ref().or(options_seq))?;
-    let (mut opts, fallback) = json_options(map, Duplicates::Retain)?;
+    let validate = bool_option(map, "validate")? == Some(true);
+    let default_dups =
+        if validate { Duplicates::Reject } else { Duplicates::Retain };
+    let (mut opts, fallback) = json_options(map, default_dups)?;
     // XML 1.1 has these characters, but `fallback` replaces them.
     opts.controls = !ctx.static_ctx.xpath31 && fallback.is_none();
     // The XML form can repeat keys, so it has no use-last (§17.5.3).
@@ -360,7 +363,12 @@ fn json_to_xml<'g>(
             "json-to-xml has no use-last option",
         ));
     }
-    let validate = bool_option(map, "validate")? == Some(true);
+    if validate && opts.duplicates == Duplicates::Retain {
+        return Err(Error::new(
+            ErrorCode::Fojs0005,
+            "json-to-xml cannot retain duplicates when validate is true",
+        ));
+    }
     let Some(text) = input_text(text, ctx)? else {
         return Ok(Sequence::empty());
     };

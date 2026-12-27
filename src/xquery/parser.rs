@@ -809,10 +809,29 @@ impl Parser<'_> {
                 })));
             }
         }
-        if !self.source().starts_with("(#") {
+        let starts_pragma = |s: &str| {
+            let Some(rest) = s.strip_prefix("(#") else {
+                return false;
+            };
+            let Some((body, _)) = rest.split_once("#)") else {
+                return false;
+            };
+            let name = body.trim_start_matches([' ', '\t', '\r', '\n']);
+            let after_name = if let Some(r) = name.strip_prefix("Q{") {
+                r.find('}').map(|i| &r[i + 1..]).unwrap_or("")
+            } else {
+                name
+            };
+            let token = after_name
+                .split([' ', '\t', '\r', '\n'])
+                .next()
+                .unwrap_or("");
+            crate::xdm::lexical::split_qname(token).is_some()
+        };
+        if !starts_pragma(self.source()) {
             return Ok(None);
         }
-        while self.source().starts_with("(#") {
+        while starts_pragma(self.source()) {
             self.pragma()?;
         }
         match self.enclosed()? {

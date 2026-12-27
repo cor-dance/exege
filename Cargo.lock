@@ -37,7 +37,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "exege"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "exi",
  "html5ever",
@@ -46,7 +46,9 @@ dependencies = [
 
 [[package]]
 name = "exi"
-version = "0.4.0"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c6fa15a4c4d0f7d5d20346438ce8023e0fd8b73c1f0422379a560d6751010ef"
 dependencies = [
  "flate2",
  "hashbrown",

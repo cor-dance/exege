@@ -1297,20 +1297,23 @@ fn properties() -> Sequence {
         }
     };
     add("xpath-version", decimal("4.0"));
-    add("xsd-version", decimal("1.1"));
+    add("xsd-version", decimal("1.0"));
     add("product-name", Some(Atomic::string("exege")));
     add("product-version", Some(Atomic::string(env!("CARGO_PKG_VERSION"))));
     for (name, has) in [
-        ("schema-aware", false),
-        ("accepts-typed-data", false),
+        ("schema-aware", cfg!(feature = "xml")),
+        ("accepts-typed-data", true),
         ("supports-xinclude", false),
         ("supports-dtd-validation", cfg!(feature = "xml")),
         ("supports-dtd-attribute-typing", cfg!(feature = "xml")),
         ("supports-invisible-xml", true),
         ("supports-dynamic-xquery", cfg!(feature = "xquery")),
         ("supports-dynamic-xslt", cfg!(feature = "xslt")),
-        ("supports-binary-library", false),
-        ("supports-file-library", false),
+        ("supports-binary-library", true),
+        (
+            "supports-file-library",
+            cfg!(all(feature = "std", not(target_arch = "wasm32"))),
+        ),
         ("supports-arithmetic-mode-decimal", false),
     ] {
         add(name, Some(Atomic::boolean(has)));

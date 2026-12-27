@@ -603,6 +603,7 @@ fn component(
     zone: Option<&str>,
     xpath31: bool,
     german: bool,
+    iso_cal: bool,
 ) -> Result<String> {
     let marker: String =
         marker.chars().filter(|c| !c.is_ascii_whitespace()).collect();
@@ -631,6 +632,7 @@ fn component(
     let ordinal = token.ends_with('o');
     let token = token.strip_suffix('o').unwrap_or(token);
     let value = match key {
+        'Y' if dt.year <= 0 && !iso_cal && !xpath31 => (1 - dt.year) as u64,
         'Y' => dt.year.unsigned_abs(),
         'M' => dt.month.into(),
         'D' => dt.day.into(),
@@ -846,11 +848,13 @@ pub(super) fn date(
             out.push_str("[Language: en]");
         }
     }
+    let mut iso_cal = false;
     if let Some(calendar) = args.get(3).filter(|v| !v.is_empty()) {
         let calendar = opt_string(calendar, ctx)?;
         let name = calendar.strip_prefix("Q{}").unwrap_or(&calendar);
         match name {
-            "AD" | "ISO" => (),
+            "AD" => (),
+            "ISO" => iso_cal = true,
             "AH" | "AME" | "AM" | "AP" | "AS" | "BE" | "CB" | "CE" | "CL"
             | "CS" | "EE" | "FE" | "JE" | "KE" | "KY" | "ME" | "MS" | "NS"
             | "OS" | "RS" | "SE" | "SH" | "SS" | "TE" | "VE" | "VS" => {
@@ -884,6 +888,7 @@ pub(super) fn date(
                 zone.as_deref(),
                 ctx.static_ctx.xpath31,
                 german,
+                iso_cal,
             )?);
             rest = next;
         }
