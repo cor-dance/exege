@@ -74,6 +74,8 @@ All notable changes to `exege` are documented in this file.
 
 ### Fixed
 
+- XSLT: `xsl:source-document` and `xsl:merge-source` validate their
+  documents when `validation` or `type` asks for it. Both were ignored.
 - `schema-element(E)` looks at the declaration of the node's own name for
   `nillable` and the type, not at `E`, and does not match an untyped node
   when that type has no name.

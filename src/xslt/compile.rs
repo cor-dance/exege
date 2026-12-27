@@ -225,6 +225,7 @@ pub struct AccumulatorRule {
 #[derive(Clone, Debug)]
 pub struct MergeSource {
     pub(crate) accumulators: Option<Vec<OwnedName>>,
+    pub(crate) validation: ValidationSpec,
     pub name: Option<Box<str>>,
     pub for_each_item: Option<Expr>,
     pub for_each_source: Option<Expr>,
@@ -7194,6 +7195,15 @@ fn compile_merge(
                     "both for-each-item and for-each-source",
                 ));
             }
+            let validation = source_validation(child, view, &st)?;
+            if for_each_source.is_none()
+                && validation != ValidationSpec::default()
+            {
+                return Err(Error::new(
+                    ErrorCode::Xtse0020,
+                    "validation without for-each-source",
+                ));
+            }
             let name: Option<Box<str>> =
                 doc.attribute(child, "name").map(|n| n.trim().into());
             if name.is_some() && sources.iter().any(|s| s.name == name) {
@@ -7230,6 +7240,7 @@ fn compile_merge(
             }
             sources.push(MergeSource {
                 accumulators: applicable(child, view)?,
+                validation,
                 name,
                 for_each_item,
                 for_each_source,
@@ -8303,7 +8314,7 @@ fn compile_xsl_instr(
                     ));
                 })?;
             }
-            let validation = parse_validation_spec(el, true, view, &state)?;
+            let validation = source_validation(el, view, &state)?;
             Instruction::SourceDocument {
                 accumulators: applicable(el, view)?,
                 href: avt(&href, el, view, &state)?,
@@ -8800,6 +8811,17 @@ fn parse_validation(raw: &str) -> Result<Validation> {
             format!("invalid validation mode '{raw}'"),
         )),
     }
+}
+
+/// The validation of xsl:source-document and xsl:merge-source, on
+/// which `default-validation` has no effect (XSLT 4.0 §25.1).
+fn source_validation(
+    el: NodeId,
+    view: &TreeView<'_, '_>,
+    state: &CompileState,
+) -> Result<ValidationSpec> {
+    let state = CompileState { default_validation: None, ..state.clone() };
+    parse_validation_spec(el, true, view, &state)
 }
 
 fn parse_validation_spec(

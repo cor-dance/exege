@@ -4456,9 +4456,13 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     let ictx =
                         local_ctx.clone().with_static(static_ctx.clone());
                     let uri = href.evaluate_with_host(&ictx, self.host)?;
-                    let node =
-                        source_document(&uri, accumulators, &ictx, self.host)?;
-                    let _ = validation;
+                    let node = source_document(
+                        &uri,
+                        accumulators,
+                        validation,
+                        &ictx,
+                        self.host,
+                    )?;
                     let fctx = ictx.with_focus(node, 1, 1);
                     self.exec_body(body, &fctx, mode, tunnel_params, builder)?;
                 }
@@ -6406,8 +6410,13 @@ fn eval_seq_body<'d, 'g>(
             } => {
                 let ictx = ctx.clone().with_static(static_ctx.clone());
                 let uri = href.evaluate_with_host(&ictx, host)?;
-                let node = source_document(&uri, accumulators, &ictx, host)?;
-                let _ = validation;
+                let node = source_document(
+                    &uri,
+                    accumulators,
+                    validation,
+                    &ictx,
+                    host,
+                )?;
                 let mut fctx = ctx.with_focus(node, 1, 1);
                 out = out.concat(eval_seq_body(body, &mut fctx, host)?);
             }
@@ -6814,6 +6823,7 @@ fn merge_groups<'g>(
                         let node = source_document(
                             &sctx.item_string(uri)?,
                             &source.accumulators,
+                            &source.validation,
                             &sctx,
                             host,
                         )?;
@@ -6983,12 +6993,19 @@ fn doc_node<'g>(
 fn source_document<'g>(
     uri: &str,
     accumulators: &Option<Vec<OwnedName>>,
+    validation: &ValidationSpec,
     ctx: &DynamicContext<'_, 'g>,
     host: &XsltHost<'_, '_, 'g>,
 ) -> Result<Item> {
-    let node = doc_node(uri, ctx, host)?;
-    if let (Item::Node(n), Some(allowed)) = (&node, accumulators) {
-        host.cache.applicable.borrow_mut().insert(n.doc_id(), allowed.clone());
+    let mut node = doc_node(uri, ctx, host)?;
+    let Item::Node(n) = &node else { return Ok(node) };
+    let id = validated_document(n.doc_id(), validation, ctx, host)?;
+    if id != n.doc_id() {
+        let root = ctx.view(id)?.document().document_node();
+        node = Node::dom(id, root).into();
+    }
+    if let Some(allowed) = accumulators {
+        host.cache.applicable.borrow_mut().insert(id, allowed.clone());
     }
     Ok(node)
 }
@@ -7946,9 +7963,43 @@ fn apply_validation(
         }
         _ => {}
     }
+    if let Some(name) = checks_nothing(spec) {
+        if name.as_name().local_name() == "untyped" {
+            strip_subtree_types(builder.dst, id, &mut builder.types);
+        }
+        builder.types.insert(id, name.clone());
+        return Ok(());
+    }
+    let res = validate_element(builder.dst, id, schema, spec, strings)?;
+    builder
+        .types
+        .extend(res.element_types.into_iter().chain(res.attribute_types));
+    Ok(())
+}
+
+/// The type that a specification names, if every element has it.
+fn checks_nothing(spec: &ValidationSpec) -> Option<&OwnedName> {
+    spec.type_name.as_ref().filter(|n| {
+        let n = n.as_name();
+        n.uri() == "http://www.w3.org/2001/XMLSchema"
+            && matches!(
+                n.local_name(),
+                "untyped" | "anyType" | "anySimpleType"
+            )
+    })
+}
+
+/// Validates an element strictly, laxly or by type (XSLT 4.0 §25.1).
+fn validate_element(
+    doc: &mut Document<'_>,
+    id: NodeId,
+    schema: Option<&exi::grammar::GrammarSet>,
+    spec: &ValidationSpec,
+    strings: &GlobalStrings,
+) -> Result<exi::validate::ValidationResult> {
     #[cfg(not(feature = "xml"))]
     {
-        let _ = (schema, strings);
+        let _ = (doc, id, schema, spec, strings);
         return Err(Error::new(
             ErrorCode::Xtte1510,
             "schema validation requires feature xml",
@@ -7976,22 +8027,6 @@ fn apply_validation(
         let expected_type = match &spec.type_name {
             Some(tname) => {
                 let q = tname.as_name();
-                if q.uri() == "http://www.w3.org/2001/XMLSchema"
-                    && matches!(
-                        q.local_name(),
-                        "untyped" | "anyType" | "anySimpleType"
-                    )
-                {
-                    if q.local_name() == "untyped" {
-                        strip_subtree_types(
-                            builder.dst,
-                            id,
-                            &mut builder.types,
-                        );
-                    }
-                    builder.types.insert(id, tname.clone());
-                    return Ok(());
-                }
                 let ty =
                     set.type_id(q.uri(), q.local_name()).ok_or_else(|| {
                         Error::new(
@@ -8003,27 +8038,75 @@ fn apply_validation(
             }
             None => None,
         };
-        let res = builder
-            .dst
-            .validate_node(id, &grammars, mode, expected_type)
-            .map_err(|e| {
-                let msg = e.to_string();
-                let code = if expected_type.is_some() {
-                    ErrorCode::Xtte1540
-                } else if mode == exi::validate::ValidationMode::Lax {
-                    ErrorCode::Xtte1512
-                } else if msg.contains("undeclared root element") {
-                    ErrorCode::Xtte1550
-                } else {
-                    ErrorCode::Xtte1510
-                };
-                Error::new(code, msg)
-            })?;
-        for (nid, tname) in
-            res.element_types.into_iter().chain(res.attribute_types)
-        {
-            builder.types.insert(nid, tname);
-        }
-        Ok(())
+        doc.validate_node(id, &grammars, mode, expected_type).map_err(|e| {
+            let msg = e.to_string();
+            let code = if expected_type.is_some() {
+                ErrorCode::Xtte1540
+            } else if mode == exi::validate::ValidationMode::Lax {
+                ErrorCode::Xtte1512
+            } else if msg.contains("undeclared root element") {
+                ErrorCode::Xtte1550
+            } else {
+                ErrorCode::Xtte1510
+            };
+            Error::new(code, msg)
+        })
     }
+}
+
+/// The document `id` as xsl:source-document and xsl:merge-source read
+/// it (XSLT 4.0 §25.2): a copy with the types that validation gives, or
+/// `id` when nothing is asked for.
+fn validated_document<'g>(
+    id: DocId,
+    spec: &ValidationSpec,
+    ctx: &DynamicContext<'_, 'g>,
+    host: &XsltHost<'_, '_, 'g>,
+) -> Result<DocId> {
+    let view = ctx.view(id)?;
+    match spec.validation {
+        None if spec.type_name.is_none() => return Ok(id),
+        Some(Validation::Preserve) => return Ok(id),
+        Some(Validation::Strip) if !view.has_types() => return Ok(id),
+        _ => {}
+    }
+    let source = view.document();
+    let mut doc = source.try_clone()?;
+    let mut detached = Detached::default();
+    if spec.validation != Some(Validation::Strip) {
+        let only = |kind| {
+            doc.children(doc.document_node())
+                .filter(|n| doc.kind(*n) == kind)
+                .count()
+        };
+        let root = doc.root().filter(|_| {
+            only(exi::dom::NodeKind::Element) == 1
+                && only(exi::dom::NodeKind::Text) == 0
+        });
+        let root = root.ok_or_else(|| {
+            Error::new(
+                ErrorCode::Xtte1550,
+                "a validated document needs one element and no text",
+            )
+        })?;
+        if let Some(name) = checks_nothing(spec) {
+            detached.types.insert(root, name.clone());
+        } else {
+            let schema = host.sheet.schema.clone();
+            let strings = host.source.strings();
+            let found = validate_element(
+                &mut doc,
+                root,
+                schema.as_deref(),
+                spec,
+                strings,
+            )?;
+            if let Some(schema) = &schema {
+                crate::xdm::tree::strip_element_only(&mut doc, &found, schema);
+            }
+            // `input-type-annotations` has no effect here (§18.1).
+            detached = Detached::validated(found, schema);
+        }
+    }
+    Ok(ctx.docs().store_detached(doc, false, None, detached))
 }

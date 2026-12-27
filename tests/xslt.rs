@@ -2253,3 +2253,63 @@ fn schemas_include_others_by_uri() {
         assert_eq!(text, "true false");
     }
 }
+
+/// XSLT 4.0 §25: documents that an instruction reads are validated
+/// when it asks for that, and only then.
+#[cfg(feature = "xml")]
+#[test]
+fn source_documents_are_validated_on_request() {
+    let run = |attrs: &str, data: &str, root: &str| {
+        let strings = pool();
+        let sheet = format!(
+            "<xsl:stylesheet version='4.0' {root} \
+             xmlns:xs='http://www.w3.org/2001/XMLSchema' \
+             xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
+             <xsl:import-schema><xs:schema>\
+             <xs:complexType name='t'><xs:sequence>\
+             <xs:element name='d' type='xs:date' maxOccurs='9'/>\
+             </xs:sequence></xs:complexType>\
+             <xs:element name='r' type='t'/></xs:schema>\
+             </xsl:import-schema>\
+             <xsl:template match='/'><o>\
+             <xsl:source-document href='d.xml' {attrs}><xsl:value-of \
+             select='data(r/d) ! (. instance of xs:date)'/>\
+             </xsl:source-document>\
+             <xsl:merge><xsl:merge-source for-each-source=\"'d.xml'\" \
+             select='r/d' {attrs}><xsl:merge-key select='1'/>\
+             </xsl:merge-source><xsl:merge-action><xsl:value-of \
+             select='data(current-merge-group()) ! (. instance of xs:date)'\
+             /></xsl:merge-action></xsl:merge></o></xsl:template>\
+             </xsl:stylesheet>"
+        );
+        let sheet = Document::parse_xml(&strings, sheet.as_bytes()).unwrap();
+        let opts = CompileOptions::new().with_base_uri("file:///a/s.xsl");
+        let sheet = Stylesheet::compile_with(&sheet, &opts)?;
+        let input = Document::parse_xml(&strings, b"<in/>").unwrap();
+        let data = Document::parse_xml(&strings, data.as_bytes()).unwrap();
+        let mut docs = exege::xslt::MemoryDocResolver::new();
+        docs.add("d.xml", &data);
+        let out = sheet.transform_with_docs(
+            &input,
+            &TransformOptions::new(),
+            &docs,
+        )?;
+        let out = out.primary;
+        Ok::<_, exege::Error>(out.content(out.root().unwrap()))
+    };
+    let good = "<r><d>2026-01-02</d></r>";
+    let bad = "<r><d>x</d></r>";
+    let code = |attrs, data| run(attrs, data, "").unwrap_err().code();
+    assert_eq!(run("validation='strict'", good, "").unwrap(), "truetrue");
+    assert_eq!(run("type='t'", good, "").unwrap(), "truetrue");
+    // Nothing asks, and `default-validation` has no effect.
+    assert_eq!(run("", bad, "").unwrap(), "falsefalse");
+    let keep = "default-validation='preserve'";
+    assert_eq!(run("", bad, keep).unwrap(), "falsefalse");
+    // `input-type-annotations` has no effect on such a document.
+    let strip = "input-type-annotations='strip'";
+    assert_eq!(run("validation='strict'", good, strip).unwrap(), "truetrue");
+    assert_eq!(code("validation='strict'", bad), ErrorCode::Xtte1510);
+    assert_eq!(code("type='t'", bad), ErrorCode::Xtte1540);
+    assert_eq!(code("validation='lax' type='t'", good), ErrorCode::Xtse1505);
+}
