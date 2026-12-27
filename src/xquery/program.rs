@@ -848,6 +848,12 @@ fn link(
         }
         if let Some(body) = &m.body {
             checker.expr(body)?;
+            if m.statics.is_static_typing() {
+                crate::xpath::eval::static_type::check_expr(
+                    body,
+                    &m.statics,
+                )?;
+            }
         }
     }
 

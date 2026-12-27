@@ -54,6 +54,7 @@ mod rng;
 mod scope;
 pub(crate) mod serialize;
 mod signatures;
+pub(crate) mod static_type;
 #[cfg(feature = "xquery")]
 pub(crate) use signatures::subtype as subtype_seq;
 mod timezone;
@@ -470,6 +471,7 @@ pub(crate) type BareFunctions =
 #[derive(Clone)]
 pub struct StaticContext {
     xpath31: bool,
+    static_typing: bool,
     /// Shared, like the formats below.
     namespaces: alloc::sync::Arc<Vec<(Box<str>, Box<str>)>>,
     default_element_ns: alloc::sync::Arc<str>,
@@ -501,6 +503,7 @@ impl core::fmt::Debug for StaticContext {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("StaticContext")
             .field("xpath31", &self.xpath31)
+            .field("static_typing", &self.static_typing)
             .field("namespaces", &self.namespaces)
             .field("default_element_ns", &self.default_element_ns)
             .field("default_collation", &self.default_collation)
@@ -545,6 +548,7 @@ impl StaticContext {
             default_element_ns: "".into(),
             decimal_formats: Arc::new(vec![(None, DecimalFormat::new())]),
             xpath31: false,
+            static_typing: false,
             base_uri: None,
             item_types: Arc::default(),
             schema: None,
@@ -764,6 +768,29 @@ impl StaticContext {
         }
         let name = self.resolve_element_name(q).ok()?;
         self.item_types.iter().find(|t| t.name.as_name() == name.as_name())
+    }
+
+    /// Enables or disables optional W3C static typing checks
+    /// (`feature staticTyping`).
+    ///
+    /// ```
+    /// use exege::xpath::StaticContext;
+    /// let sc = StaticContext::new().with_static_typing(true);
+    /// assert!(sc.is_static_typing());
+    /// ```
+    pub fn with_static_typing(mut self, enabled: bool) -> Self {
+        self.static_typing = enabled;
+        self
+    }
+
+    /// Returns whether optional W3C static typing checks are enabled.
+    ///
+    /// ```
+    /// use exege::xpath::StaticContext;
+    /// assert!(!StaticContext::new().is_static_typing());
+    /// ```
+    pub fn is_static_typing(&self) -> bool {
+        self.static_typing
     }
 
     /// Binds a namespace `prefix` to `uri` (replacing any prior
@@ -2143,6 +2170,9 @@ impl Expr {
     /// ```
     pub fn evaluate(&self, ctx: &DynamicContext<'_, '_>) -> Result<Sequence> {
         validate_names(self, &ctx.static_ctx)?;
+        if ctx.static_ctx.is_static_typing() {
+            static_type::check_expr(self, &ctx.static_ctx)?;
+        }
         eval_expr(self, ctx, None)
     }
 
@@ -2181,6 +2211,9 @@ impl Expr {
         host: &dyn HostFunctions<'g>,
     ) -> Result<Sequence> {
         validate_names(self, &ctx.static_ctx)?;
+        if ctx.static_ctx.is_static_typing() {
+            static_type::check_expr(self, &ctx.static_ctx)?;
+        }
         eval_expr(self, ctx, Some(host))
     }
 }

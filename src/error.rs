@@ -273,6 +273,8 @@ pub enum ErrorCode {
     Foch0001,
     /// `err:XPST0003`: static syntax error.
     Xpst0003,
+    /// `err:XPST0005`: expression has static type `empty-sequence()`.
+    Xpst0005,
     /// `err:XPST0021`: duplicate field in a record type.
     Xpst0021,
     /// `err:XPST0008`: undeclared variable reference.
@@ -1243,6 +1245,7 @@ impl ErrorCode {
             "FOCH0001" => ErrorCode::Foch0001,
             "XPST0021" => ErrorCode::Xpst0021,
             "XPST0003" => ErrorCode::Xpst0003,
+            "XPST0005" => ErrorCode::Xpst0005,
             "XPST0008" => ErrorCode::Xpst0008,
             "XPST0017" => ErrorCode::Xpst0017,
             "XPST0081" => ErrorCode::Xpst0081,
@@ -1727,6 +1730,7 @@ impl ErrorCode {
             ErrorCode::Foch0001 => "FOCH0001",
             ErrorCode::Xpst0021 => "XPST0021",
             ErrorCode::Xpst0003 => "XPST0003",
+            ErrorCode::Xpst0005 => "XPST0005",
             ErrorCode::Xpst0008 => "XPST0008",
             ErrorCode::Xpst0017 => "XPST0017",
             ErrorCode::Xpst0081 => "XPST0081",

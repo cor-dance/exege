@@ -47,6 +47,8 @@ struct Needs {
     xquery_only: bool,
     /// The optional feature that is missing.
     missing: Option<String>,
+    /// Whether `feature staticTyping` is requested.
+    static_typing: bool,
 }
 
 fn needs(doc: &Document<'_>, parent: NodeId, xq31: bool) -> Needs {
@@ -96,6 +98,7 @@ fn needs(doc: &Document<'_>, parent: NodeId, xq31: bool) -> Needs {
                     "schemaImport",
                     "schemaValidation",
                     "typedData",
+                    "staticTyping",
                 ]) || !xq31
                     && any(&[
                         "advanced-uca-fallback",
@@ -114,6 +117,9 @@ fn needs(doc: &Document<'_>, parent: NodeId, xq31: bool) -> Needs {
             }
             _ => false,
         };
+        if kind == "feature" && wanted && any(&["staticTyping"]) {
+            out.static_typing = true;
+        }
         if have != wanted && out.missing.is_none() {
             let not = if wanted { "" } else { "no " };
             out.missing = Some(format!("{not}{kind} {value}"));
@@ -122,6 +128,7 @@ fn needs(doc: &Document<'_>, parent: NodeId, xq31: bool) -> Needs {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_case(
     strings: &GlobalStrings,
     doc: &Document<'_>,
@@ -130,6 +137,7 @@ fn run_case(
     path: &Path,
     xq31: bool,
     sandpit: Option<&Path>,
+    static_typing: bool,
 ) -> Verdict {
     let base = path.parent().unwrap();
     let env = match case_env(doc, case, envs, base) {
@@ -248,6 +256,9 @@ fn run_case(
     let assertion = doc.first_element_child(child("result")).unwrap();
     let mut sc = StaticContext::new();
     sc.set_xpath31_compatibility(xq31);
+    if static_typing {
+        sc = sc.with_static_typing(true);
+    }
     if let Some(set) = &schema_set {
         sc = sc.with_schema(set.clone());
     }
@@ -432,6 +443,7 @@ fn run_set(
                     path,
                     xq31,
                     sandpit_dir.as_deref(),
+                    set.static_typing || own.static_typing,
                 )
             }))
             .unwrap_or_else(|_| Fail("panic".into())),
