@@ -65,6 +65,8 @@ All notable changes to `exege` are documented in this file.
 
 - `following` and `preceding` from an attribute or namespace node were
   empty. They start from its element, whose children follow it.
+- Stylesheets can call the functions that XPath 4.0 adds, such as
+  `parse-csv` and `char`. They were `XPST0017`.
 - Validating a document against a DTD takes little time however deeply a
   content model nests `+`. A model of 150 bytes could hang it.
 - `trim-rows` of `fn:parse-csv` fails when it would add more fields than

@@ -2199,3 +2199,17 @@ fn accumulator_initial_focus_and_copy() {
       </xsl:template>"##;
     assert_eq!(run_or_error(style).unwrap(), "<out>6</out>");
 }
+
+#[test]
+fn stylesheets_call_xpath_40_functions() {
+    let style = r#"<xsl:template match="/"><out>
+        <xsl:value-of select="char('amp'), foot((1, 2)), op('+')(1, 2),
+          identity#1(4), function-available('parse-csv')"/>
+      </out></xsl:template>"#;
+    assert_eq!(run_or_error(style).unwrap(), "<out>&amp; 2 3 4 true</out>");
+    // The arity still has to be right.
+    let style = r#"<xsl:template match="/">
+        <xsl:value-of select="char('amp', 1, 2)"/>
+      </xsl:template>"#;
+    assert_eq!(run_or_error(style), Err(ErrorCode::Xpst0017));
+}

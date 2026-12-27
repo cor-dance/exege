@@ -62,8 +62,6 @@ mod timezone;
 pub(crate) mod transform;
 mod unbounded;
 mod uri;
-#[cfg(any(feature = "xslt", feature = "xquery"))]
-pub(crate) use functions::available as function_available;
 #[cfg(feature = "xquery")]
 pub(crate) use library::is_record;
 #[cfg(feature = "xslt")]
@@ -4575,6 +4573,12 @@ pub(crate) fn apply_predicates<'g>(
         seq = out;
     }
     Ok(seq)
+}
+
+/// Whether XPath 3.1 or 4.0 has the function with this many arguments.
+#[cfg(any(feature = "xslt", feature = "xquery"))]
+pub(crate) fn function_available(uri: &str, local: &str, n: usize) -> bool {
+    functions::available(uri, local, n) || library::available(uri, local, n)
 }
 
 // Visit in proximity order. A false return stops the walk.
