@@ -169,11 +169,13 @@ pub(crate) struct Lexer<'a> {
     pub(crate) xquery: bool,
     /// Refuses the tokens XPath 4.0 added.
     pub(crate) xpath31: bool,
+    /// References can name the control characters of XML 1.1.
+    pub(crate) xml11: bool,
 }
 
 impl<'a> Lexer<'a> {
     pub(crate) fn new(src: &'a str) -> Self {
-        Lexer { src, pos: 0, xquery: false, xpath31: false }
+        Lexer { src, pos: 0, xquery: false, xpath31: false, xml11: false }
     }
 
     /// Whether tokens of XPath 4.0 are known here.
@@ -592,6 +594,7 @@ impl<'a> Lexer<'a> {
                     .and_then(char::from_u32)
                     .filter(|&c| {
                         matches!(c, '\t' | '\n' | '\r')
+                            || (self.xml11 && c != '\0' && c < ' ')
                             || (c >= ' '
                                 && !matches!(c, '\u{fffe}' | '\u{ffff}'))
                     })

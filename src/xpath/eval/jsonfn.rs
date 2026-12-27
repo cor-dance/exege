@@ -299,7 +299,7 @@ fn parse_json<'g>(
     let checked = checked_options(options_seq, &PARSE_JSON, ctx)?;
     let map = options(checked.as_ref().or(options_seq))?;
     let (mut opts, fallback) = json_options(map, Duplicates::UseFirst)?;
-    opts.controls = !ctx.static_ctx.xpath31;
+    opts.controls = ctx.static_ctx.controls();
     if opts.duplicates == Duplicates::Retain {
         return Err(Error::new(
             ErrorCode::Fojs0005,
@@ -355,7 +355,7 @@ fn json_to_xml<'g>(
         if validate { Duplicates::Reject } else { Duplicates::Retain };
     let (mut opts, fallback) = json_options(map, default_dups)?;
     // XML 1.1 has these characters, but `fallback` replaces them.
-    opts.controls = !ctx.static_ctx.xpath31 && fallback.is_none();
+    opts.controls = ctx.static_ctx.controls() && fallback.is_none();
     // The XML form can repeat keys, so it has no use-last (§17.5.3).
     if opts.duplicates == Duplicates::UseLast {
         return Err(Error::new(

@@ -15,6 +15,9 @@ All notable changes to `exege` are documented in this file.
 - `fn:doc` and `fn:parse-xml` take options. `dtd-validation` checks a
   document against its DTD, and `trust-external` reads external DTDs and
   entities. `fn:id` and `fn:idref` use the ID types of a DTD.
+- XML 1.1: documents that declare it, `undeclare-prefixes` in output, and
+  `StaticContext::set_xml11` for the rules that XPath and XQuery leave
+  open.
 - `html` feature: `fn:parse-html` and `fn:html-doc`.
 - `fn:format-dateTime` knows time zones by name (Unix, with `std`).
 - `tests/w3c_fots.rs` runs the W3C and QT4CG catalogues for XPath and

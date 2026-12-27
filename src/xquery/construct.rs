@@ -293,7 +293,7 @@ impl Parser<'_> {
                 }
             };
             check_binding(&prefix, &uri)?;
-            if !prefix.is_empty() && uri.is_empty() {
+            if !prefix.is_empty() && uri.is_empty() && !self.lex.xml11 {
                 return Err(error(
                     ErrorCode::Xqst0085,
                     "a prefix cannot be undeclared",

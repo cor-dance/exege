@@ -175,16 +175,16 @@ At revisions `201a6e46` (3.1) and `722ef047` (4.0):
 
 | Cases | Passed | Failed | Skipped | Of those run |
 |---|---|---|---|---|
-| XPath 3.1 | 22410 | 2 | 68 | 99.99% |
-| XPath 4.0 | 33732 | 14 | 68 | 99.96% |
-| XQuery 3.1 | 31280 | 141 | 123 | 99.55% |
-| XQuery 4.0 | 47304 | 300 | 889 | 99.37% |
+| XPath 3.1 | 22425 | 2 | 53 | 99.99% |
+| XPath 4.0 | 33747 | 14 | 53 | 99.96% |
+| XQuery 3.1 | 31313 | 141 | 90 | 99.55% |
+| XQuery 4.0 | 47341 | 300 | 852 | 99.37% |
 
 The 14 cases that fail for XPath 4.0 have a missing file or stray white
 space, or contradict the drafts or HTML.
 
-Skipped cases need something `exege` does not have, such as XML 1.1, or
-need it to lack something it has. The XQuery totals
+Skipped cases need something `exege` does not have, or need it to lack
+something it has. Cases for XML 1.1 run with `set_xml11`. The XQuery totals
 leave out the set `app-Demos`, whose case `itunes` does not finish.
 
 ## XSLT 4.0 tests

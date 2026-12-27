@@ -1880,6 +1880,7 @@ impl<'a> Parser<'a> {
                             let mut lex = Lexer::new(&source);
                             lex.xquery = self.lex.xquery;
                             lex.xpath31 = self.lex.xpath31;
+                            lex.xml11 = self.lex.xml11;
                             let mut inner = Parser {
                                 lex,
                                 tokens: Vec::new(),

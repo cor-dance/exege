@@ -469,6 +469,7 @@ pub(crate) type BareFunctions =
 #[derive(Clone)]
 pub struct StaticContext {
     xpath31: bool,
+    xml11: bool,
     static_typing: bool,
     /// Shared, like the formats below.
     namespaces: alloc::sync::Arc<Vec<(Box<str>, Box<str>)>>,
@@ -501,6 +502,7 @@ impl core::fmt::Debug for StaticContext {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("StaticContext")
             .field("xpath31", &self.xpath31)
+            .field("xml11", &self.xml11)
             .field("static_typing", &self.static_typing)
             .field("namespaces", &self.namespaces)
             .field("default_element_ns", &self.default_element_ns)
@@ -546,6 +548,7 @@ impl StaticContext {
             default_element_ns: "".into(),
             decimal_formats: Arc::new(vec![(None, DecimalFormat::new())]),
             xpath31: false,
+            xml11: false,
             static_typing: false,
             base_uri: None,
             item_types: Arc::default(),
@@ -913,6 +916,11 @@ impl StaticContext {
         self.xpath31
     }
 
+    #[cfg(feature = "xquery")]
+    pub(crate) fn is_xml11(&self) -> bool {
+        self.xml11
+    }
+
     /// Sets the collation that string functions and comparisons use
     /// when a call names none. A collation this crate does not
     /// support fails.
@@ -959,6 +967,8 @@ impl StaticContext {
             .iter()
             .find(|(p, _)| p.as_ref() == prefix)
             .map(|(_, u)| u.as_ref())
+            // `xmlns:p=""` of XML 1.1 binds `p` to nothing.
+            .filter(|u| !u.is_empty())
     }
 
     /// Sets the default element namespace for unprefixed element tests.
@@ -1004,6 +1014,43 @@ impl StaticContext {
     /// ```
     pub fn set_xpath31_compatibility(&mut self, enabled: bool) {
         self.xpath31 = enabled;
+    }
+
+    /// Selects the rules of XML 1.1 and its namespaces, where XPath and
+    /// XQuery leave the choice open (XQuery 4.0 §2.1, §A.3.3):
+    ///
+    /// | Rule | XML 1.0 | XML 1.1 |
+    /// |---|---|---|
+    /// | `xmlns:p=""` in a constructor | XQST0085 | takes the binding of `p` away |
+    /// | `&#x1;` to `&#x1F;` in a query | XQST0090 | allowed |
+    /// | NEL and LINE SEPARATOR in a query | kept | line ends |
+    /// | Control characters in strings | only in XPath 4.0 | allowed |
+    /// | `version` of a query's output, by default | `1.0` | `1.1` |
+    ///
+    /// Documents say their version themselves, so `fn:parse-xml` and
+    /// `fn:serialize` do not depend on this.
+    ///
+    /// ```
+    /// use exege::xpath::{StaticContext,DynamicContext,parse};
+    /// use exege::xdm::DocSet;
+    /// let control = |xml11| {
+    ///     let mut sc = StaticContext::new();
+    ///     sc.set_xpath31_compatibility(true);
+    ///     sc.set_xml11(xml11);
+    ///     let ctx = DynamicContext::new(DocSet::new()).with_static(sc);
+    ///     parse("codepoints-to-string(1)")?.evaluate(&ctx)
+    /// };
+    /// assert!(control(false).is_err());
+    /// assert!(control(true).is_ok());
+    /// # Ok::<(), exege::Error>(())
+    /// ```
+    pub fn set_xml11(&mut self, enabled: bool) {
+        self.xml11 = enabled;
+    }
+
+    /// Whether strings can hold the control characters of XML 1.1.
+    fn controls(&self) -> bool {
+        self.xml11 || !self.xpath31
     }
 
     /// Sets the static base URI, which `fn:static-base-uri` returns
@@ -8744,10 +8791,10 @@ fn eval_temporal_arith(
 }
 
 /// Characters that XML 1.1 has and XML 1.0 does not are allowed in
-/// XPath 4.0.
+/// XPath 4.0, and in 3.1 when it follows XML 1.1.
 fn xpath_codepoint(n: i128, ctx: &DynamicContext<'_, '_>) -> Result<char> {
     match n {
-        1..=0x1f if !ctx.static_ctx.xpath31 => Ok(char::from(n as u8)),
+        1..=0x1f if ctx.static_ctx.controls() => Ok(char::from(n as u8)),
         n => xml_codepoint(n),
     }
 }

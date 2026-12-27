@@ -74,6 +74,8 @@ struct Needs {
     static_typing: bool,
     /// Whether to run in XPath 1.0 compatibility mode.
     compat: bool,
+    /// Whether to follow XML 1.1. Cases for 1.0 contradict it.
+    xml11: bool,
 }
 
 fn needs(doc: &Document<'_>, parent: NodeId, lang: Lang) -> Needs {
@@ -95,7 +97,10 @@ fn needs(doc: &Document<'_>, parent: NodeId, lang: Lang) -> Needs {
                 out.xquery_only |= !value.contains("XP");
                 continue;
             }
-            "xml-version" => any(&["1.0", "1.0:5+"]),
+            "xml-version" => {
+                out.xml11 |= !any(&["1.0", "1.0:5+"]);
+                any(&["1.0", "1.0:5+", "1.1"])
+            }
             "xsd-version" => any(&["1.1"]),
             "language" => any(&["en", "de", "it", "fr"]),
             "default-language" => value == "en",
@@ -275,6 +280,7 @@ fn run_case(
     let mut sc = StaticContext::new();
     sc.set_xpath31_compatibility(lang.v31);
     sc.set_compat(needs.compat);
+    sc.set_xml11(needs.xml11);
     if needs.static_typing {
         sc = sc.with_static_typing(true);
     }
@@ -471,6 +477,7 @@ fn run_set(
         let mut own = needs(&doc, case, lang);
         own.static_typing |= set.static_typing;
         own.compat |= set.compat;
+        own.xml11 |= set.xml11;
         if set.other || own.other {
             continue;
         }

@@ -310,3 +310,39 @@ fn xquery_40_features() {
         "int"
     );
 }
+
+/// XQuery leaves the choice between XML 1.0 and 1.1 open.
+#[test]
+fn xml_1_1_rules() {
+    let strings = pool();
+    let run = |query: &str, xml11: bool| {
+        let mut sc = StaticContext::new();
+        sc.set_xml11(xml11);
+        let ctx = DynamicContext::new(DocSet::new().with_strings(&strings))
+            .with_static(sc.clone());
+        let run = || {
+            let q = Query::compile_with(query, &sc, None)?;
+            q.serialize(&q.evaluate_in(&ctx)?, &ctx)
+        };
+        run().map_err(|e: exege::Error| e.code())
+    };
+    let undeclared = r#"declare option output:undeclare-prefixes "yes";
+        <a xmlns:p="urn:p"><b xmlns:p=""><c/></b></a>"#;
+    assert_eq!(run(undeclared, false), Err(ErrorCode::Xqst0085));
+    let out = run(undeclared, true).unwrap();
+    assert!(out.starts_with(r#"<?xml version="1.1""#), "{out}");
+    assert!(
+        out.ends_with(r#"<a xmlns:p="urn:p"><b xmlns:p=""><c/></b></a>"#),
+        "{out}"
+    );
+    let unbound = r#"<a xmlns:p="urn:p"><b xmlns:p="" p:c=""/></a>"#;
+    assert_eq!(run(unbound, true), Err(ErrorCode::Xpst0081));
+
+    let control = "<a>&#x1;</a>";
+    assert_eq!(run(control, false), Err(ErrorCode::Xqst0090));
+    assert!(run(control, true).unwrap().ends_with("<a>&#x1;</a>"));
+
+    let ends = "string-to-codepoints('\r\u{85}\u{2028}')";
+    assert!(run(ends, false).unwrap().ends_with("10 133 8232"));
+    assert!(run(ends, true).unwrap().ends_with("10 10"));
+}

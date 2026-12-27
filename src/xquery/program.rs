@@ -659,8 +659,15 @@ fn link_schemas(
     Ok(())
 }
 
-fn normalize(source: &str) -> String {
-    source.replace("\r\n", "\n").replace('\r', "\n")
+/// Turns the line ends of XML 1.0 or 1.1 into LF (XQuery 4.0 §A.3.3).
+fn normalize(source: &str, statics: &StaticContext) -> String {
+    let text = source.replace("\r\n", "\n");
+    if statics.is_xml11() {
+        text.replace("\r\u{85}", "\n")
+            .replace(['\r', '\u{85}', '\u{2028}'], "\n")
+    } else {
+        text.replace('\r', "\n")
+    }
 }
 
 /// Compiles `source` and every module it imports.
@@ -669,7 +676,7 @@ pub(super) fn compile(
     statics: &StaticContext,
     resolver: Option<&dyn ModuleResolver>,
 ) -> Result<Program> {
-    let main = prolog::parse(&normalize(source), statics)?;
+    let main = prolog::parse(&normalize(source, statics), statics)?;
     link(main, Vec::new(), statics, resolver)
 }
 
@@ -680,8 +687,9 @@ fn parse_library(
 ) -> Result<Module> {
     let mut sc = StaticContext::new();
     sc.set_xpath31_compatibility(statics.is_xpath31());
+    sc.set_xml11(statics.is_xml11());
     sc.set_base_uri(source.location.as_deref().or(statics.base_uri()));
-    let module = prolog::parse(&normalize(&source.text), &sc)?;
+    let module = prolog::parse(&normalize(&source.text, statics), &sc)?;
     if module.uri.as_deref() != Some(uri) {
         return Err(error(
             ErrorCode::Xqst0059,

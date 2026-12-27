@@ -32,8 +32,8 @@
 // spaces. An encoding
 // other than UTF-8 or UTF-16 writes characters beyond it as character
 // references (or `\u` escapes in JSON); the result is still a string.
-// `media-type` and
-// `undeclare-prefixes` are not fully supported.
+// `undeclare-prefixes` writes `xmlns:p=""` in XML 1.1.
+// `media-type` is not fully supported.
 use super::*;
 use alloc::borrow::Cow;
 use alloc::collections::BTreeSet;
@@ -264,6 +264,7 @@ struct Params {
     doctype_system: Option<String>,
     doctype_public: Option<String>,
     version: String,
+    undeclare: bool,
     encoding: String,
     html_version: f64,
     include_content_type: bool,
@@ -301,6 +302,7 @@ impl Default for Params {
             doctype_system: None,
             doctype_public: None,
             version: "1.0".into(),
+            undeclare: false,
             encoding: "UTF-8".into(),
             html_version: 5.0,
             include_content_type: true,
@@ -368,6 +370,9 @@ impl Output {
         ctx: &DynamicContext<'_, '_>,
     ) -> Result<String> {
         let mut p = Params { omit_declaration: false, ..Params::default() };
+        if ctx.static_ctx.xml11 {
+            p.version = "1.1".into();
+        }
         if let Some(uri) = &self.document {
             let bad = |e| {
                 Error::new(
@@ -814,6 +819,7 @@ impl Params {
             ("doctype-system", Val::Str(s)) => self.doctype_system = s,
             ("doctype-public", Val::Str(s)) => self.doctype_public = s,
             ("version", Val::Str(Some(s))) => self.version = s,
+            ("undeclare-prefixes", Val::Bool(Some(b))) => self.undeclare = b,
             ("normalization-form", Val::Str(Some(s))) => {
                 self.normalization = s.trim().to_ascii_uppercase();
             }
@@ -1779,6 +1785,25 @@ impl Writer<'_, '_, '_, '_> {
                 an.prefix().filter(|p| !p.is_empty() && *p != "xml")
             {
                 bind(&mut scope, &mut decls, p, an.uri());
+            }
+        }
+        if self.p.undeclare
+            && !self.p.canonical
+            && self.p.version != "1.0"
+            && matches!(self.p.method, Method::Xml | Method::Xhtml)
+        {
+            let nodes = view.namespace_nodes(id);
+            for (p, u) in parent_scope {
+                let kept = p.is_empty()
+                    || u.is_empty()
+                    || *p == prefix
+                    || decls.iter().any(|(d, _)| d == p)
+                    || nodes.iter().any(|n| n.prefix() == Some(p.as_str()));
+                if !kept {
+                    scope.retain(|(s, _)| s != p);
+                    scope.push((p.clone(), String::new()));
+                    decls.push((p.clone(), String::new()));
+                }
             }
         }
         if self.p.canonical {

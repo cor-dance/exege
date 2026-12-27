@@ -241,6 +241,7 @@ pub(crate) fn parse(source: &str, statics: &StaticContext) -> Result<Module> {
     let mut lex = Lexer::new(source);
     lex.xquery = true;
     lex.xpath31 = statics.is_xpath31();
+    lex.xml11 = statics.is_xml11();
     let mut p = Parser {
         lex,
         tokens: Vec::new(),
