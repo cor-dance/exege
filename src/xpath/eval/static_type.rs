@@ -100,6 +100,7 @@ enum SNode {
     AnyNode,
     Document,
     Element(Option<NameTest>),
+    TypedElement(OwnedName),
     Attribute,
     Text,
     Comment,
@@ -215,7 +216,7 @@ impl SItem {
                     SItem::Atomic(SAtomic::AnyAtomic)
                 }
             }
-            ItemType::Node(nt) => SItem::Node(snode_from_test(nt)),
+            ItemType::Node(nt) => SItem::Node(snode_from_test(nt, sc)),
             ItemType::AnyFunction => {
                 SItem::Function { params: None, ret: None }
             }
@@ -366,7 +367,9 @@ fn node_subtype(a: &SNode, b: &SNode) -> bool {
         return true;
     }
     match (a, b) {
-        (SNode::Element(_), SNode::Element(None)) => true,
+        (SNode::Element(_) | SNode::TypedElement(_), SNode::Element(None)) => {
+            true
+        }
         (SNode::Pi(_), SNode::Pi(None)) => true,
         (SNode::Pi(Some(x)), SNode::Pi(Some(y))) => x == y,
         _ => false,
@@ -378,18 +381,29 @@ fn node_disjoint(a: &SNode, b: &SNode) -> bool {
         return false;
     }
     match (a, b) {
-        (SNode::Element(_), SNode::Element(_)) => false,
+        (
+            SNode::Element(_) | SNode::TypedElement(_),
+            SNode::Element(_) | SNode::TypedElement(_),
+        ) => false,
         (SNode::Pi(Some(x)), SNode::Pi(Some(y))) => x != y,
         (SNode::Pi(_), SNode::Pi(_)) => false,
         _ => true,
     }
 }
 
-fn snode_from_test(nt: &NodeTest) -> SNode {
+fn snode_from_test(nt: &NodeTest, sc: &StaticContext) -> SNode {
     match nt {
         NodeTest::AnyNode | NodeTest::XNode => SNode::AnyNode,
         NodeTest::Document(_) => SNode::Document,
         NodeTest::Element(t) => SNode::Element(t.clone()),
+        NodeTest::Typed { test, type_name, .. } => {
+            if matches!(test.as_ref(), NodeTest::Element(_)) {
+                if let Ok(q) = sc.resolve_element_name(type_name) {
+                    return SNode::TypedElement(q);
+                }
+            }
+            snode_from_test(test, sc)
+        }
         NodeTest::Attribute(_) => SNode::Attribute,
         NodeTest::Text => SNode::Text,
         NodeTest::Comment => SNode::Comment,
@@ -718,7 +732,7 @@ fn infer(
                 arg_tys.push(t);
             }
             if !local.is_empty() {
-                check_fn_call(local, &arg_tys)?;
+                check_fn_call(local, &arg_tys, sc)?;
                 fn_return(local)
             } else {
                 SType::any()
@@ -745,6 +759,7 @@ fn infer(
                                 check_fn_call(
                                     "has-children",
                                     &[SType::one(lt.item)],
+                                    sc,
                                 )?;
                                 return Ok(SType::atomic(
                                     SAtomic::Boolean,
@@ -807,7 +822,7 @@ fn infer(
             }
             if let Ok(q) = sc.resolve_call(name, all.len()) {
                 if q.as_name().uri() == FN_NS {
-                    check_fn_call(q.as_name().local_name(), &all)?;
+                    check_fn_call(q.as_name().local_name(), &all, sc)?;
                     return Ok(fn_return(q.as_name().local_name()));
                 }
             }
@@ -888,9 +903,17 @@ fn infer_xq(
                         let e_ty = infer(expr, sc, env, true)?;
                         let bound = if let Some(decl) = ty {
                             let d = SType::from_seq(decl, sc);
+                            let maybe_typed_el = matches!(
+                                (&e_ty.item, &d.item),
+                                (
+                                    SItem::Node(SNode::Element(_)),
+                                    SItem::Node(SNode::TypedElement(_)),
+                                )
+                            );
                             if e_ty.card != Card::Empty
                                 && e_ty.item != SItem::Any
                                 && !e_ty.is_subtype_of(&d)
+                                && !maybe_typed_el
                             {
                                 return Err(type_err(
                                     "let binding does not match declared type",
@@ -1004,7 +1027,7 @@ fn infer_step(
     env: &mut Vec<(OwnedName, SType)>,
     predicates: &[Expr],
 ) -> Result<SType> {
-    let target = snode_from_test(test);
+    let target = snode_from_test(test, sc);
     let is_element_like = matches!(test, NodeTest::Name(_) | NodeTest::Element(_));
     let empty = match (base, axis) {
         (SNode::Document, Axis::Attribute | Axis::Parent | Axis::Ancestor) => {
@@ -1185,8 +1208,31 @@ fn fn_return(local: &str) -> SType {
     }
 }
 
-fn check_fn_call(local: &str, args: &[SType]) -> Result<()> {
+fn check_fn_call(
+    local: &str,
+    args: &[SType],
+    sc: &StaticContext,
+) -> Result<()> {
     match (local, args) {
+        ("data", [seq]) => {
+            for item in seq.item.flatten() {
+                if let SItem::Node(SNode::TypedElement(tn)) = item {
+                    let q = tn.as_name();
+                    let is_simple_or_untyped = (q.uri() == XS_NS
+                        && matches!(q.local_name(), "untyped" | "anyType"))
+                        || q.uri() == XS_NS
+                        || sc.schema().is_some_and(|s| {
+                            s.simple_type_id(q.uri(), q.local_name()).is_some()
+                        });
+                    if !is_simple_or_untyped {
+                        return Err(Error::new(
+                            ErrorCode::Foty0012,
+                            "cannot atomize element with complex type",
+                        ));
+                    }
+                }
+            }
+        }
         ("filter", [seq, pred]) => {
             if pred.card != Card::One || pred.item.may_be_non_function() {
                 return Err(type_err(
