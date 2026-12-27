@@ -1,6 +1,6 @@
 // Functions that read documents and text (F&O 4.0 §17).
 #[cfg(feature = "xml")]
-use crate::xdm::Detached;
+use crate::xdm::tree::{Detached, strip_element_only};
 use super::native::{Call, Options};
 use super::*;
 
@@ -671,21 +671,11 @@ pub(in crate::xpath::eval) fn xsd_validate(
         Ok(res) => {
             m.insert(Atomic::string("is-valid"), native::truth(true));
             if cfg.return_typed_node {
-                let mut types = BTreeMap::new();
-                for (nid, tn) in
-                    res.element_types.into_iter().chain(res.attribute_types)
-                {
-                    types.insert(nid, tn);
-                }
                 let doc_id = ctx.docs.store_detached(
                     doc,
                     false,
                     None,
-                    Detached {
-                        types,
-                        schema: cfg.schema.clone(),
-                        ..Default::default()
-                    },
+                    Detached::validated(res, cfg.schema.clone()),
                 );
                 m.insert(
                     Atomic::string("typed-node"),
@@ -1210,11 +1200,8 @@ fn validate_doc(
     let res = doc
         .validate_node(el, &grammars, mode, expected_type)
         .map_err(|e| invalid(e.to_string()))?;
-    let mut types = BTreeMap::new();
-    for (nid, tn) in res.element_types.into_iter().chain(res.attribute_types) {
-        types.insert(nid, tn);
-    }
-    Ok(Detached { types, schema: Some(schema.clone()), ..Default::default() })
+    strip_element_only(doc, &res, &schema);
+    Ok(Detached::validated(res, Some(schema.clone())))
 }
 
 #[cfg(not(feature = "xml"))]

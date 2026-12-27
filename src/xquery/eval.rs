@@ -350,20 +350,12 @@ fn validate(
                 };
                 crate::Error::new(code, msg)
             })?;
-        for (nid, tname) in
-            res.element_types.into_iter().chain(res.attribute_types)
-        {
-            types.insert(nid, tname);
-        }
+        let schema = ctx.static_context().schema().cloned();
         let doc_id = ctx.docs().store_detached(
             doc,
             false,
             None,
-            Detached {
-                types,
-                schema: ctx.static_context().schema().cloned(),
-                ..Default::default()
-            },
+            Detached::validated(res, schema),
         );
         Ok(Sequence::one(Item::from(Node::dom(doc_id, ret_id))))
     }

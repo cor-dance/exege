@@ -674,14 +674,7 @@ impl<'g> Set<'_, 'g> {
                 let res = input
                     .validate(&g, mode)
                     .map_err(|e| Fail(format!("source validation: {e}")))?;
-                let mut types = std::collections::BTreeMap::new();
-                for (nid, tn) in
-                    res.element_types.into_iter().chain(res.attribute_types)
-                {
-                    types.insert(nid, tn);
-                }
-                docs.set_types(id, types);
-                docs.set_schema(id, set.clone());
+                docs.set_validation(id, res, set.clone());
             }
             if *principal && source.is_none() {
                 source = Some((*n, Node::dom(id, input.document_node())));

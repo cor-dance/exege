@@ -19,10 +19,11 @@ All notable changes to `exege` are documented in this file.
 - `fn:format-dateTime` knows time zones by name (Unix, with `std`).
 - `tests/w3c_fots.rs` runs the W3C and QT4CG catalogues for XPath and
   XQuery, 3.1 and 4.0. It replaces `w3c_xpath.rs` and `w3c_xquery.rs`.
-- `DocSet::set_schema` keeps the schema that a document was validated
-  with. Nodes then have the values of its list, union and derived types,
-  and `fn:schema-type`, `fn:node-type-annotation` and
-  `fn:atomic-type-annotation` describe its simple types.
+- `DocSet::add_validated` and `set_validation` take a document with what
+  validating it found. Nodes then have the values that the schema gives
+  them, an element of element-only content has none (`FOTY0012`), and
+  `fn:schema-type`, `fn:node-type-annotation` and
+  `fn:atomic-type-annotation` describe the types of the schema.
 - **The `exege` command (`cli` feature)**: `exege xpath`, `exege xslt`
   and `exege xquery` for XML and EXI files.
 - XPath 1.0 compatibility mode, for stylesheets and elements with
@@ -76,6 +77,8 @@ All notable changes to `exege` are documented in this file.
   of one ID counts.
 - `fn:abs` and unary minus failed for integers beyond 128 bits.
 - `fn:doc` gave the first result again when called with other options.
+- `xsl:attribute` with `validation="strict"` or `"lax"` reports an
+  invalid value as `XTTE1510` or `XTTE1515`. It was `XTTE1540`.
 - Canonical XML wrote `>` in attribute values as `&gt;`.
 - `following` and `preceding` from an attribute or namespace node were
   empty. They start from its element, whose children follow it.

@@ -2735,6 +2735,11 @@ enum Callable {
         target: Item,
         bound: Vec<Option<Sequence>>,
     },
+    /// The constructor of a type without a name.
+    Cast {
+        schema: alloc::sync::Arc<exi::grammar::GrammarSet>,
+        ty: exi::grammar::informed::SimpleTypeId,
+    },
 }
 
 pub(super) fn function_annotations(
@@ -2856,6 +2861,27 @@ pub(crate) fn eval_call_item<'g>(
             };
             match callable {
                 Callable::Inline { .. } => unreachable!("called above"),
+                Callable::Cast { schema, ty } => {
+                    let [value] = args else {
+                        return Err(Error::new(
+                            ErrorCode::Xpty0004,
+                            "function arity mismatch",
+                        ));
+                    };
+                    if value.is_empty() {
+                        return Ok(Sequence::empty());
+                    }
+                    let atom = single_atomic(value, &call_ctx)?;
+                    let text = atom.to_xpath_string();
+                    cast_simple_id(
+                        schema,
+                        *ty,
+                        &text,
+                        Some(&atom),
+                        &call_ctx,
+                        0,
+                    )
+                }
                 Callable::Named {
                     name,
                     arity,

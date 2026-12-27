@@ -3114,7 +3114,7 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
             holder: false,
             isolated: core::mem::take(&mut self.isolated),
             types: core::mem::take(&mut self.types),
-            schema: None,
+            ..Default::default()
         }
     }
 }
@@ -7912,8 +7912,12 @@ fn validate_attribute_value(
     let n = name.as_name();
     match s.global_attribute(n.uri(), n.local_name()) {
         Some((st, tname)) => {
+            let code = match spec.validation {
+                Some(Validation::Strict) => ErrorCode::Xtte1510,
+                _ => ErrorCode::Xtte1515,
+            };
             s.check_simple_value(st, value)
-                .map_err(|e| Error::new(ErrorCode::Xtte1540, e.to_string()))?;
+                .map_err(|e| Error::new(code, e.to_string()))?;
             Ok(tname)
         }
         None if spec.validation == Some(Validation::Strict) => {

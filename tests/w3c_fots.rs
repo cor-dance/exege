@@ -217,7 +217,7 @@ fn run_case(
             let mut d = try_read(strings, path)?;
             d.set_url(&uri.clone().unwrap_or_else(|| file_url(path)));
             let root = d.document_node();
-            let mut types = BTreeMap::new();
+            let mut found = None;
             if let Some(mode) = match validation {
                 Some("strict") => Some(exi::validate::ValidationMode::Strict),
                 Some("lax") => Some(exi::validate::ValidationMode::Lax),
@@ -228,20 +228,13 @@ fn run_case(
                     let res = d
                         .validate_node(el, &g, mode, None)
                         .map_err(|e| format!("source validate: {e}"))?;
-                    for (nid, tn) in
-                        res.element_types.into_iter().chain(res.attribute_types)
-                    {
-                        types.insert(nid, tn);
-                    }
+                    found = Some((res, set.clone()));
                 }
             }
-            let id = docs.add_owned(d);
-            if !types.is_empty() {
-                docs.set_types(id, types);
-                if let Some(set) = &schema_set {
-                    docs.set_schema(id, set.clone());
-                }
-            }
+            let id = match found {
+                Some((found, set)) => docs.add_validated(d, found, set),
+                None => docs.add_owned(d),
+            };
             Ok::<_, String>(Item::from(Node::dom(id, root)))
         };
     let mut sources = Vec::new();

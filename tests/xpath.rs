@@ -2605,12 +2605,9 @@ fn types_that_a_schema_defines() {
         doc.validate(&grammars, exi::validate::ValidationMode::Strict)
     };
     let found = found.unwrap();
-    let types = found.element_types.into_iter().chain(found.attribute_types);
     let node = doc.document_node();
     let mut docs = DocSet::new().with_strings(&strings);
-    let id = docs.add_owned(doc);
-    docs.set_types(id, types.collect());
-    docs.set_schema(id, set.clone());
+    let id = docs.add_validated(doc, found, set.clone());
     let ctx = DynamicContext::new(docs)
         .with_static(StaticContext::new().with_schema(set))
         .with_context_item(exege::xdm::Node::dom(id, node).into());

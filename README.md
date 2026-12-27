@@ -175,18 +175,13 @@ At revisions `201a6e46` (3.1) and `722ef047` (4.0):
 
 | Cases | Passed | Failed | Skipped | Of those run |
 |---|---|---|---|---|
-| XPath 3.1 | 22404 | 8 | 68 | 99.96% |
-| XPath 4.0 | 33719 | 27 | 68 | 99.92% |
-| XQuery 3.1 | 31243 | 178 | 123 | 99.43% |
-| XQuery 4.0 | 47254 | 350 | 889 | 99.26% |
+| XPath 3.1 | 22410 | 2 | 68 | 99.99% |
+| XPath 4.0 | 33732 | 14 | 68 | 99.96% |
+| XQuery 3.1 | 31280 | 141 | 123 | 99.55% |
+| XQuery 4.0 | 47304 | 300 | 889 | 99.37% |
 
-What fails for XPath 4.0:
-
-| Cases | Reason |
-|---|---|
-| 11 | `exi` does not say what a complex type contains, or name anonymous types |
-| 2 | An element name with the prefix `xml`, which `exi` refuses |
-| 14 | The case has a missing file or stray white space, or contradicts the drafts or HTML |
+The 14 cases that fail for XPath 4.0 have a missing file or stray white
+space, or contradict the drafts or HTML.
 
 Skipped cases need something `exege` does not have, such as XML 1.1, or
 need it to lack something it has. The XQuery totals

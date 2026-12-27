@@ -44,8 +44,12 @@ use core::cmp::Ordering;
 
 use exi::OwnedName;
 use exi::dom::{Document, NodeId, NodeKind};
-use exi::grammar::{GrammarSet, informed::SimpleTypeId};
+use exi::grammar::{
+    GrammarSet,
+    informed::{SimpleTypeId, TypeContent, TypeId},
+};
 use exi::strings::GlobalStrings;
+use exi::validate::ValidationResult;
 use exi::{GlobalName, Name, Value};
 
 use crate::xdm::atomic::{Atomic, exi_value_to_f64};
@@ -784,7 +788,26 @@ impl<'d, 'g> TreeView<'d, 'g> {
                 if self.is_nilled(id) {
                     return Ok(Vec::new());
                 }
-                if let Some(tname) = self.type_annotation(id) {
+                if let Some(content) = self.type_content(id) {
+                    match content {
+                        TypeContent::Empty => return Ok(Vec::new()),
+                        TypeContent::ElementOnly => {
+                            return Err(Error::new(
+                                ErrorCode::Foty0012,
+                                "an element of element-only content has \
+                                 no typed value",
+                            ));
+                        }
+                        TypeContent::Mixed => {}
+                        TypeContent::Simple(ty) => {
+                            let text = self.string_value(id);
+                            let value = self.schema_value(id, ty, &text, 0);
+                            if let Some(value) = value {
+                                return Ok(value);
+                            }
+                        }
+                    }
+                } else if let Some(tname) = self.type_annotation(id) {
                     let q = tname.as_name();
                     let text = self.string_value(id);
                     let value = if q.uri() == XS_NS {
@@ -1224,6 +1247,23 @@ impl<'d, 'g> TreeView<'d, 'g> {
         self.detached?.types.get(&id)
     }
 
+    /// The type that validation gave a node, with or without a name.
+    pub(crate) fn schema_type(
+        &self,
+        id: NodeId,
+    ) -> Option<(&'d Arc<GrammarSet>, SchemaType)> {
+        let detached = self.detached?;
+        Some((detached.schema.as_ref()?, *detached.type_ids.get(&id)?))
+    }
+
+    /// What the type that validation gave a node contains.
+    pub(crate) fn type_content(&self, id: NodeId) -> Option<TypeContent> {
+        match self.schema_type(id)? {
+            (schema, SchemaType::Type(ty)) => schema.type_content(ty),
+            (_, SchemaType::Simple(ty)) => Some(TypeContent::Simple(ty)),
+        }
+    }
+
     /// The schema whose types the nodes have, if known.
     pub(crate) fn schema(&self) -> Option<&'d Arc<GrammarSet>> {
         self.detached?.schema.as_ref()
@@ -1312,9 +1352,10 @@ impl<'d, 'g> TreeView<'d, 'g> {
         if self.doc.kind(id) != NodeKind::Element {
             return false;
         }
-        let typed = self.type_annotation(id).is_some_and(|t| {
-            !t.as_name().is("http://www.w3.org/2001/XMLSchema", "untyped")
-        });
+        let typed = match self.type_annotation(id) {
+            Some(t) => !t.as_name().is(XS_NS, "untyped"),
+            None => self.schema_type(id).is_some(),
+        };
         if !typed {
             return false;
         }
@@ -1436,6 +1477,69 @@ pub(crate) struct Detached {
     pub(crate) types: BTreeMap<NodeId, OwnedName>,
     /// The schema that defines the types.
     pub(crate) schema: Option<Arc<GrammarSet>>,
+    /// The types in the schema, also of nodes whose type has no name.
+    pub(crate) type_ids: BTreeMap<NodeId, SchemaType>,
+}
+
+/// A type in the schema of a tree.
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum SchemaType {
+    /// The type of an element.
+    Type(TypeId),
+    /// The type of an attribute.
+    Simple(SimpleTypeId),
+}
+
+impl Detached {
+    /// The types that validation against `schema` gave. Without
+    /// `schema` it was the built-in types, whose names are enough.
+    pub(crate) fn validated(
+        found: ValidationResult,
+        schema: Option<Arc<GrammarSet>>,
+    ) -> Self {
+        let names = found.element_types.into_iter();
+        let elements = found.element_type_ids.into_iter();
+        let attributes = found.attribute_type_ids.into_iter();
+        let type_ids = elements
+            .map(|(n, ty)| (n, SchemaType::Type(ty)))
+            .chain(attributes.map(|(n, ty)| (n, SchemaType::Simple(ty))))
+            .filter(|_| schema.is_some())
+            .collect();
+        Detached {
+            types: names.chain(found.attribute_types).collect(),
+            schema,
+            type_ids,
+            ..Default::default()
+        }
+    }
+}
+
+fn is_blank(s: &str) -> bool {
+    s.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+}
+
+/// Removes the white space between the elements of element-only
+/// content, which a tree made from validated input does not have (XDM
+/// 4.0 §6.7.4).
+pub(crate) fn strip_element_only(
+    doc: &mut Document<'_>,
+    found: &ValidationResult,
+    schema: &GrammarSet,
+) {
+    for &(element, ty) in &found.element_type_ids {
+        if schema.type_content(ty) != Some(TypeContent::ElementOnly) {
+            continue;
+        }
+        let mut child = doc.first_child(element);
+        while let Some(node) = child {
+            child = doc.next_sibling(node);
+            if doc.kind(node) == NodeKind::Text
+                && is_blank(&doc.content(node))
+            {
+                doc.remove(node);
+            }
+        }
+    }
 }
 
 impl core::fmt::Debug for Detached {
@@ -1445,6 +1549,7 @@ impl core::fmt::Debug for Detached {
             .field("isolated", &self.isolated)
             .field("types", &self.types)
             .field("schema", &self.schema.is_some())
+            .field("type_ids", &self.type_ids)
             .finish()
     }
 }
@@ -1797,43 +1902,101 @@ impl<'d, 'g> DocSet<'d, 'g> {
         if let Some(entry) =
             Rc::make_mut(&mut self.docs).get_mut(id.0 as usize)
         {
-            entry.detached_mut().types = types;
+            let entry = entry.detached_mut();
+            entry.types = types;
+            entry.type_ids.clear();
         }
     }
 
-    /// Records the schema that defines the types of registered document
-    /// `id`, so that nodes have the values its simple types give them.
+    /// Records what validating registered document `id` against
+    /// `schema` found. Its nodes then have the typed values that the
+    /// schema gives them (XDM 4.0 §6.2.2), and an element of
+    /// element-only content has none.
+    ///
+    /// White space between the elements of element-only content stays.
+    /// [`add_validated`](Self::add_validated) removes it.
     ///
     /// ```
-    /// # use std::{collections::BTreeMap, sync::Arc};
-    /// # use exi::{OwnedName, dom::Document, strings::{GlobalConfig, GlobalStrings}};
+    /// # use std::sync::Arc;
+    /// # use exi::{dom::Document, strings::{GlobalConfig, GlobalStrings}};
     /// use exege::xdm::{Atomic, AtomizationMode, DocSet};
     /// # #[cfg(feature = "xml")] {
     /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
     /// let schema = exi::grammar::GrammarSet::from_xsd(
     ///     br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
     ///       <xs:simpleType name="sizes"><xs:list itemType="xs:integer"/></xs:simpleType>
+    ///       <xs:element name="n" type="sizes"/>
     ///     </xs:schema>"#,
     /// )?;
     /// let doc = Document::parse_xml(&strings, b"<n>7 9</n>")?;
-    /// let root = doc.root().unwrap();
+    /// let grammars = schema.attach(&strings)?;
+    /// let found = doc.validate(&grammars, exi::validate::ValidationMode::Strict)?;
+    /// # drop(grammars);
     /// let mut docs = DocSet::new();
-    /// let id = docs.add_owned(doc);
-    /// docs.set_types(id, BTreeMap::from([(root, OwnedName::new("", "sizes"))]));
-    /// docs.set_schema(id, Arc::new(schema));
+    /// let id = docs.add(&doc);
+    /// docs.set_validation(id, found, Arc::new(schema));
     /// assert_eq!(
-    ///     docs.get(id).unwrap().atomize(root, AtomizationMode::Typed)?,
+    ///     docs.get(id).unwrap().atomize(doc.root().unwrap(), AtomizationMode::Typed)?,
     ///     [Atomic::integer(7), Atomic::integer(9)]
     /// );
     /// # }
     /// # Ok::<(), Box<dyn core::error::Error>>(())
     /// ```
-    pub fn set_schema(&mut self, id: DocId, schema: Arc<GrammarSet>) {
+    pub fn set_validation(
+        &mut self,
+        id: DocId,
+        found: ValidationResult,
+        schema: Arc<GrammarSet>,
+    ) {
         if let Some(entry) =
             Rc::make_mut(&mut self.docs).get_mut(id.0 as usize)
         {
-            entry.detached_mut().schema = Some(schema);
+            let new = Detached::validated(found, Some(schema));
+            let entry = entry.detached_mut();
+            entry.types = new.types;
+            entry.type_ids = new.type_ids;
+            entry.schema = new.schema;
         }
+    }
+
+    /// Registers a document that was validated against `schema`,
+    /// without the white space between the elements of element-only
+    /// content (XDM 4.0 §6.7.4).
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use exi::{dom::Document, strings::{GlobalConfig, GlobalStrings}};
+    /// use exege::xdm::DocSet;
+    /// # #[cfg(feature = "xml")] {
+    /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
+    /// let schema = exi::grammar::GrammarSet::from_xsd(
+    ///     br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+    ///       <xs:element name="r"><xs:complexType><xs:sequence>
+    ///         <xs:element name="n" type="xs:string"/>
+    ///       </xs:sequence></xs:complexType></xs:element>
+    ///     </xs:schema>"#,
+    /// )?;
+    /// let doc = Document::parse_xml(&strings, b"<r>\n <n> a </n>\n</r>")?;
+    /// let root = doc.root().unwrap();
+    /// let grammars = schema.attach(&strings)?;
+    /// let found = doc.validate(&grammars, exi::validate::ValidationMode::Strict)?;
+    /// # drop(grammars);
+    /// let mut docs = DocSet::new();
+    /// let id = docs.add_validated(doc, found, Arc::new(schema));
+    /// assert_eq!(docs.get(id).unwrap().string_value(root), " a ");
+    /// # }
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    pub fn add_validated(
+        &mut self,
+        mut doc: Document<'g>,
+        found: ValidationResult,
+        schema: Arc<GrammarSet>,
+    ) -> DocId {
+        strip_element_only(&mut doc, &found, &schema);
+        let id = self.add_owned(doc);
+        self.set_validation(id, found, schema);
+        id
     }
 
     #[cfg(feature = "xslt")]

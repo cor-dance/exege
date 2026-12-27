@@ -1,7 +1,12 @@
 // Types of values (F&O 4.0 §19.1).
 use super::native::Call;
 use super::*;
-use exi::grammar::{GrammarSet, informed::SimpleTypeId};
+use crate::xdm::tree::SchemaType;
+use alloc::sync::Arc;
+use exi::grammar::{
+    GrammarSet,
+    informed::{SimpleTypeId, TypeContent, TypeId},
+};
 
 /// The built-in types and their base types, by the hierarchy of
 /// XSD 1.1.
@@ -65,12 +70,16 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
             }
             match TYPES.iter().find(|(n, _)| *n == q.local_name()) {
                 Some((n, _)) if q.uri() == XS_NS => describe(n, c),
-                _ => match c.ctx.static_ctx.schema() {
-                    Some(s) if s.has_type(q.uri(), q.local_name()) => {
-                        describe_named(s, q, c)
+                _ => {
+                    let schema = c.ctx.static_ctx.schema();
+                    match schema
+                        .and_then(|s| s.type_id(q.uri(), q.local_name()))
+                        .zip(schema)
+                    {
+                        Some((ty, schema)) => describe_type(schema, ty, c),
+                        None => Ok(Sequence::empty()),
                     }
-                    _ => Ok(Sequence::empty()),
-                },
+                }
             }
         }
         ("atomic-type-annotation", Some(Item::Atomic(a))) => {
@@ -78,6 +87,15 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
         }
         (_, Some(Item::Node(Node::Dom { doc, id }))) => {
             let view = c.ctx.view(*doc)?;
+            match view.schema_type(*id) {
+                Some((schema, SchemaType::Type(ty))) => {
+                    return describe_type(schema, ty, c);
+                }
+                Some((schema, SchemaType::Simple(ty))) => {
+                    return describe_simple(schema, ty, c);
+                }
+                None => {}
+            }
             if let Some(t) = view.type_annotation(*id) {
                 let q = t.as_name();
                 if q.uri() == XS_NS {
@@ -91,9 +109,6 @@ pub(super) fn call(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
                     if let Some(res) = describe_fn(q.local_name(), c)? {
                         return Ok(res);
                     }
-                }
-                if let Some(schema) = view.schema() {
-                    return describe_named(schema, q, c);
                 }
             }
             let element = view.kind(*id) == Some(XdmNodeKind::Element);
@@ -115,52 +130,82 @@ pub(super) fn of_values(
         return Ok(None);
     };
     let view = c.ctx.view(*doc)?;
-    let (Some(schema), Some(t)) = (view.schema(), view.type_annotation(*id))
+    let (Some((schema, _)), Some(TypeContent::Simple(ty))) =
+        (view.schema_type(*id), view.type_content(*id))
     else {
         return Ok(None);
     };
-    let q = t.as_name();
-    match schema.simple_type_id(q.uri(), q.local_name()) {
-        Some(ty) if q.uri() != XS_NS => {
-            describe_simple(schema, ty, c).map(Some)
-        }
-        _ => Ok(None),
+    match schema.simple_name(ty) {
+        Some(q) if q.as_name().uri() == XS_NS => Ok(None),
+        _ => describe_simple(schema, ty, c).map(Some),
     }
 }
 
 /// Describes a type that a schema defines.
-fn describe_named(
-    schema: &GrammarSet,
-    q: exi::Name<'_>,
+fn describe_type(
+    schema: &Arc<GrammarSet>,
+    ty: TypeId,
     c: &Call<'_, '_, '_>,
 ) -> Result<Sequence> {
-    if let Some(ty) = schema.simple_type_id(q.uri(), q.local_name()) {
-        return describe_simple(schema, ty, c);
+    let name = schema.type_name(ty);
+    if let Some(q) = name.map(OwnedName::as_name) {
+        let row = TYPES.iter().find(|(n, _)| *n == q.local_name());
+        match row {
+            Some((n, _)) if q.uri() == XS_NS => return describe(n, c),
+            _ => {}
+        }
+        if q.uri() == FN_NS {
+            if let Some(res) = describe_fn(q.local_name(), c)? {
+                return Ok(res);
+            }
+        }
     }
-    // exi does not say what a complex type derives from or contains.
+    if let Some(simple) = schema.type_simple(ty) {
+        return describe_simple(schema, simple, c);
+    }
     let empty = Sequence::empty;
+    let returns = |v| c.expression("fn() { $v }", &[("v", v)]);
+    let base = match schema.type_base(ty) {
+        Some(base) => describe_type(schema, base, c)?,
+        None => describe("anyType", c)?,
+    };
+    let content = schema.type_content(ty);
+    let variety = match content {
+        None => empty(),
+        Some(TypeContent::Empty) => native::text("empty"),
+        Some(TypeContent::Simple(_)) => native::text("simple"),
+        Some(TypeContent::ElementOnly) => native::text("element-only"),
+        Some(TypeContent::Mixed) => native::text("mixed"),
+    };
+    let simple = match content {
+        Some(TypeContent::Simple(simple)) => {
+            returns(describe_simple(schema, simple, c)?)?
+        }
+        _ => empty(),
+    };
     Ok(Sequence::one(record(
         "schema-type-record",
         [
-            ("name", Atomic::QName(q.to_owned()).into()),
+            ("name", type_name(name)),
             ("is-simple", native::truth(false)),
-            (
-                "base-type",
-                c.expression("fn() { schema-type(#xs:anyType) }", &[])?,
-            ),
+            ("base-type", returns(base)?),
             ("primitive-type", empty()),
-            ("variety", empty()),
+            ("variety", variety),
             ("members", empty()),
-            ("simple-content-type", empty()),
+            ("simple-content-type", simple),
             ("matches", empty()),
             ("constructor", empty()),
         ],
     )))
 }
 
+fn type_name(name: Option<&OwnedName>) -> Sequence {
+    name.map_or_else(Sequence::empty, |q| Atomic::QName(q.clone()).into())
+}
+
 /// Describes a simple type of a schema.
 fn describe_simple(
-    schema: &GrammarSet,
+    schema: &Arc<GrammarSet>,
     ty: SimpleTypeId,
     c: &Call<'_, '_, '_>,
 ) -> Result<Sequence> {
@@ -200,10 +245,7 @@ fn describe_simple(
     Ok(Sequence::one(record(
         "schema-type-record",
         [
-            (
-                "name",
-                name.map_or_else(empty, |q| Atomic::QName(q.clone()).into()),
-            ),
+            ("name", type_name(name)),
             ("is-simple", native::truth(true)),
             ("base-type", returns(base)?),
             ("primitive-type", primitive.unwrap_or_default()),
@@ -232,6 +274,10 @@ fn describe_simple(
                 match name {
                     Some(q) if constructs => {
                         functions::named(q.clone(), 1, c.ctx)
+                    }
+                    None if constructs => {
+                        let cast = Callable::Cast { schema: schema.clone(), ty };
+                        Item::Function(XdmFunction::new(None, 1, cast)).into()
                     }
                     _ => empty(),
                 },
