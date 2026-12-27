@@ -26,7 +26,7 @@ jobs:
           path: exege
       - uses: actions/checkout@v6
         with:
-          repository: arcriley/exi
+          repository: cor-dance/exi
           path: exi
       - run: cargo test
       - run: cargo test --no-default-features
@@ -40,7 +40,7 @@ jobs:
           path: exege
       - uses: actions/checkout@v6
         with:
-          repository: arcriley/exi
+          repository: cor-dance/exi
           path: exi
       - run: cargo fmt --check
       - name: Check the minimum supported Rust version
@@ -63,7 +63,7 @@ jobs:
           path: exege
       - uses: actions/checkout@v6
         with:
-          repository: arcriley/exi
+          repository: cor-dance/exi
           path: exi
       - run: rustup target add wasm32-unknown-unknown
       - name: Build no_std for WebAssembly
