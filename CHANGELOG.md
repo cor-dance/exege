@@ -2,7 +2,51 @@
 
 All notable changes to `exege` are documented in this file.
 
-## Unreleased
+## 0.6.0 — 2026-12-27
+
+### Added
+
+- XML 1.1: documents that declare it, `undeclare-prefixes` in output, and
+  `StaticContext::set_xml11` for the rules that XPath and XQuery leave
+  open.
+- `tests/w3c_fots.rs` runs the W3C and QT4CG catalogues for XPath and
+  XQuery, 3.1 and 4.0. It replaces `w3c_xpath.rs` and `w3c_xquery.rs`.
+- `DocSet::add_validated` and `set_validation` take a document with what
+  validating it found. Nodes then have the values that the schema gives
+  them, an element of element-only content has none (`FOTY0012`), and
+  `fn:schema-type`, `fn:node-type-annotation` and
+  `fn:atomic-type-annotation` describe the types of the schema.
+- `fn:element-to-map` uses the types of a schema: typed values, lists as
+  arrays, and `#fn:null` for `xsi:nil`.
+
+### Fixed
+
+- XSLT: `xsl:source-document` and `xsl:merge-source` validate their
+  documents when `validation` or `type` asks for it. Both were ignored.
+- `schema-element(E)` looks at the declaration of the node's own name for
+  `nillable` and the type, not at `E`, and does not match an untyped node
+  when that type has no name.
+- XPath 3.1: `xs:error` and `xs:dateTimeStamp` are known, a `let` clause
+  cannot follow another without a comma, `castable` refuses functions
+  with `FOTY0013`, `fn:format-integer` takes modifiers such as `o(-er)`,
+  and the types of functions such as `fn:filter#2` are those of 3.1.
+- `fn:element-with-id` found elements by any ID in a list. Only a list
+  of one ID counts.
+- `fn:abs` and unary minus failed for integers beyond 128 bits.
+- `fn:doc` gave the first result again when called with other options.
+- `xsl:import-schema` finds what a schema includes when the stylesheet's
+  base is a `file:` or `http:` URI, and what an inline schema includes.
+- `xsl:attribute` with `validation="strict"` or `"lax"` reports an
+  invalid value as `XTTE1510` or `XTTE1515`. It was `XTTE1540`.
+- Canonical XML wrote `>` in attribute values as `&gt;`.
+- `following` and `preceding` from an attribute or namespace node were
+  empty. They start from its element, whose children follow it.
+- Stylesheets can call the functions that XPath 4.0 adds, such as
+  `parse-csv` and `char`. They were `XPST0017`.
+- Recursive stylesheet functions need about a quarter less stack in debug
+  builds.
+
+## 0.2.0 to 0.5.0 — 2026-12-21 to 2026-12-26
 
 ### Added
 
@@ -15,20 +59,9 @@ All notable changes to `exege` are documented in this file.
 - `fn:doc` and `fn:parse-xml` take options. `dtd-validation` checks a
   document against its DTD, and `trust-external` reads external DTDs and
   entities. `fn:id` and `fn:idref` use the ID types of a DTD.
-- XML 1.1: documents that declare it, `undeclare-prefixes` in output, and
-  `StaticContext::set_xml11` for the rules that XPath and XQuery leave
-  open.
 - `html` feature: `fn:parse-html` and `fn:html-doc`.
 - `fn:format-dateTime` knows time zones by name (Unix, with `std`).
-- `tests/w3c_fots.rs` runs the W3C and QT4CG catalogues for XPath and
-  XQuery, 3.1 and 4.0. It replaces `w3c_xpath.rs` and `w3c_xquery.rs`.
-- `DocSet::add_validated` and `set_validation` take a document with what
-  validating it found. Nodes then have the values that the schema gives
-  them, an element of element-only content has none (`FOTY0012`), and
-  `fn:schema-type`, `fn:node-type-annotation` and
-  `fn:atomic-type-annotation` describe the types of the schema.
-- `fn:element-to-map` uses the types of a schema: typed values, lists as
-  arrays, and `#fn:null` for `xsi:nil`.
+- `tests/w3c_xpath.rs` runs the QT4CG catalogue for XPath 4.0.
 - **The `exege` command (`cli` feature)**: `exege xpath`, `exege xslt`
   and `exege xquery` for XML and EXI files.
 - XPath 1.0 compatibility mode, for stylesheets and elements with
@@ -74,28 +107,6 @@ All notable changes to `exege` are documented in this file.
 
 ### Fixed
 
-- XSLT: `xsl:source-document` and `xsl:merge-source` validate their
-  documents when `validation` or `type` asks for it. Both were ignored.
-- `schema-element(E)` looks at the declaration of the node's own name for
-  `nillable` and the type, not at `E`, and does not match an untyped node
-  when that type has no name.
-- XPath 3.1: `xs:error` and `xs:dateTimeStamp` are known, a `let` clause
-  cannot follow another without a comma, `castable` refuses functions
-  with `FOTY0013`, `fn:format-integer` takes modifiers such as `o(-er)`,
-  and the types of functions such as `fn:filter#2` are those of 3.1.
-- `fn:element-with-id` found elements by any ID in a list. Only a list
-  of one ID counts.
-- `fn:abs` and unary minus failed for integers beyond 128 bits.
-- `fn:doc` gave the first result again when called with other options.
-- `xsl:import-schema` finds what a schema includes when the stylesheet's
-  base is a `file:` or `http:` URI, and what an inline schema includes.
-- `xsl:attribute` with `validation="strict"` or `"lax"` reports an
-  invalid value as `XTTE1510` or `XTTE1515`. It was `XTTE1540`.
-- Canonical XML wrote `>` in attribute values as `&gt;`.
-- `following` and `preceding` from an attribute or namespace node were
-  empty. They start from its element, whose children follow it.
-- Stylesheets can call the functions that XPath 4.0 adds, such as
-  `parse-csv` and `char`. They were `XPST0017`.
 - Validating a document against a DTD takes little time however deeply a
   content model nests `+`. A model of 150 bytes could hang it.
 - `trim-rows` of `fn:parse-csv` fails when it would add more fields than

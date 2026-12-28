@@ -124,9 +124,6 @@ as DocBook's `xhtml5`, do not work yet.
 
 ## Building and testing
 
-`Cargo.toml` currently points at the sibling `../exi` checkout as a
-path dependency.
-
 ```sh
 cargo test                                         # default features
 cargo test --no-default-features                   # XDM + XPath only

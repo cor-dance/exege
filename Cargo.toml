@@ -1,6 +1,6 @@
 [package]
 name = "exege"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.87"
 license = "MIT OR Apache-2.0"
@@ -60,8 +60,3 @@ required-features = ["cli"]
 name = "xpath"
 harness = false
 required-features = ["std"]
-
-# The exi checkout next to this one. Remove when exi 0.6.0 is
-# on crates.io.
-[patch.crates-io]
-exi = { path = "../exi" }

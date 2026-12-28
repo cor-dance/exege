@@ -20,10 +20,6 @@ serde_json = { version = "1", features = ["float_roundtrip", "unbounded_depth"] 
 [workspace]
 members = ["."]
 
-# As in ../Cargo.toml.
-[patch.crates-io]
-exi = { path = "../../exi" }
-
 [profile.release]
 debug = 1
 
