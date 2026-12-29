@@ -9,18 +9,18 @@
 // communicating that changes are made under these same conditions.
 //
 
-use exege::xpath::parse;
+use exege::xpath::parse_nested;
 use exi::dom::Document;
 
 use crate::args::Args;
-use crate::{Clock, Res, context, files, lines, serialize, within};
+use crate::{Clock, NESTING, Res, context, files, lines, serialize, within};
 
 pub(crate) fn run(a: &Args) -> Res<()> {
     let Some((text, inputs)) = a.files.split_first() else {
         return Err("xpath needs an expression".into());
     };
     let mut clock = Clock::new(a.time);
-    let expr = parse(text)?;
+    let expr = parse_nested(text, NESTING)?;
     clock.lap("compiled");
     if inputs.is_empty() {
         let out = evaluate(a, &expr, None)?;

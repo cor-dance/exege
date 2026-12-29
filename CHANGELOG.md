@@ -2,6 +2,20 @@
 
 All notable changes to `exege` are documented in this file.
 
+## Unreleased
+
+### Added
+
+- `xpath::parse_nested`, `StaticContext::set_max_nesting` and
+  `CompileOptions::with_max_nesting` set how deep expressions may nest.
+
+### Fixed
+
+- An expression nested too deeply overflowed the stack and aborted the
+  program. More than 100 levels are now a `LimitExceeded` error, in
+  XPath, XQuery and XSLT. The `exege` command allows 2,000.
+- Parsing a nested expression takes about half as much stack.
+
 ## 0.6.0 — 2026-12-27
 
 ### Added

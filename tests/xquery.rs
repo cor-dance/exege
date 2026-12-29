@@ -346,3 +346,34 @@ fn xml_1_1_rules() {
     assert!(run(ends, false).unwrap().ends_with("10 133 8232"));
     assert!(run(ends, true).unwrap().ends_with("10 10"));
 }
+
+#[test]
+fn nesting_has_a_limit() {
+    // Debug builds use a lot of stack for each level.
+    let test = || {
+        let nested = |open: &str, close: &str, n: usize| {
+            format!("{}1{}", open.repeat(n), close.repeat(n))
+        };
+        for (open, close) in [
+            ("<a>", "</a>"),
+            ("<a>{ ", " }</a>"),
+            ("element a { ", " }"),
+            ("for $a in 1 where 1 return ", ""),
+            ("try { ", " } catch * { 1 }"),
+            ("switch (1) case 1 return ", " default return 1"),
+            ("``[`{ ", " }`]``"),
+            ("`{ ", " }`"),
+        ] {
+            assert!(Query::compile(&nested(open, close, 49)).is_ok());
+            let deep = nested(open, close, 101);
+            let e = Query::compile(&deep).unwrap_err();
+            assert_eq!(e.code(), ErrorCode::LimitExceeded, "{open}");
+            let mut sc = StaticContext::new();
+            sc.set_max_nesting(1_000);
+            let q = Query::compile_with(&deep, &sc, None);
+            assert!(q.is_ok(), "{open}");
+        }
+    };
+    let thread = std::thread::Builder::new().stack_size(256 << 20);
+    thread.spawn(test).unwrap().join().unwrap();
+}

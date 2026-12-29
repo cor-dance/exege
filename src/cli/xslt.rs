@@ -21,7 +21,7 @@ use exege::xslt::{
 use exi::OwnedName;
 
 use crate::args::Args;
-use crate::{Clock, Res, files, within};
+use crate::{Clock, NESTING, Res, files, within};
 
 /// Writes messages to standard error.
 struct Messages;
@@ -43,7 +43,9 @@ pub(crate) fn run(a: &Args) -> Res<()> {
     let sheet = {
         let doc = files::document(style)?;
         let modules = files::Files;
-        let mut opts = CompileOptions::new().with_resolver(&modules);
+        let mut opts = CompileOptions::new()
+            .with_resolver(&modules)
+            .with_max_nesting(NESTING);
         if let Some(url) = doc.url() {
             opts = opts.with_base_uri(url);
         }

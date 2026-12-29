@@ -52,4 +52,4 @@ pub use eval::{
     CompiledXPath, DynamicContext, HostFunctions, StaticContext, TextResolver,
     evaluate,
 };
-pub use parser::{parse, parse_xpath31};
+pub use parser::{parse, parse_nested, parse_xpath31};

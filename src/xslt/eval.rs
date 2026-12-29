@@ -7305,7 +7305,8 @@ fn evaluate<'d, 'g>(
     let invalid = |e: Error| {
         Error::new(ErrorCode::Xtde3160, format!("{target:?}: {}", e.detail()))
     };
-    let expr = crate::xpath::parse(&target).map_err(invalid)?;
+    let expr = crate::xpath::parse_nested(&target, sc.max_nesting())
+        .map_err(invalid)?;
     super::refs::walk(&expr, &sc, &mut |r| {
         use super::refs::Reference;
         let (ok, name) = match r {

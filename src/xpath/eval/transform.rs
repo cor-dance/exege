@@ -131,7 +131,9 @@ pub(super) fn call<'g>(
         &sandboxed
     };
     let resolver = Modules(inner);
-    let mut compile = CompileOptions::new().with_resolver(&resolver);
+    let mut compile = CompileOptions::new()
+        .with_resolver(&resolver)
+        .with_max_nesting(ctx.static_ctx.max_nesting());
     for option in [
         "static-params",
         "stylesheet-params",

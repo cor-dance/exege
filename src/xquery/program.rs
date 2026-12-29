@@ -688,6 +688,7 @@ fn parse_library(
     let mut sc = StaticContext::new();
     sc.set_xpath31_compatibility(statics.is_xpath31());
     sc.set_xml11(statics.is_xml11());
+    sc.set_max_nesting(statics.max_nesting());
     sc.set_base_uri(source.location.as_deref().or(statics.base_uri()));
     let module = prolog::parse(&normalize(&source.text, statics), &sc)?;
     if module.uri.as_deref() != Some(uri) {

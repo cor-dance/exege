@@ -98,7 +98,7 @@ use crate::xpath::ast::{
     NodeTest, Occurrence, QNameRef, SequenceType, SingleType, Step, UnaryOp,
 };
 use crate::xpath::decimal_format::DecimalFormat;
-use crate::xpath::parser::parse;
+use crate::xpath::parser::{MAX_NESTING, parse, parse_nested};
 use crate::{Error, ErrorCode, Result};
 
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
@@ -471,6 +471,7 @@ pub struct StaticContext {
     xpath31: bool,
     xml11: bool,
     static_typing: bool,
+    max_nesting: usize,
     /// Shared, like the formats below.
     namespaces: alloc::sync::Arc<Vec<(Box<str>, Box<str>)>>,
     default_element_ns: alloc::sync::Arc<str>,
@@ -550,6 +551,7 @@ impl StaticContext {
             xpath31: false,
             xml11: false,
             static_typing: false,
+            max_nesting: MAX_NESTING,
             base_uri: None,
             item_types: Arc::default(),
             schema: None,
@@ -1046,6 +1048,29 @@ impl StaticContext {
     /// ```
     pub fn set_xml11(&mut self, enabled: bool) {
         self.xml11 = enabled;
+    }
+
+    /// Sets how deep an expression or a query compiled with this may
+    /// nest. The default is 100 levels, as for [`parse`]. See
+    /// [`parse_nested`] before raising it.
+    ///
+    /// ```
+    /// use exege::xpath::StaticContext;
+    /// let deep = "(".repeat(20) + "1" + &")".repeat(20);
+    /// let mut sc = StaticContext::new();
+    /// assert!(sc.compile(&deep).is_ok());
+    /// sc.set_max_nesting(10);
+    /// assert!(sc.compile(&deep).is_err());
+    /// ```
+    ///
+    /// [`parse`]: crate::xpath::parse
+    /// [`parse_nested`]: crate::xpath::parse_nested
+    pub fn set_max_nesting(&mut self, max: usize) {
+        self.max_nesting = max;
+    }
+
+    pub(crate) fn max_nesting(&self) -> usize {
+        self.max_nesting
     }
 
     /// Whether strings can hold the control characters of XML 1.1.

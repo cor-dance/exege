@@ -28,7 +28,8 @@ pub(super) use crate::xpath::eval::ncname;
 use crate::xpath::eval::{BareFunctions, NamedType};
 use crate::xpath::{
     BinaryOp, DecimalFormat, DynamicContext, Expr, HostFunctions, NameTest,
-    QNameRef, SequenceType, StaticContext, parse, parser::parse_xslt,
+    QNameRef, SequenceType, StaticContext, parse, parse_nested,
+    parser::{MAX_NESTING, parse_xslt},
 };
 use crate::xslt::avt::ValueTemplate;
 use crate::xslt::package::{
@@ -866,8 +867,11 @@ fn prepare_element(
                 for (name, value) in state.statics.iter() {
                     ctx.bind_var(name.clone(), value.clone());
                 }
-                let value = ValueTemplate::parse(&view.string_value(a))?
-                    .evaluate_with_host(&ctx, &StaticHost)?;
+                let value = ValueTemplate::parse_nested(
+                    &view.string_value(a),
+                    state.max_nesting,
+                )?
+                .evaluate_with_host(&ctx, &StaticHost)?;
                 shadows.push((local.to_string(), value));
             }
         }
@@ -1996,6 +2000,7 @@ pub struct CompileOptions<'r, 'g> {
     base_uri: Option<Box<str>>,
     max_depth: usize,
     max_modules: usize,
+    max_nesting: usize,
     schemas: Vec<(Box<str>, Vec<u8>)>,
 }
 
@@ -2023,6 +2028,7 @@ impl<'r, 'g> CompileOptions<'r, 'g> {
             base_uri: None,
             max_depth: 32,
             max_modules: 256,
+            max_nesting: MAX_NESTING,
             schemas: Vec::new(),
         }
     }
@@ -2133,6 +2139,20 @@ impl<'r, 'g> CompileOptions<'r, 'g> {
     /// ```
     pub fn with_max_modules(mut self, max_modules: usize) -> Self {
         self.max_modules = max_modules;
+        self
+    }
+
+    /// Sets how deep an expression in the stylesheet may nest. The
+    /// default is 100 levels. See [`parse_nested`] before raising it.
+    ///
+    /// ```
+    /// use exege::xslt::CompileOptions;
+    /// let _opts = CompileOptions::new().with_max_nesting(200);
+    /// ```
+    ///
+    /// [`parse_nested`]: crate::xpath::parse_nested
+    pub fn with_max_nesting(mut self, max: usize) -> Self {
+        self.max_nesting = max;
         self
     }
 
@@ -2482,7 +2502,11 @@ impl Local<'_> {
         }
     }
 
-    fn state(&self, base_uri: Option<Rc<str>>) -> CompileState {
+    fn state(
+        &self,
+        base_uri: Option<Rc<str>>,
+        max_nesting: usize,
+    ) -> CompileState {
         CompileState {
             package: self.id,
             original: None,
@@ -2506,6 +2530,7 @@ impl Local<'_> {
             base_uri,
             schema: self.schema.clone(),
             default_validation: None,
+            max_nesting,
         }
     }
 }
@@ -2692,7 +2717,7 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
             }
         }
         let base = |doc: &Document<'g>| doc.url().or(base_uri).map(Rc::from);
-        let st = self.local.state(base(doc));
+        let st = self.local.state(base(doc), self.opts.max_nesting);
         if !prepare_element(doc, root, &st)? {
             while let Some(child) = doc.first_child(root) {
                 doc.remove(child);
@@ -2706,7 +2731,7 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
             if doc.kind(child) != exi::dom::NodeKind::Element {
                 continue;
             }
-            let st = self.local.state(base(doc));
+            let st = self.local.state(base(doc), self.opts.max_nesting);
             if !prepare_tree(doc, child, &st, 0)? {
                 doc.remove(child);
                 continue;
@@ -2996,8 +3021,10 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                 "stylesheet root has no name",
             ));
         };
-        let mut base_state =
-            self.local.state(doc.url().or(base_uri).map(Rc::from));
+        let mut base_state = self.local.state(
+            doc.url().or(base_uri).map(Rc::from),
+            self.opts.max_nesting,
+        );
         base_state.excluded_uris.push(XSL_NS.into());
         if root_name.uri() != XSL_NS {
             if let Some(version) = doc.attribute(root, (XSL_NS, "version")) {
@@ -5330,6 +5357,7 @@ struct CompileState {
     base_uri: Option<Rc<str>>,
     schema: Option<alloc::sync::Arc<exi::grammar::GrammarSet>>,
     default_validation: Option<Validation>,
+    max_nesting: usize,
 }
 
 impl CompileState {
@@ -5448,8 +5476,8 @@ fn xpath(
     view: &TreeView<'_, '_>,
     state: &CompileState,
 ) -> Result<Expr> {
-    let expr =
-        parse_xslt(raw).map_err(|e| located(e, raw, el, view, state))?;
+    let expr = parse_xslt(raw, state.max_nesting)
+        .map_err(|e| located(e, raw, el, view, state))?;
     state.check([&expr], el, view)?;
     Ok(expr)
 }
@@ -5461,7 +5489,7 @@ fn avt(
     view: &TreeView<'_, '_>,
     state: &CompileState,
 ) -> Result<ValueTemplate> {
-    let template = ValueTemplate::parse(raw)
+    let template = ValueTemplate::parse_nested(raw, state.max_nesting)
         .map_err(|e| located(e, raw, el, view, state))?;
     state.check(template.exprs(), el, view)?;
     Ok(template)
@@ -5475,8 +5503,8 @@ fn pattern(
     state: &CompileState,
 ) -> Result<Pattern> {
     check_group_pattern(raw)?;
-    let pattern =
-        Pattern::parse(raw).map_err(|e| located(e, raw, el, view, state))?;
+    let pattern = Pattern::parse_nested(raw, state.max_nesting)
+        .map_err(|e| located(e, raw, el, view, state))?;
     state.check(pattern.exprs(), el, view)?;
     Ok(pattern)
 }
@@ -5913,6 +5941,7 @@ fn build_static_context(
     if let Some(schema) = &state.schema {
         sc = sc.with_schema(schema.clone());
     }
+    sc.set_max_nesting(state.max_nesting);
     sc.package = state.package;
     sc.original.clone_from(&state.original);
     for (name, df) in state.decimal_formats.iter() {
@@ -6049,7 +6078,7 @@ fn check_package_version(
     }
     let shadow = doc.attribute(root, "_package-version");
     let version = if let Some(raw) = shadow {
-        let avt = ValueTemplate::parse(&raw)?;
+        let avt = ValueTemplate::parse_nested(&raw, state.max_nesting)?;
         let mut ctx = DynamicContext::new(crate::xdm::DocSet::from_doc(doc))
             .with_static(build_static_context(root, view, state));
         ctx.transform_depth = crate::xpath::eval::transform::MAX_DEPTH;
@@ -6261,7 +6290,7 @@ fn compile_template(
                 for (name, value) in state.statics.iter() {
                     ctx.bind_var(name.clone(), value.clone());
                 }
-                let m = ValueTemplate::parse(&raw)?
+                let m = ValueTemplate::parse_nested(&raw, state.max_nesting)?
                     .evaluate_with_host(&ctx, &StaticHost)?;
                 Some(pattern(&m, el, view, state)?)
             }
@@ -6627,7 +6656,8 @@ fn compile_text(
     if state.expand_text {
         Ok(Some(Instruction::TextTemplate {
             template: {
-                let template = ValueTemplate::parse(&text)?;
+                let template =
+                    ValueTemplate::parse_nested(&text, state.max_nesting)?;
                 state.check_at(template.exprs(), node, parent, view)?;
                 template
             },
@@ -6992,7 +7022,7 @@ fn static_eval(
     for (name, value) in state.statics.iter() {
         ctx.bind_var(name.clone(), value.clone());
     }
-    parse(raw)?.evaluate_with_host(&ctx, &StaticHost)
+    parse_nested(raw, state.max_nesting)?.evaluate_with_host(&ctx, &StaticHost)
 }
 
 /// The value of a static `xsl:param` or `xsl:variable`: its `select`,

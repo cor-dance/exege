@@ -29,10 +29,10 @@ use crate::xpath::ast::{
     ItemPattern, ItemType, Occurrence, SequencePattern, SequenceType,
 };
 use crate::xpath::eval::{match_node_test, matches_item_type};
-use crate::xpath::parser::item_pattern;
+use crate::xpath::parser::{MAX_NESTING, item_pattern};
 use crate::xpath::{
     Axis, BinaryOp, DynamicContext, Expr, HostFunctions, NameTest, NodeTest,
-    StaticContext, Step, parse,
+    StaticContext, Step, parse_nested,
 };
 use crate::{Error, ErrorCode, Result};
 
@@ -301,13 +301,22 @@ impl Pattern {
     /// # Ok::<(), exege::Error>(())
     /// ```
     pub fn parse(input: &str) -> Result<Self> {
+        Self::parse_nested(input, MAX_NESTING)
+    }
+
+    pub(crate) fn parse_nested(input: &str, max: usize) -> Result<Self> {
         let invalid = |e: Error| {
+            if e.code() == ErrorCode::LimitExceeded {
+                return e;
+            }
             Error::new(
                 ErrorCode::Xtse0340,
                 format!("invalid match pattern {input:?}: {}", e.detail()),
             )
         };
-        if let Some((item, preds)) = item_pattern(input).map_err(invalid)? {
+        if let Some((item, preds)) =
+            item_pattern(input, max).map_err(invalid)?
+        {
             let shape = Shape::compile(item)?;
             let default_priority =
                 if preds.is_empty() { shape.priority() } else { 0.5 };
@@ -322,7 +331,7 @@ impl Pattern {
                 }],
             });
         }
-        Self::from_expr(&parse(input).map_err(invalid)?, input)
+        Self::from_expr(&parse_nested(input, max).map_err(invalid)?, input)
     }
 
     fn from_expr(expr: &Expr, input: &str) -> Result<Self> {

@@ -33,7 +33,7 @@ impl StaticContext {
     /// # Ok::<(), exege::Error>(())
     /// ```
     pub fn compile(&self, source: &str) -> Result<CompiledXPath> {
-        let mut expression = parse(source)?;
+        let mut expression = parse_nested(source, self.max_nesting())?;
         validate_names(&expression, self)?;
         prepare(&mut expression, self);
         Ok(CompiledXPath { expression, scope: self.clone() })

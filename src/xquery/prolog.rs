@@ -248,6 +248,7 @@ pub(crate) fn parse(source: &str, statics: &StaticContext) -> Result<Module> {
         pos: 0,
         lex_err: None,
         open_records: false,
+        nesting: statics.max_nesting(),
         xq: Some(Box::new(State {
             sc: sc.clone(),
             function_ns: FN_NS.into(),

@@ -2313,3 +2313,37 @@ fn source_documents_are_validated_on_request() {
     assert_eq!(code("type='t'", bad), ErrorCode::Xtte1540);
     assert_eq!(code("validation='lax' type='t'", good), ErrorCode::Xtse1505);
 }
+
+#[test]
+fn nesting_has_a_limit() {
+    // Debug builds use a lot of stack for each level.
+    let test = || {
+        let strings = pool();
+        let deep = format!("{}1{}", "(".repeat(150), ")".repeat(150));
+        for used in [
+            format!("<xsl:sequence select='{deep}'/>"),
+            format!("<a b='{{{deep}}}'/>"),
+            format!("<a xsl:use-when='{deep}'/>"),
+            format!("<a xsl:expand-text='yes'>{{{deep}}}</a>"),
+            format!(
+                "<xsl:for-each-group select='.' \
+                 group-starting-with='a[{deep}]'/>"
+            ),
+        ] {
+            let xsl = format!(
+                "<xsl:stylesheet version='4.0' \
+                 xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
+                 <xsl:template match='/'>{used}</xsl:template>\
+                 </xsl:stylesheet>"
+            );
+            let xsl = Document::parse_xml(&strings, xsl.as_bytes()).unwrap();
+            let e = Stylesheet::compile(&xsl).unwrap_err();
+            assert_eq!(e.code(), ErrorCode::LimitExceeded, "{used}");
+            let opts = CompileOptions::new().with_max_nesting(200);
+            let sheet = Stylesheet::compile_with(&xsl, &opts);
+            assert!(sheet.is_ok(), "{used}: {:?}", sheet.err());
+        }
+    };
+    let thread = std::thread::Builder::new().stack_size(256 << 20);
+    thread.spawn(test).unwrap().join().unwrap();
+}

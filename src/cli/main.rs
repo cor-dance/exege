@@ -92,6 +92,9 @@ type Res<T> = Result<T, Box<dyn std::error::Error>>;
 const STACK: usize =
     if cfg!(target_pointer_width = "64") { 1 << 30 } else { 256 << 20 };
 
+/// How deep expressions may nest on that stack.
+const NESTING: usize = 2_000;
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let work = move || match run(&args) {
@@ -203,6 +206,7 @@ fn params(a: &Args) -> Res<Vec<(OwnedName, Sequence)>> {
 fn static_context() -> Res<StaticContext> {
     let mut sc = StaticContext::new();
     sc.set_base_uri(Some(&files::directory_uri(".")?));
+    sc.set_max_nesting(NESTING);
     Ok(sc)
 }
 

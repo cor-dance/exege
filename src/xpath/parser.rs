@@ -39,7 +39,32 @@ use crate::{Error, ErrorCode, Result};
 /// assert!(parse("1 +").is_err());
 /// ```
 pub fn parse(input: &str) -> Result<Expr> {
-    whole(Parser::new(input)?)
+    parse_nested(input, MAX_NESTING)
+}
+
+/// How deep [`parse`] lets an expression nest.
+pub(crate) const MAX_NESTING: usize = 100;
+
+/// Like [`parse`], for expressions that nest up to `max` levels deep.
+///
+/// Parsing is recursive, and a thread that runs out of stack aborts the
+/// program. [`parse`] therefore stops at 100 levels, with
+/// [`ErrorCode::LimitExceeded`]. An expression inside another is one
+/// level more, and so is a type inside another, or a sign. A level can
+/// take 10 KB of stack in a release build, and 65 KB in a debug build.
+/// Raise the limit only where the stack has room for it.
+///
+/// ```
+/// use exege::ErrorCode;
+/// use exege::xpath::parse_nested;
+/// assert!(parse_nested("((1))", 3).is_ok());
+/// let e = parse_nested("((1))", 2).unwrap_err();
+/// assert_eq!(e.code(), ErrorCode::LimitExceeded);
+/// ```
+pub fn parse_nested(input: &str, max: usize) -> Result<Expr> {
+    let mut p = Parser::new(input)?;
+    p.nesting = max;
+    whole(p)
 }
 
 /// Parses an XPath 3.1 expression. Most of what XPath 4.0 added to the
@@ -64,8 +89,9 @@ pub fn parse_xpath31(input: &str) -> Result<Expr> {
 /// Parses an expression in a stylesheet. XSLT 4.0 allows record types
 /// that can have more fields.
 #[cfg(feature = "xslt")]
-pub(crate) fn parse_xslt(input: &str) -> Result<Expr> {
+pub(crate) fn parse_xslt(input: &str, max: usize) -> Result<Expr> {
     let mut p = Parser::new(input)?;
+    p.nesting = max;
     p.open_records = true;
     whole(p)
 }
@@ -153,8 +179,10 @@ pub(crate) fn sequence_type(input: &str) -> Result<SequenceType> {
 #[cfg(feature = "xslt")]
 pub(crate) fn item_pattern(
     input: &str,
+    max: usize,
 ) -> Result<Option<(ItemPattern, Vec<Expr>)>> {
     let mut parser = Parser::new(input)?;
+    parser.nesting = max;
     if !parser.is_item_pattern_ahead() {
         return Ok(None);
     }
@@ -196,6 +224,18 @@ pub(crate) enum NameUse {
     Plain,
 }
 
+// How tightly the binary operators bind, loosest first.
+const OR: u8 = 0;
+const AND: u8 = 1;
+const COMPARISON: u8 = 2;
+const OTHERWISE: u8 = 3;
+const CONCAT: u8 = 4;
+const RANGE: u8 = 5;
+const ADDITIVE: u8 = 6;
+const MULTIPLICATIVE: u8 = 7;
+const UNION: u8 = 8;
+const INTERSECT: u8 = 9;
+
 /// Tokens kept ready past the current one in XQuery, where lexing
 /// further could run into the text of a direct constructor.
 #[cfg(feature = "xquery")]
@@ -215,6 +255,8 @@ pub(crate) struct Parser<'a> {
     pub(crate) lex_err: Option<Error>,
     /// Allows `record(a, *)`, which only XSLT 4.0 has.
     pub(crate) open_records: bool,
+    /// How many more levels may nest here.
+    pub(crate) nesting: usize,
     #[cfg(feature = "xquery")]
     pub(crate) xq: Option<Box<crate::xquery::parser::State>>,
 }
@@ -235,6 +277,7 @@ impl<'a> Parser<'a> {
             lex,
             tokens,
             open_records: false,
+            nesting: MAX_NESTING,
             pos: 0,
             lex_err: None,
             #[cfg(feature = "xquery")]
@@ -385,6 +428,23 @@ impl<'a> Parser<'a> {
         )
     }
 
+    /// Runs `f` one level deeper.
+    pub(crate) fn nested<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        if self.nesting == 0 {
+            return Err(Error::new(
+                ErrorCode::LimitExceeded,
+                "the expression is nested too deeply",
+            ));
+        }
+        self.nesting -= 1;
+        let out = f(self);
+        self.nesting += 1;
+        out
+    }
+
     pub(crate) fn parse_expr(&mut self) -> Result<Expr> {
         let first = self.parse_expr_single()?;
         if !self.eat(&TokenKind::Comma) {
@@ -401,6 +461,10 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn parse_expr_single(&mut self) -> Result<Expr> {
+        self.nested(Self::single)
+    }
+
+    fn single(&mut self) -> Result<Expr> {
         #[cfg(feature = "xquery")]
         if self.is_xquery() {
             if let Some(expr) = self.parse_xq_single()? {
@@ -421,6 +485,7 @@ impl<'a> Parser<'a> {
         self.parse_or()
     }
 
+    #[inline(never)]
     fn parse_if(&mut self) -> Result<Expr> {
         self.expect_kw("if")?;
         self.expect(&TokenKind::LParen, "'('")?;
@@ -544,6 +609,7 @@ impl<'a> Parser<'a> {
         self.parse_expr_single()
     }
 
+    #[inline(never)]
     fn parse_clause(&mut self) -> Result<Expr> {
         if self.is_kw("let") { self.parse_let() } else { self.parse_for() }
     }
@@ -747,6 +813,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline(never)]
     fn parse_quantified(&mut self) -> Result<Expr> {
         let every = self.eat_kw("every");
         if !every {
@@ -780,222 +847,100 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn parse_or(&mut self) -> Result<Expr> {
-        let mut expr = self.parse_and()?;
-        while self.eat_kw("or") {
-            let right = self.parse_and()?;
-            expr = Expr::Binary {
-                op: BinaryOp::Or,
-                left: Box::new(expr),
-                right: Box::new(right),
-            };
-        }
-        Ok(expr)
+        self.parse_binary(OR)
     }
 
-    fn parse_and(&mut self) -> Result<Expr> {
-        let mut expr = self.parse_comparison()?;
-        while self.eat_kw("and") {
-            let right = self.parse_comparison()?;
-            expr = Expr::Binary {
-                op: BinaryOp::And,
-                left: Box::new(expr),
-                right: Box::new(right),
-            };
-        }
-        Ok(expr)
-    }
-
-    /// `A otherwise B` (XPath 4.0 §4.18).
-    fn parse_otherwise(&mut self) -> Result<Expr> {
-        let mut expr = self.parse_concat()?;
-        while self.eat_kw("otherwise") {
-            let right = self.parse_concat()?;
-            expr = Expr::Binary {
-                op: BinaryOp::Otherwise,
-                left: Box::new(expr),
-                right: Box::new(right),
-            };
-        }
-        Ok(expr)
-    }
-
-    fn parse_comparison(&mut self) -> Result<Expr> {
-        let expr = self.parse_otherwise()?;
-        let op = match self.peek_kind() {
-            Some(TokenKind::Eq) => Some(BinaryOp::GenEq),
-            Some(TokenKind::Ne) => Some(BinaryOp::GenNe),
-            Some(TokenKind::Lt) => Some(BinaryOp::GenLt),
-            Some(TokenKind::Le) => Some(BinaryOp::GenLe),
-            Some(TokenKind::Gt) => Some(BinaryOp::GenGt),
-            Some(TokenKind::Ge) => Some(BinaryOp::GenGe),
-            Some(TokenKind::LtLt) => Some(BinaryOp::Precedes),
-            Some(TokenKind::GtGt) => Some(BinaryOp::Follows),
-            Some(TokenKind::Name(n)) => match n.as_ref() {
-                "eq" => Some(BinaryOp::ValEq),
-                "ne" => Some(BinaryOp::ValNe),
-                "lt" => Some(BinaryOp::ValLt),
-                "le" => Some(BinaryOp::ValLe),
-                "gt" => Some(BinaryOp::ValGt),
-                "ge" => Some(BinaryOp::ValGe),
-                "is" => Some(BinaryOp::Is),
-                "is-not" => return self.parse_node_comparison(expr, "is"),
-                "precedes" => Some(BinaryOp::Precedes),
-                "follows" => Some(BinaryOp::Follows),
+    /// The binary operator here: how tightly it binds, what it does,
+    /// and whether the result is negated.
+    fn binary_op(&self) -> Option<(u8, BinaryOp, bool)> {
+        let (level, op) = match self.peek_kind()? {
+            TokenKind::Eq => (COMPARISON, BinaryOp::GenEq),
+            TokenKind::Ne => (COMPARISON, BinaryOp::GenNe),
+            TokenKind::Lt => (COMPARISON, BinaryOp::GenLt),
+            TokenKind::Le => (COMPARISON, BinaryOp::GenLe),
+            TokenKind::Gt => (COMPARISON, BinaryOp::GenGt),
+            TokenKind::Ge => (COMPARISON, BinaryOp::GenGe),
+            TokenKind::LtLt => (COMPARISON, BinaryOp::Precedes),
+            TokenKind::GtGt => (COMPARISON, BinaryOp::Follows),
+            TokenKind::PipePipe => (CONCAT, BinaryOp::Concat),
+            TokenKind::Plus => (ADDITIVE, BinaryOp::Add),
+            TokenKind::Minus => (ADDITIVE, BinaryOp::Sub),
+            TokenKind::Star => (MULTIPLICATIVE, BinaryOp::Mul),
+            TokenKind::Pipe => (UNION, BinaryOp::Union),
+            TokenKind::Name(n) => match n.as_ref() {
+                "or" => (OR, BinaryOp::Or),
+                "and" => (AND, BinaryOp::And),
+                "eq" => (COMPARISON, BinaryOp::ValEq),
+                "ne" => (COMPARISON, BinaryOp::ValNe),
+                "lt" => (COMPARISON, BinaryOp::ValLt),
+                "le" => (COMPARISON, BinaryOp::ValLe),
+                "gt" => (COMPARISON, BinaryOp::ValGt),
+                "ge" => (COMPARISON, BinaryOp::ValGe),
+                "is" => (COMPARISON, BinaryOp::Is),
+                "precedes" => (COMPARISON, BinaryOp::Precedes),
+                "follows" => (COMPARISON, BinaryOp::Follows),
+                // The opposite of another one. They give an empty
+                // sequence for an empty operand.
+                "is-not" => return Some((COMPARISON, BinaryOp::Is, true)),
                 "precedes-or-is" => {
-                    return self.parse_node_comparison(expr, "follows");
+                    return Some((COMPARISON, BinaryOp::Follows, true));
                 }
                 "follows-or-is" => {
-                    return self.parse_node_comparison(expr, "precedes");
+                    return Some((COMPARISON, BinaryOp::Precedes, true));
                 }
-                _ => None,
+                // XPath 4.0 §4.18.
+                "otherwise" => (OTHERWISE, BinaryOp::Otherwise),
+                "to" => (RANGE, BinaryOp::To),
+                "\u{d7}" => (MULTIPLICATIVE, BinaryOp::Mul),
+                "div" | "\u{f7}" => (MULTIPLICATIVE, BinaryOp::Div),
+                "idiv" => (MULTIPLICATIVE, BinaryOp::Idiv),
+                "mod" => (MULTIPLICATIVE, BinaryOp::Mod),
+                "union" => (UNION, BinaryOp::Union),
+                "intersect" => (INTERSECT, BinaryOp::Intersect),
+                "except" => (INTERSECT, BinaryOp::Except),
+                _ => return None,
             },
-            _ => None,
+            _ => return None,
         };
-        if let Some(op) = op {
-            self.advance(1);
-            let right = self.parse_otherwise()?;
-            Ok(Expr::Binary {
-                op,
-                left: Box::new(expr),
-                right: Box::new(right),
-            })
-        } else {
-            Ok(expr)
-        }
+        Some((level, op, false))
     }
 
-    /// The node comparisons that are the opposite of another one.
-    /// They give an empty sequence for an empty operand.
-    fn parse_node_comparison(
-        &mut self,
-        left: Expr,
-        opposite: &str,
-    ) -> Result<Expr> {
-        self.advance(1);
-        let right = self.parse_otherwise()?;
-        let op = match opposite {
-            "is" => BinaryOp::Is,
-            "follows" => BinaryOp::Follows,
-            _ => BinaryOp::Precedes,
-        };
-        let compared =
-            Expr::Binary { op, left: Box::new(left), right: Box::new(right) };
-        Ok(Expr::Binary {
-            op: BinaryOp::SimpleMap,
-            left: Box::new(compared),
-            right: Box::new(fn_call("not", vec![Expr::ContextItem])),
-        })
-    }
-
-    fn parse_concat(&mut self) -> Result<Expr> {
-        let mut expr = self.parse_range()?;
-        while self.eat(&TokenKind::PipePipe) {
-            let right = self.parse_range()?;
-            expr = Expr::Binary {
-                op: BinaryOp::Concat,
-                left: Box::new(expr),
-                right: Box::new(right),
-            };
-        }
-        Ok(expr)
-    }
-
-    fn parse_range(&mut self) -> Result<Expr> {
-        let expr = self.parse_additive()?;
-        if self.eat_kw("to") {
-            let right = self.parse_additive()?;
-            Ok(Expr::Binary {
-                op: BinaryOp::To,
-                left: Box::new(expr),
-                right: Box::new(right),
-            })
-        } else {
-            Ok(expr)
-        }
-    }
-
-    fn parse_additive(&mut self) -> Result<Expr> {
-        let mut expr = self.parse_multiplicative()?;
+    /// Operands joined by operators that bind at least as tightly as
+    /// `min`. This is a loop, because a function for each level would
+    /// take most of the stack that a nested expression needs.
+    fn parse_binary(&mut self, min: u8) -> Result<Expr> {
+        // Operators whose right side is not complete.
+        let mut open: Vec<(u8, BinaryOp, bool, Expr)> = Vec::new();
         loop {
-            let op = match self.peek_kind() {
-                Some(TokenKind::Plus) => BinaryOp::Add,
-                Some(TokenKind::Minus) => BinaryOp::Sub,
-                _ => break,
-            };
-            self.advance(1);
-            let right = self.parse_multiplicative()?;
-            expr = Expr::Binary {
-                op,
-                left: Box::new(expr),
-                right: Box::new(right),
-            };
-        }
-        Ok(expr)
-    }
-
-    fn parse_multiplicative(&mut self) -> Result<Expr> {
-        let mut expr = self.parse_union()?;
-        loop {
-            let op = match self.peek_kind() {
-                Some(TokenKind::Star) => BinaryOp::Mul,
-                Some(TokenKind::Name(n)) if n.as_ref() == "\u{d7}" => {
-                    BinaryOp::Mul
-                }
-                Some(TokenKind::Name(n))
-                    if matches!(n.as_ref(), "div" | "\u{f7}") =>
+            let mut right = self.parse_but_with()?;
+            let mut next = self.binary_op().filter(|n| n.0 >= min);
+            while let Some((level, op, not, left)) =
+                open.pop_if(|o| next.is_none_or(|n| o.0 >= n.0))
+            {
+                // `1 = 2 = 3` and `1 to 2 to 3` are errors.
+                if matches!(level, COMPARISON | RANGE)
+                    && next.is_some_and(|n| n.0 == level)
                 {
-                    BinaryOp::Div
+                    next = None;
                 }
-                Some(TokenKind::Name(n)) if n.as_ref() == "idiv" => {
-                    BinaryOp::Idiv
+                right = Expr::Binary {
+                    op,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                };
+                if not {
+                    let not = fn_call("not", vec![Expr::ContextItem]);
+                    right = Expr::Binary {
+                        op: BinaryOp::SimpleMap,
+                        left: Box::new(right),
+                        right: Box::new(not),
+                    };
                 }
-                Some(TokenKind::Name(n)) if n.as_ref() == "mod" => {
-                    BinaryOp::Mod
-                }
-                _ => break,
-            };
+            }
+            let Some((level, op, not)) = next else { return Ok(right) };
             self.advance(1);
-            let right = self.parse_union()?;
-            expr = Expr::Binary {
-                op,
-                left: Box::new(expr),
-                right: Box::new(right),
-            };
+            open.push((level, op, not, right));
         }
-        Ok(expr)
-    }
-
-    fn parse_union(&mut self) -> Result<Expr> {
-        let mut expr = self.parse_intersect_except()?;
-        while self.eat(&TokenKind::Pipe) || self.eat_kw("union") {
-            let right = self.parse_intersect_except()?;
-            expr = Expr::Binary {
-                op: BinaryOp::Union,
-                left: Box::new(expr),
-                right: Box::new(right),
-            };
-        }
-        Ok(expr)
-    }
-
-    fn parse_intersect_except(&mut self) -> Result<Expr> {
-        let mut expr = self.parse_but_with()?;
-        loop {
-            let op = if self.eat_kw("intersect") {
-                BinaryOp::Intersect
-            } else if self.eat_kw("except") {
-                BinaryOp::Except
-            } else {
-                break;
-            };
-            let right = self.parse_but_with()?;
-            expr = Expr::Binary {
-                op,
-                left: Box::new(expr),
-                right: Box::new(right),
-            };
-        }
-        Ok(expr)
     }
 
     fn parse_but_with(&mut self) -> Result<Expr> {
@@ -1113,6 +1058,10 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn parse_item_type(&mut self) -> Result<ItemType> {
+        self.nested(Self::item_type)
+    }
+
+    fn item_type(&mut self) -> Result<ItemType> {
         #[cfg(feature = "xquery")]
         if self.is_xquery() && self.peek_kind() == Some(&TokenKind::Percent) {
             // Annotations do not affect which functions match.
@@ -1275,14 +1224,14 @@ impl<'a> Parser<'a> {
 
     fn parse_unary(&mut self) -> Result<Expr> {
         if self.eat(&TokenKind::Plus) {
-            let expr = self.parse_unary()?;
+            let expr = self.nested(Self::parse_unary)?;
             return Ok(Expr::Unary {
                 op: UnaryOp::Plus,
                 expr: Box::new(expr),
             });
         }
         if self.eat(&TokenKind::Minus) {
-            let expr = self.parse_unary()?;
+            let expr = self.nested(Self::parse_unary)?;
             return Ok(Expr::Unary {
                 op: UnaryOp::Minus,
                 expr: Box::new(expr),
@@ -1558,37 +1507,21 @@ impl<'a> Parser<'a> {
             self.is_kw("array") && self.peek_at(1) == Some(&TokenKind::LBrace);
         let is_inline_fn = self.is_inline_function_ahead();
 
-        match self.peek_kind() {
+        let base = match self.peek_kind() {
             Some(TokenKind::Dot) => {
                 self.advance(1);
-                self.parse_postfix_tail(Expr::ContextItem)
+                Expr::ContextItem
             }
             Some(TokenKind::Question) => {
                 self.advance(1);
-                let key = self.parse_lookup_key()?;
-                self.parse_postfix_tail(Expr::UnaryLookup(key))
+                Expr::UnaryLookup(self.parse_lookup_key()?)
             }
-            Some(TokenKind::LBracket) => {
-                let arr = self.parse_square_array()?;
-                self.parse_postfix_tail(arr)
-            }
+            Some(TokenKind::LBracket) => self.parse_square_array()?,
             // XPath 4.0 allows `{ k: v }` without `map`.
-            Some(TokenKind::LBrace) => {
-                let m = self.parse_map_ctor()?;
-                self.parse_postfix_tail(m)
-            }
-            _ if is_map_ctor => {
-                let m = self.parse_map_ctor()?;
-                self.parse_postfix_tail(m)
-            }
-            _ if is_array_ctor => {
-                let a = self.parse_curly_array()?;
-                self.parse_postfix_tail(a)
-            }
-            _ if is_inline_fn => {
-                let f = self.parse_inline_function()?;
-                self.parse_postfix_tail(f)
-            }
+            Some(TokenKind::LBrace) => self.parse_map_ctor()?,
+            _ if is_map_ctor => self.parse_map_ctor()?,
+            _ if is_array_ctor => self.parse_curly_array()?,
+            _ if is_inline_fn => self.parse_inline_function()?,
             Some(
                 TokenKind::StringLit(_)
                 | TokenKind::IntLit(_)
@@ -1598,10 +1531,7 @@ impl<'a> Parser<'a> {
                 | TokenKind::Hash
                 | TokenKind::Dollar
                 | TokenKind::LParen,
-            ) => {
-                let base = self.parse_primary()?;
-                self.parse_postfix_tail(base)
-            }
+            ) => self.parse_primary()?,
             Some(
                 TokenKind::Name(_)
                 | TokenKind::PrefixedName { .. }
@@ -1610,21 +1540,24 @@ impl<'a> Parser<'a> {
                 if self.peek_at(1) == Some(&TokenKind::LParen)
                     || self.peek_at(1) == Some(&TokenKind::Hash)
                 {
-                    let base = self.parse_primary()?;
-                    self.parse_postfix_tail(base)
+                    self.parse_primary()?
                 } else {
-                    self.parse_axis_step()
+                    return self.parse_axis_step();
                 }
             }
-            _ => Err(self.err(&format!(
-                "expected step or primary expression, found {:?}",
-                self.peek_kind()
-            ))),
-        }
+            _ => {
+                return Err(self.err(&format!(
+                    "expected step or primary expression, found {:?}",
+                    self.peek_kind()
+                )));
+            }
+        };
+        self.parse_postfix_tail(base)
     }
 
     /// A computed node constructor, such as `element #a { E }` or
     /// `text { E }` (XPath 4.0 §4.13.2).
+    #[inline(never)]
     fn parse_constructor(&mut self) -> Result<Option<Expr>> {
         let Some(TokenKind::Name(word)) = self.peek_kind() else {
             return Ok(None);
@@ -1715,6 +1648,7 @@ impl<'a> Parser<'a> {
         Ok(expr)
     }
 
+    #[inline(never)]
     fn parse_lookup_key(&mut self) -> Result<LookupKey> {
         let number = matches!(
             self.peek_kind(),
@@ -1760,6 +1694,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline(never)]
     fn parse_map_ctor(&mut self) -> Result<Expr> {
         if self.is_kw("map") {
             self.advance(1);
@@ -1789,6 +1724,7 @@ impl<'a> Parser<'a> {
         Ok(Expr::MapConstructor(entries))
     }
 
+    #[inline(never)]
     fn parse_curly_array(&mut self) -> Result<Expr> {
         self.expect_kw("array")?;
         self.expect(&TokenKind::LBrace, "'{'")?;
@@ -1803,6 +1739,7 @@ impl<'a> Parser<'a> {
         Ok(Expr::ArrayConstructor { square: false, items: vec![body] })
     }
 
+    #[inline(never)]
     fn parse_square_array(&mut self) -> Result<Expr> {
         self.expect(&TokenKind::LBracket, "'['")?;
         if self.eat(&TokenKind::RBracket) {
@@ -1887,6 +1824,7 @@ impl<'a> Parser<'a> {
                                 pos: 0,
                                 lex_err: None,
                                 open_records: self.open_records,
+                                nesting: self.nesting,
                                 xq: self.xq.take(),
                             };
                             inner.fill();
@@ -1911,6 +1849,7 @@ impl<'a> Parser<'a> {
                         unreachable!()
                     } else {
                         let mut inner = Parser::new(&source)?;
+                        inner.nesting = self.nesting;
                         if inner.is_eof() {
                             None
                         } else {
@@ -2163,6 +2102,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    #[inline(never)]
     fn parse_axis_step(&mut self) -> Result<Expr> {
         if self.eat(&TokenKind::DotDot) {
             let predicates = self.parse_predicates()?;
@@ -2511,7 +2451,7 @@ impl<'a> Parser<'a> {
     #[cfg(feature = "xslt")]
     fn parse_item_pattern(&mut self) -> Result<(ItemPattern, Vec<Expr>)> {
         let pattern = if !self.is_item_pattern_ahead() {
-            let expr = self.parse_union()?;
+            let expr = self.parse_binary(UNION)?;
             return Ok((ItemPattern::Expr(expr), Vec::new()));
         } else if self.eat(&TokenKind::Tilde) || self.is_kw("record") {
             ItemPattern::Type(self.parse_item_type()?)
@@ -2594,7 +2534,7 @@ impl<'a> Parser<'a> {
             let occurrence = Occurrence::ZeroOrMore;
             return Ok(SequencePattern { pattern: None, occurrence });
         }
-        let pattern = self.parse_item_pattern()?;
+        let pattern = self.nested(Self::parse_item_pattern)?;
         let occurrence = self.parse_occurrence();
         Ok(SequencePattern { pattern: Some(Box::new(pattern)), occurrence })
     }

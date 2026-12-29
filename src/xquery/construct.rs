@@ -399,7 +399,7 @@ impl Parser<'_> {
                     } else if rest.starts_with("<?") {
                         DirContent::Node(self.instruction()?)
                     } else {
-                        DirContent::Element(self.element()?)
+                        DirContent::Element(self.nested(Self::element)?)
                     });
                 }
                 Some('&') => {

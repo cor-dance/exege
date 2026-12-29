@@ -14,7 +14,9 @@ use exi::strings::{GlobalConfig, GlobalStrings};
 
 use exege::ErrorCode;
 use exege::xdm::{Atomic, AtomizationMode, DocSet};
-use exege::xpath::{DynamicContext, StaticContext, evaluate, parse};
+use exege::xpath::{
+    DynamicContext, StaticContext, evaluate, parse, parse_nested,
+};
 
 fn pool() -> GlobalStrings {
     GlobalStrings::new(GlobalConfig::new()).expect("GlobalStrings")
@@ -2746,4 +2748,67 @@ fn schema_element_uses_the_declaration_of_the_node() {
     // Without validation, a node does not have the unnamed type.
     let expr = "parse-xml('<own>2026-01-02</own>')/schema-element(h1)";
     assert!(parse(expr).unwrap().evaluate(&ctx).unwrap().is_empty());
+}
+
+/// Debug builds use about 80 KB of stack for each nested call.
+fn on_big_stack(f: impl FnOnce() + Send + 'static) {
+    let thread = std::thread::Builder::new().stack_size(256 << 20);
+    thread.spawn(f).unwrap().join().unwrap();
+}
+
+#[test]
+fn nesting_has_a_limit() {
+    on_big_stack(|| {
+        for (open, inner, close) in [
+            ("(", "1", ")"),
+            ("[", "1", "]"),
+            ("{ 1: ", "1", " }"),
+            ("a[", "1", "]"),
+            ("abs(", "1", ")"),
+            ("1 => (", "abs#1", ")()"),
+            ("[]?(", "1", ")"),
+            ("fn() { ", "1", " }"),
+            ("`{ ", "1", " }`"),
+            ("-", "1", ""),
+            ("if (1) then ", "1", " else 1"),
+            ("let $a := 1 return ", "1", ""),
+            ("1 instance of array(", "item()", ")"),
+        ] {
+            // The type stands inside one expression.
+            let (first, rest) = match open.strip_prefix("1 instance of ") {
+                Some(ty) => (open, ty),
+                None => (open, open),
+            };
+            let nested = |n: usize| {
+                let more = rest.repeat(n - 1);
+                format!("{first}{more}{inner}{}", close.repeat(n))
+            };
+            assert!(parse(&nested(49)).is_ok(), "{open}");
+            for n in [101, 5_000] {
+                let e = parse(&nested(n)).unwrap_err();
+                assert_eq!(e.code(), ErrorCode::LimitExceeded, "{open}");
+            }
+            assert!(parse_nested(&nested(101), 1_000).is_ok(), "{open}");
+        }
+        // The outermost expression is the first level.
+        assert!(parse_nested("((1))", 3).is_ok());
+        assert!(parse_nested("((1))", 2).is_err());
+        // Neighbours do not add up.
+        assert!(parse(&format!("(1){}", ", (1)".repeat(5_000))).is_ok());
+        assert!(parse(&format!("1{}", " + (1)".repeat(200))).is_ok());
+    });
+}
+
+#[test]
+fn a_static_context_carries_the_nesting_limit() {
+    on_big_stack(|| {
+        let deep = format!("{}1{}", "(".repeat(150), ")".repeat(150));
+        let mut sc = StaticContext::new();
+        assert_eq!(
+            sc.compile(&deep).unwrap_err().code(),
+            ErrorCode::LimitExceeded
+        );
+        sc.set_max_nesting(200);
+        assert!(sc.compile(&deep).is_ok());
+    });
 }

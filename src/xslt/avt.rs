@@ -20,7 +20,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::xpath::{DynamicContext, Expr, HostFunctions, parse};
+use crate::xpath::{
+    DynamicContext, Expr, HostFunctions, parse_nested, parser::MAX_NESTING,
+};
 use crate::{Error, ErrorCode, Result};
 
 /// One segment of a parsed [`ValueTemplate`].
@@ -70,6 +72,10 @@ impl ValueTemplate {
     /// # Ok::<(), exege::Error>(())
     /// ```
     pub fn parse(input: &str) -> Result<Self> {
+        Self::parse_nested(input, MAX_NESTING)
+    }
+
+    pub(crate) fn parse_nested(input: &str, max: usize) -> Result<Self> {
         let mut parts = Vec::new();
         let mut lit = String::new();
         let bytes = input.as_bytes();
@@ -94,7 +100,9 @@ impl ValueTemplate {
                     if !crate::xslt::pattern::skip_comments(expr_src)
                         .is_empty()
                     {
-                        parts.push(TemplatePart::Expr(parse(expr_src)?));
+                        parts.push(TemplatePart::Expr(parse_nested(
+                            expr_src, max,
+                        )?));
                     }
                     i = expr_end + 1;
                 }
