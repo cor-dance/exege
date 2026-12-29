@@ -34,13 +34,12 @@ use exi::dom::{Document, NodeId};
 
 use crate::xdm::tree::Detached;
 use crate::xdm::{Atomic, Item, Node, Sequence, TreeView, XdmNodeKind};
-use crate::xpath::eval::{eval_expr, ncname};
-use crate::xpath::{DynamicContext, Expr, HostFunctions, NodeKind, QNameRef};
+use crate::xpath::eval::ncname;
+use crate::xpath::eval::run::Cx;
+use crate::xpath::eval::work::{Stage, Work};
+use crate::xpath::{DynamicContext, Expr, NodeKind, QNameRef};
 #[cfg(feature = "xquery")]
-use crate::xquery::{
-    ast::{DirContent, DirElement},
-    eval::parts,
-};
+use crate::xquery::ast::{DirContent, DirElement, Part};
 use crate::{Error, ErrorCode, Result};
 
 pub(crate) mod types;
@@ -49,8 +48,6 @@ use types::*;
 fn error(code: ErrorCode, message: &'static str) -> Error {
     Error::new(code, message)
 }
-
-pub(crate) type Host<'a, 'g> = Option<&'a dyn HostFunctions<'g>>;
 
 /// Atomizes a value that may hold one item.
 pub(crate) fn optional_atomic(
@@ -88,14 +85,16 @@ pub(crate) fn flatten(
     seq: &Sequence,
     f: &mut dyn FnMut(&Item) -> Result<()>,
 ) -> Result<()> {
-    for item in seq.iter() {
+    let mut left: Vec<&Item> = seq.iter().collect();
+    left.reverse();
+    while let Some(item) = left.pop() {
+        let from = left.len();
         match item {
-            Item::Array(a) => {
-                a.members().iter().try_for_each(|m| flatten(m, f))?
-            }
-            Item::JNode(n) => flatten(n.value(), f)?,
+            Item::Array(a) => left.extend(a.members().iter().flatten()),
+            Item::JNode(n) => left.extend(n.value().iter()),
             item => f(item)?,
         }
+        left[from..].reverse();
     }
     Ok(())
 }
@@ -109,19 +108,18 @@ const FRAGMENT: &str = "_exege_fragment";
 
 struct Builder<'a, 'd, 'g> {
     doc: Document<'g>,
-    ctx: &'a DynamicContext<'d, 'g>,
-    host: Host<'a, 'g>,
+    ctx: Cx<'a, 'd, 'g>,
     /// Elements that do not inherit namespaces.
     isolated: Vec<NodeId>,
 }
 
 /// An element, or a document's container, whose content is being
 /// added.
-struct Open<'a> {
+struct Open {
     node: NodeId,
     /// `None` for a document.
     name: Option<OwnedName>,
-    scope: &'a Scope,
+    scope: Scope,
     /// Whether the enclosing constructors' namespaces must be declared
     /// here, because this is the top of the tree.
     top: bool,
@@ -141,39 +139,300 @@ struct Open<'a> {
     text: String,
 }
 
-#[cfg(feature = "xquery")]
-pub(crate) fn element<'g>(
-    e: &DirElement,
-    ctx: &DynamicContext<'_, 'g>,
-    host: Host<'_, 'g>,
-) -> Result<Sequence> {
-    let mut b = Builder::new(ctx, host)?;
-    let id = b.element(e, None, false, ctx)?;
-    Ok(b.finish(id, false))
+/// A constructor of one node, whose name and content are expressions.
+struct Parts<'a> {
+    kind: Constructor,
+    name: Name<'a>,
+    content: Option<&'a Expr>,
+    scope: Scope,
+    named: Option<Named>,
 }
 
-pub(crate) fn node<'g>(
-    n: &NodeConstructor,
-    ctx: &DynamicContext<'_, 'g>,
-    host: Host<'_, 'g>,
-) -> Result<Sequence> {
-    let mut b = Builder::new(ctx, host)?;
-    let id = match n.kind {
-        Constructor::Element => {
-            let name = element_name(n, ctx, host)?;
-            let mut open = b.open(name, None, &[], &n.scope)?;
-            if let Some(content) = &n.content {
-                let value = eval_expr(content, ctx, host)?;
-                b.add(&mut open, &value)?;
+enum Name<'a> {
+    None,
+    Fixed(OwnedName),
+    Computed(&'a Expr),
+}
+
+/// The name of a node, once it is known to be valid.
+#[derive(Clone)]
+enum Named {
+    Not,
+    Node(OwnedName),
+    /// The target of a processing instruction, or a namespace prefix.
+    Text(String),
+}
+
+/// What a constructor needs next.
+enum Wants<'a> {
+    Eval(&'a Expr),
+    /// Nothing: this is the name and the value of the content.
+    Nothing(Named, Sequence),
+}
+
+impl<'a> Parts<'a> {
+    #[cfg(feature = "xquery")]
+    fn new(n: &'a NodeConstructor) -> Self {
+        Parts {
+            kind: n.kind,
+            name: match &n.name {
+                None => Name::None,
+                Some(ConstructorName::Fixed(name)) => {
+                    Name::Fixed(name.clone())
+                }
+                Some(ConstructorName::Computed(e)) => Name::Computed(e),
+            },
+            content: n.content.as_ref(),
+            scope: n.scope.clone(),
+            named: None,
+        }
+    }
+
+    /// Takes the value of the last expression, or `None` to start.
+    fn next(
+        &mut self,
+        mut value: Option<Sequence>,
+        ctx: &DynamicContext<'_, '_>,
+    ) -> Result<Wants<'a>> {
+        let named = match &self.named {
+            Some(named) => named.clone(),
+            None => {
+                if let (None, Name::Computed(e)) = (&value, &self.name) {
+                    return Ok(Wants::Eval(e));
+                }
+                let named = self.checked_name(value.take(), ctx)?;
+                self.named = Some(named.clone());
+                named
             }
+        };
+        Ok(match (self.content, value) {
+            (Some(content), None) => Wants::Eval(content),
+            (_, value) => Wants::Nothing(named, value.unwrap_or_default()),
+        })
+    }
+
+    fn checked_name(
+        &self,
+        value: Option<Sequence>,
+        ctx: &DynamicContext<'_, '_>,
+    ) -> Result<Named> {
+        Ok(match self.kind {
+            Constructor::Document
+            | Constructor::Text
+            | Constructor::Comment => Named::Not,
+            Constructor::Element => {
+                Named::Node(self.element_name(value, ctx)?)
+            }
+            Constructor::Attribute => {
+                Named::Node(self.attribute_name(value, ctx)?)
+            }
+            Constructor::ProcessingInstruction => {
+                Named::Text(self.target(value, ctx)?)
+            }
+            Constructor::Namespace => Named::Text(self.prefix(value, ctx)?),
+        })
+    }
+
+    /// The one atomic value a name expression gives.
+    fn name_value(
+        &self,
+        value: Option<Sequence>,
+        ctx: &DynamicContext<'_, '_>,
+    ) -> Result<Atomic> {
+        match (&self.name, value) {
+            (Name::Fixed(name), _) => Ok(Atomic::QName(name.clone())),
+            (Name::Computed(_), Some(value)) => {
+                crate::xpath::eval::single_atomic(&value, ctx)
+            }
+            _ => Err(error(ErrorCode::Xpst0003, "a constructor needs a name")),
+        }
+    }
+
+    fn qname(
+        &self,
+        default_ns: &str,
+        value: Option<Sequence>,
+        ctx: &DynamicContext<'_, '_>,
+    ) -> Result<OwnedName> {
+        let text = match self.name_value(value, ctx)? {
+            Atomic::QName(name) => return Ok(name),
+            Atomic::String(s)
+            | Atomic::DerivedString(s, _)
+            | Atomic::UntypedAtomic(s) => s,
+            Atomic::AnyUri(s) if !ctx.static_context().is_xpath31() => s,
+            _ => {
+                return Err(error(
+                    ErrorCode::Xpty0004,
+                    "a node name is a QName or string",
+                ));
+            }
+        };
+        let bad = || error(ErrorCode::Xqdy0074, "invalid node name");
+        let text = crate::xdm::lexical::trim_xml_ws(&text);
+        let resolved =
+            self.scope.statics.eqname(text, default_ns).ok_or_else(bad)?;
+        if text.starts_with("Q{")
+            && resolved.uri().bytes().any(|b| b.is_ascii_whitespace())
+        {
+            let uri = crate::xdm::lexical::normalize_space(resolved.uri());
+            return Ok(OwnedName::new(&uri, resolved.local_name()));
+        }
+        Ok(resolved.to_owned())
+    }
+
+    fn element_name(
+        &self,
+        value: Option<Sequence>,
+        ctx: &DynamicContext<'_, '_>,
+    ) -> Result<OwnedName> {
+        let default_ns = self.scope.statics.default_element_namespace();
+        let name = self.qname(default_ns, value, ctx)?;
+        let (prefix, uri) = binding(&name);
+        if prefix == "xmlns"
+            || uri == XMLNS_NS
+            || (prefix == "xml") != (uri == XML_NS)
+        {
+            return Err(error(ErrorCode::Xqdy0096, "a reserved element name"));
+        }
+        Ok(name)
+    }
+
+    fn attribute_name(
+        &self,
+        value: Option<Sequence>,
+        ctx: &DynamicContext<'_, '_>,
+    ) -> Result<OwnedName> {
+        let name = self.qname("", value, ctx)?;
+        let (prefix, uri) = binding(&name);
+        let xmlns = uri.is_empty() && name.as_name().local_name() == "xmlns";
+        if prefix == "xmlns"
+            || uri == XMLNS_NS
+            || xmlns
+            || (prefix == "xml" && uri != XML_NS)
+            || (uri == XML_NS && !matches!(prefix, "xml" | ""))
+        {
+            return Err(error(
+                ErrorCode::Xqdy0044,
+                "a reserved attribute name",
+            ));
+        }
+        Ok(name)
+    }
+
+    /// The prefix of a namespace constructor.
+    fn prefix(
+        &self,
+        value: Option<Sequence>,
+        ctx: &DynamicContext<'_, '_>,
+    ) -> Result<String> {
+        let prefix = match (&self.name, value) {
+            (Name::Fixed(name), _) => name.as_name().local_name().into(),
+            (Name::Computed(_), Some(value)) => {
+                match optional_atomic(&value, ctx)? {
+                    None => String::new(),
+                    Some(
+                        Atomic::String(s)
+                        | Atomic::DerivedString(s, _)
+                        | Atomic::UntypedAtomic(s),
+                    ) => s.trim().into(),
+                    Some(_) => {
+                        return Err(error(
+                            ErrorCode::Xpty0004,
+                            "a namespace prefix is a string",
+                        ));
+                    }
+                }
+            }
+            _ => String::new(),
+        };
+        if !prefix.is_empty() && !ncname(&prefix) {
+            return Err(error(
+                ErrorCode::Xqdy0074,
+                "invalid namespace prefix",
+            ));
+        }
+        Ok(prefix)
+    }
+
+    /// The target of a processing instruction.
+    fn target(
+        &self,
+        value: Option<Sequence>,
+        ctx: &DynamicContext<'_, '_>,
+    ) -> Result<String> {
+        let target: String = match self.name_value(value, ctx)? {
+            Atomic::QName(q) if q.as_name().uri().is_empty() => {
+                q.as_name().local_name().into()
+            }
+            Atomic::String(s)
+            | Atomic::DerivedString(s, _)
+            | Atomic::UntypedAtomic(s) => String::from(s.trim()),
+            Atomic::AnyUri(s) if !ctx.static_context().is_xpath31() => {
+                String::from(s.trim())
+            }
+            _ => {
+                return Err(error(
+                    ErrorCode::Xpty0004,
+                    "a target is an NCName or string",
+                ));
+            }
+        };
+        if !ncname(&target) {
+            return Err(error(ErrorCode::Xqdy0041, "invalid target"));
+        }
+        if target.eq_ignore_ascii_case("xml") {
+            return Err(error(ErrorCode::Xqdy0064, "a reserved target"));
+        }
+        Ok(target)
+    }
+}
+
+/// A constructor that is not inside a direct one.
+pub(crate) struct One<'a, 'd, 'g> {
+    parts: Parts<'a>,
+    cx: Cx<'a, 'd, 'g>,
+}
+
+impl<'a, 'd, 'g> One<'a, 'd, 'g> {
+    #[cfg(feature = "xquery")]
+    pub(crate) fn new(n: &'a NodeConstructor, cx: Cx<'a, 'd, 'g>) -> Self {
+        One { parts: Parts::new(n), cx }
+    }
+}
+
+impl<'a, 'd, 'g> Work<'a, 'd, 'g> for One<'a, 'd, 'g> {
+    fn next(&mut self, value: Option<Sequence>) -> Result<Stage<'a, 'd, 'g>> {
+        Ok(match self.parts.next(value, &self.cx)? {
+            Wants::Eval(e) => Stage::Eval(e, self.cx.clone()),
+            Wants::Nothing(named, value) => {
+                let scope = &self.parts.scope;
+                let kind = self.parts.kind;
+                Stage::Done(node(kind, named, &value, scope, &self.cx)?)
+            }
+        })
+    }
+}
+
+fn node(
+    kind: Constructor,
+    named: Named,
+    value: &Sequence,
+    scope: &Scope,
+    cx: &Cx<'_, '_, '_>,
+) -> Result<Sequence> {
+    let mut b = Builder::new(cx.clone())?;
+    let id = match (kind, named) {
+        (Constructor::Element, Named::Node(name)) => {
+            let mut open = b.open(name, None, &[], scope)?;
+            b.add(&mut open, value)?;
             b.close(open)?
         }
-        Constructor::Document => {
+        (Constructor::Document, _) => {
             let root = b.doc.new_element(FRAGMENT)?;
             let mut open = Open {
                 node: root,
                 name: None,
-                scope: &n.scope,
+                scope: scope.clone(),
                 top: true,
                 namespaces: Vec::new(),
                 attributes: Vec::new(),
@@ -183,47 +442,38 @@ pub(crate) fn node<'g>(
                 closed: false,
                 text: String::new(),
             };
-            if let Some(content) = &n.content {
-                let value = eval_expr(content, ctx, host)?;
-                b.add(&mut open, &value)?;
-            }
+            b.add(&mut open, value)?;
             b.close(open)?;
             b.doc.set_root(root)?;
             let id = b.doc.document_node();
             return Ok(b.finish(id, true));
         }
-        Constructor::Attribute => {
-            let (name, value) = attribute(n, ctx, host)?;
+        (Constructor::Attribute, Named::Node(name)) => {
+            let value = attribute_value(&name, joined(value, cx)?);
             return b.lone_attribute(name, &value);
         }
-        Constructor::Text => {
-            let value = match &n.content {
-                Some(content) => eval_expr(content, ctx, host)?,
-                None => Sequence::empty(),
-            };
-            let atoms =
-                ctx.docs().atomize_sequence(&value, ctx.atomization())?;
+        (Constructor::Text, _) => {
+            let atoms = cx.docs().atomize_sequence(value, cx.atomization())?;
             if atoms.is_empty() {
                 return Ok(Sequence::empty());
             }
-            b.doc.new_text(&joined(&value, ctx)?)
+            b.doc.new_text(&joined(value, cx)?)
         }
-        Constructor::Namespace => return namespace(n, b, ctx, host),
-        Constructor::Comment | Constructor::ProcessingInstruction => {
-            b.leaf(n, ctx)?
+        (Constructor::Namespace, Named::Text(prefix)) => {
+            return namespace(&prefix, &joined(value, cx)?, b);
         }
+        (_, named) => b.leaf(named, &joined(value, cx)?)?,
     };
     Ok(b.finish(id, false))
 }
 
 /// A computed constructor of XPath 4.0 §4.13.2.
-pub(crate) fn computed<'g>(
+pub(crate) fn computed<'a, 'd, 'g>(
     kind: NodeKind,
-    name: &Option<alloc::sync::Arc<Expr>>,
-    content: &Option<alloc::sync::Arc<Expr>>,
-    ctx: &DynamicContext<'_, 'g>,
-    host: Host<'_, 'g>,
-) -> Result<Sequence> {
+    name: &'a Option<alloc::sync::Arc<Expr>>,
+    content: &'a Option<alloc::sync::Arc<Expr>>,
+    ctx: Cx<'a, 'd, 'g>,
+) -> Result<One<'a, 'd, 'g>> {
     let mut statics = ctx.static_context().clone();
     if statics.default_element_namespace() == "##any" {
         statics.set_default_element_namespace("");
@@ -240,12 +490,12 @@ pub(crate) fn computed<'g>(
                 QNameRef::Prefixed { prefix: Some(p), .. } => &**p,
                 _ => "",
             };
-            Some(ConstructorName::Fixed(full.with_prefix(prefix)))
+            Name::Fixed(full.with_prefix(prefix))
         }
-        Some(e) => Some(ConstructorName::Computed(e.clone())),
-        None => None,
+        Some(e) => Name::Computed(e),
+        None => Name::None,
     };
-    let n = NodeConstructor {
+    let parts = Parts {
         kind: match kind {
             NodeKind::Document => Constructor::Document,
             NodeKind::Element => Constructor::Element,
@@ -258,7 +508,8 @@ pub(crate) fn computed<'g>(
             NodeKind::Namespace => Constructor::Namespace,
         },
         name,
-        content: content.as_deref().cloned(),
+        content: content.as_deref(),
+        named: None,
         scope: Scope {
             statics: alloc::sync::Arc::new(statics),
             outer: alloc::sync::Arc::default(),
@@ -266,108 +517,13 @@ pub(crate) fn computed<'g>(
             inherit: true,
         },
     };
-    node(&n, ctx, host)
-}
-
-fn content<'g>(
-    n: &NodeConstructor,
-    ctx: &DynamicContext<'_, 'g>,
-    host: Host<'_, 'g>,
-) -> Result<String> {
-    match &n.content {
-        Some(e) => joined(&eval_expr(e, ctx, host)?, ctx),
-        None => Ok(String::new()),
-    }
-}
-
-/// The one atomic value a name expression gives.
-fn name_value<'g>(
-    n: &NodeConstructor,
-    ctx: &DynamicContext<'_, 'g>,
-    host: Host<'_, 'g>,
-) -> Result<Atomic> {
-    match &n.name {
-        Some(ConstructorName::Computed(e)) => {
-            crate::xpath::eval::single_atomic(&eval_expr(e, ctx, host)?, ctx)
-        }
-        Some(ConstructorName::Fixed(name)) => Ok(Atomic::QName(name.clone())),
-        None => Err(error(ErrorCode::Xpst0003, "a constructor needs a name")),
-    }
-}
-
-fn qname<'g>(
-    n: &NodeConstructor,
-    default_ns: &str,
-    ctx: &DynamicContext<'_, 'g>,
-    host: Host<'_, 'g>,
-) -> Result<OwnedName> {
-    let text = match name_value(n, ctx, host)? {
-        Atomic::QName(name) => return Ok(name),
-        Atomic::String(s)
-        | Atomic::DerivedString(s, _)
-        | Atomic::UntypedAtomic(s) => s,
-        Atomic::AnyUri(s) if !ctx.static_context().is_xpath31() => s,
-        _ => {
-            return Err(error(
-                ErrorCode::Xpty0004,
-                "a node name is a QName or string",
-            ));
-        }
-    };
-    let bad = || error(ErrorCode::Xqdy0074, "invalid node name");
-    let text = crate::xdm::lexical::trim_xml_ws(&text);
-    let resolved = n.scope.statics.eqname(text, default_ns).ok_or_else(bad)?;
-    if text.starts_with("Q{")
-        && resolved.uri().bytes().any(|b| b.is_ascii_whitespace())
-    {
-        let uri = crate::xdm::lexical::normalize_space(resolved.uri());
-        return Ok(OwnedName::new(&uri, resolved.local_name()));
-    }
-    Ok(resolved.to_owned())
-}
-
-fn element_name<'g>(
-    n: &NodeConstructor,
-    ctx: &DynamicContext<'_, 'g>,
-    host: Host<'_, 'g>,
-) -> Result<OwnedName> {
-    let default_ns = n.scope.statics.default_element_namespace();
-    let name = qname(n, default_ns, ctx, host)?;
-    let (prefix, uri) = binding(&name);
-    if prefix == "xmlns"
-        || uri == XMLNS_NS
-        || (prefix == "xml") != (uri == XML_NS)
-    {
-        return Err(error(ErrorCode::Xqdy0096, "a reserved element name"));
-    }
-    Ok(name)
+    Ok(One { parts, cx: ctx })
 }
 
 /// The prefix, empty for none, and URI of a name.
 fn binding(name: &OwnedName) -> (&str, &str) {
     let n = name.as_name();
     (n.prefix().unwrap_or(""), n.uri())
-}
-
-fn attribute<'g>(
-    n: &NodeConstructor,
-    ctx: &DynamicContext<'_, 'g>,
-    host: Host<'_, 'g>,
-) -> Result<(OwnedName, String)> {
-    let name = qname(n, "", ctx, host)?;
-    let (prefix, uri) = binding(&name);
-    let xmlns = uri.is_empty() && name.as_name().local_name() == "xmlns";
-    if prefix == "xmlns"
-        || uri == XMLNS_NS
-        || xmlns
-        || (prefix == "xml" && uri != XML_NS)
-        || (uri == XML_NS && !matches!(prefix, "xml" | ""))
-    {
-        return Err(error(ErrorCode::Xqdy0044, "a reserved attribute name"));
-    }
-    let value = content(n, ctx, host)?;
-    let value = attribute_value(&name, value);
-    Ok((name, value))
 }
 
 /// Normalizes the value of `xml:id`.
@@ -378,39 +534,13 @@ fn attribute_value(name: &OwnedName, value: String) -> String {
     crate::xdm::lexical::normalize_space(&value)
 }
 
-/// The prefix and URI of a namespace constructor.
-fn namespace_binding<'g>(
-    n: &NodeConstructor,
-    ctx: &DynamicContext<'_, 'g>,
-    host: Host<'_, 'g>,
-) -> Result<(Box<str>, Box<str>)> {
-    let prefix = match &n.name {
-        Some(ConstructorName::Fixed(name)) => {
-            name.as_name().local_name().into()
-        }
-        Some(ConstructorName::Computed(e)) => {
-            let value = eval_expr(e, ctx, host)?;
-            match optional_atomic(&value, ctx)? {
-                None => String::new(),
-                Some(
-                    Atomic::String(s)
-                    | Atomic::DerivedString(s, _)
-                    | Atomic::UntypedAtomic(s),
-                ) => s.trim().into(),
-                Some(_) => {
-                    return Err(error(
-                        ErrorCode::Xpty0004,
-                        "a namespace prefix is a string",
-                    ));
-                }
-            }
-        }
-        None => String::new(),
-    };
-    if !prefix.is_empty() && !ncname(&prefix) {
-        return Err(error(ErrorCode::Xqdy0074, "invalid namespace prefix"));
-    }
-    let uri = content(n, ctx, host)?;
+/// A namespace node belongs to an element, so a new one gets an
+/// element of its own.
+fn namespace(
+    prefix: &str,
+    uri: &str,
+    mut b: Builder<'_, '_, '_>,
+) -> Result<Sequence> {
     if uri.is_empty()
         || prefix == "xmlns"
         || uri == XMLNS_NS
@@ -418,35 +548,20 @@ fn namespace_binding<'g>(
     {
         return Err(error(ErrorCode::Xqdy0101, "invalid namespace binding"));
     }
-    Ok((prefix.into(), uri.into()))
-}
-
-/// A namespace node belongs to an element, so a new one gets an
-/// element of its own.
-fn namespace<'g>(
-    n: &NodeConstructor,
-    mut b: Builder<'_, '_, 'g>,
-    ctx: &DynamicContext<'_, 'g>,
-    host: Host<'_, 'g>,
-) -> Result<Sequence> {
-    let (prefix, uri) = namespace_binding(n, ctx, host)?;
     let id = b.doc.new_element(FRAGMENT)?;
     let holder = Detached { holder: true, ..Default::default() };
-    let doc = ctx.docs().store_detached(b.doc, false, None, holder);
-    let prefix = (!prefix.is_empty()).then_some(&*prefix);
-    Ok(Sequence::from(Node::namespace(doc, id, prefix, &uri)))
+    let doc = b.ctx.docs().store_detached(b.doc, false, None, holder);
+    let prefix = (!prefix.is_empty()).then_some(prefix);
+    Ok(Sequence::from(Node::namespace(doc, id, prefix, uri)))
 }
 
 impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
-    fn new(
-        ctx: &'a DynamicContext<'d, 'g>,
-        host: Host<'a, 'g>,
-    ) -> Result<Self> {
+    fn new(ctx: Cx<'a, 'd, 'g>) -> Result<Self> {
         let strings = ctx.docs().strings().ok_or_else(|| {
             error(ErrorCode::Exi, "node construction needs a string pool")
         })?;
         let doc = Document::new(strings);
-        Ok(Builder { doc, ctx, host, isolated: Vec::new() })
+        Ok(Builder { doc, ctx, isolated: Vec::new() })
     }
 
     /// Stores the finished tree, whose top node is `id`.
@@ -538,13 +653,13 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
         self.doc.namespaces(el).iter().any(|(p, _)| p.unwrap_or("") == prefix)
     }
 
-    fn open<'s>(
+    fn open(
         &mut self,
         name: OwnedName,
         parent: Option<NodeId>,
         own: &[(Box<str>, Box<str>)],
-        scope: &'s Scope,
-    ) -> Result<Open<'s>> {
+        scope: &Scope,
+    ) -> Result<Open> {
         let node = self.doc.new_element(name.as_name())?;
         if let Some(parent) = parent {
             self.doc.append_child(parent, node)?;
@@ -555,7 +670,7 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
         Ok(Open {
             node,
             name: Some(name),
-            scope,
+            scope: scope.clone(),
             top: parent.is_none(),
             namespaces: Vec::new(),
             attributes: Vec::new(),
@@ -568,7 +683,7 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
     }
 
     /// Writes the namespaces and attributes collected so far.
-    fn start(&mut self, open: &mut Open<'_>) -> Result<()> {
+    fn start(&mut self, open: &mut Open) -> Result<()> {
         if core::mem::replace(&mut open.started, true) {
             return Ok(());
         }
@@ -646,7 +761,7 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
 
     fn add_attribute(
         &self,
-        open: &mut Open<'_>,
+        open: &mut Open,
         name: OwnedName,
         value: String,
     ) -> Result<()> {
@@ -661,8 +776,8 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
     }
 
     /// Adds the value of one enclosed expression.
-    fn add(&mut self, open: &mut Open<'_>, value: &Sequence) -> Result<()> {
-        let ctx = self.ctx;
+    fn add(&mut self, open: &mut Open, value: &Sequence) -> Result<()> {
+        let ctx = &self.ctx.clone();
         let mut after_atomic = false;
         flatten(value, &mut |item| {
             let atomic = matches!(item, Item::Atomic(_));
@@ -689,11 +804,11 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
 
     fn add_node(
         &mut self,
-        open: &mut Open<'_>,
+        open: &mut Open,
         node: &Node,
         ctx: &DynamicContext<'_, 'g>,
     ) -> Result<()> {
-        let misplaced = |open: &Open<'_>| {
+        let misplaced = |open: &Open| {
             if open.name.is_none() {
                 return Err(error(
                     ErrorCode::Xpty0004,
@@ -754,7 +869,7 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
 
     fn add_child(
         &mut self,
-        open: &mut Open<'_>,
+        open: &mut Open,
         view: &TreeView<'_, 'g>,
         id: NodeId,
     ) -> Result<()> {
@@ -764,11 +879,11 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
             return Ok(());
         }
         self.flush(open)?;
-        self.copy(open.node, open.scope, view, id)
+        self.copy(open.node, &open.scope, view, id)
     }
 
     /// Writes the start tag and any text collected since.
-    fn flush(&mut self, open: &mut Open<'_>) -> Result<()> {
+    fn flush(&mut self, open: &mut Open) -> Result<()> {
         self.start(open)?;
         if !open.text.is_empty() {
             let text = self.doc.new_text(&open.text);
@@ -778,7 +893,7 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
         Ok(())
     }
 
-    fn close(&mut self, mut open: Open<'_>) -> Result<NodeId> {
+    fn close(&mut self, mut open: Open) -> Result<NodeId> {
         self.flush(&mut open)?;
         Ok(open.node)
     }
@@ -822,18 +937,19 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
     /// Declares `xmlns=""` on the topmost elements in no namespace
     /// that have a default one in scope.
     fn undeclare(&mut self, el: NodeId) -> Result<()> {
-        if self.lookup(el, "").is_empty() {
-            return Ok(());
-        }
-        let none = self.doc.name(el).is_some_and(|n| n.uri().is_empty());
-        if none {
-            return self.declare(el, "", "");
-        }
-        let children: Vec<_> = self.doc.children(el).collect();
-        for child in children {
-            if self.doc.kind(child) == exi::dom::NodeKind::Element {
-                self.undeclare(child)?;
+        let mut left = Vec::from([el]);
+        while let Some(el) = left.pop() {
+            if self.lookup(el, "").is_empty() {
+                continue;
             }
+            if self.doc.name(el).is_some_and(|n| n.uri().is_empty()) {
+                self.declare(el, "", "")?;
+                continue;
+            }
+            let children = self.doc.children(el);
+            left.extend(children.filter(|&child| {
+                self.doc.kind(child) == exi::dom::NodeKind::Element
+            }));
         }
         Ok(())
     }
@@ -848,6 +964,49 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
         view: &TreeView<'_, 'g>,
         id: NodeId,
     ) -> Result<()> {
+        let top = self.copy_start(parent, preserve, isolate, view, id)?;
+        let mut open: Vec<_> = top.into_iter().collect();
+        while let Some((element, children)) = open.last_mut() {
+            let Some(child) = children.next() else {
+                if let Some((element, _)) = open.pop() {
+                    self.close(element)?;
+                }
+                continue;
+            };
+            match view.kind(child) {
+                Some(XdmNodeKind::Element) => {
+                    self.flush(element)?;
+                    let parent = element.node;
+                    let isolate = view.isolated(child);
+                    open.extend(
+                        self.copy_start(
+                            parent, preserve, isolate, view, child,
+                        )?,
+                    );
+                }
+                Some(XdmNodeKind::Text) => {
+                    element.text.push_str(&view.string_value(child));
+                }
+                _ => {
+                    self.flush(element)?;
+                    let copy =
+                        self.doc.import(view.document(), child, true)?;
+                    self.doc.append_child(element.node, copy)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts the copy of an element. Gives its children too.
+    fn copy_start(
+        &mut self,
+        parent: NodeId,
+        preserve: bool,
+        isolate: bool,
+        view: &TreeView<'_, 'g>,
+        id: NodeId,
+    ) -> Result<Option<(Open, alloc::vec::IntoIter<NodeId>)>> {
         let owned = |id| {
             view.node_name(id).map(|n| {
                 let name = OwnedName::new(n.uri(), n.local_name());
@@ -857,7 +1016,7 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
                 }
             })
         };
-        let Some(name) = owned(id) else { return Ok(()) };
+        let Some(name) = owned(id) else { return Ok(None) };
         let scope = Scope {
             statics: Default::default(),
             outer: Default::default(),
@@ -878,115 +1037,21 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
                 open.attributes.push((name, view.string_value(a)));
             }
         }
-        for child in view.children(id) {
-            if view.kind(child) == Some(XdmNodeKind::Element) {
-                self.flush(&mut open)?;
-                let isolate = view.isolated(child);
-                self.copy_each(open.node, preserve, isolate, view, child)?;
-            } else {
-                self.add_child(&mut open, view, child)?;
-            }
-        }
-        self.close(open).map(drop)
+        let children: Vec<_> = view.children(id).into_iter().collect();
+        Ok(Some((open, children.into_iter())))
     }
 
-    #[cfg(feature = "xquery")]
-    fn element(
-        &mut self,
-        e: &DirElement,
-        parent: Option<NodeId>,
-        isolate: bool,
-        outer: &DynamicContext<'_, 'g>,
-    ) -> Result<NodeId> {
-        let changed;
-        let ctx = if e.namespaces.is_empty() {
-            outer
-        } else {
-            let mut sc = e.scope.statics.as_ref().clone();
-            sc.copy_host_tables(outer.static_context());
-            changed = outer.clone().with_static(sc);
-            &changed
-        };
-        let mut open =
-            self.open(e.name.clone(), parent, &e.namespaces, &e.scope)?;
-        open.isolate |= isolate;
-        for (name, value) in &e.attributes {
-            let value = parts(value, ctx, self.host)?;
-            let value = attribute_value(name, value);
-            self.add_attribute(&mut open, name.clone(), value)?;
-        }
-        for c in &e.content {
-            match c {
-                DirContent::Text(t) => {
-                    open.text.push_str(t);
-                    open.closed = true;
-                }
-                DirContent::Expr(expr) => {
-                    let value = eval_expr(expr, ctx, self.host)?;
-                    self.add(&mut open, &value)?;
-                }
-                DirContent::Element(child) => {
-                    open.closed = true;
-                    self.flush(&mut open)?;
-                    self.element(
-                        child,
-                        Some(open.node),
-                        open.synthesized,
-                        ctx,
-                    )?;
-                }
-                DirContent::Node(n) => {
-                    open.closed = true;
-                    self.flush(&mut open)?;
-                    let id = self.leaf(n, ctx)?;
-                    self.doc.append_child(open.node, id)?;
-                }
-            }
-        }
-        self.close(open)
-    }
-
-    /// Makes a comment or processing instruction.
-    fn leaf(
-        &mut self,
-        n: &NodeConstructor,
-        ctx: &DynamicContext<'_, 'g>,
-    ) -> Result<NodeId> {
-        let host = self.host;
-        if n.kind == Constructor::Comment {
-            let text = content(n, ctx, host)?;
+    /// Makes a comment, or a processing instruction if it has a name.
+    fn leaf(&mut self, named: Named, text: &str) -> Result<NodeId> {
+        let Named::Text(target) = named else {
             if text.contains("--") || text.ends_with('-') {
                 return Err(error(
                     ErrorCode::Xqdy0072,
                     "a comment holds '--' or ends in '-'",
                 ));
             }
-            return Ok(self.doc.new_comment(&text));
-        }
-        let target = match name_value(n, ctx, host)? {
-            Atomic::QName(q) if q.as_name().uri().is_empty() => {
-                q.as_name().local_name().into()
-            }
-            Atomic::String(s)
-            | Atomic::DerivedString(s, _)
-            | Atomic::UntypedAtomic(s) => String::from(s.trim()),
-            Atomic::AnyUri(s) if !ctx.static_context().is_xpath31() => {
-                String::from(s.trim())
-            }
-            _ => {
-                return Err(error(
-                    ErrorCode::Xpty0004,
-                    "a target is an NCName or string",
-                ));
-            }
+            return Ok(self.doc.new_comment(text));
         };
-        if !ncname(&target) {
-            return Err(error(ErrorCode::Xqdy0041, "invalid target"));
-        }
-        if target.eq_ignore_ascii_case("xml") {
-            return Err(error(ErrorCode::Xqdy0064, "a reserved target"));
-        }
-        let text = content(n, ctx, host)?;
         if text.contains("?>") {
             return Err(error(
                 ErrorCode::Xqdy0026,
@@ -995,5 +1060,185 @@ impl<'a, 'd, 'g> Builder<'a, 'd, 'g> {
         }
         let text = text.trim_start_matches([' ', '\t', '\r', '\n']);
         Ok(self.doc.new_pi(&target, text))
+    }
+}
+
+/// A direct element constructor, with those directly inside it.
+#[cfg(feature = "xquery")]
+pub(crate) struct Elements<'a, 'd, 'g> {
+    top: &'a DirElement,
+    cx: Cx<'a, 'd, 'g>,
+    builder: Option<Builder<'a, 'd, 'g>>,
+    /// The elements that are not complete, outermost first.
+    open: Vec<Making<'a, 'd, 'g>>,
+}
+
+#[cfg(feature = "xquery")]
+struct Making<'a, 'd, 'g> {
+    element: &'a DirElement,
+    open: Open,
+    cx: Cx<'a, 'd, 'g>,
+    /// The attribute that is next, and how much there is of it.
+    attribute: usize,
+    part: usize,
+    value: String,
+    /// The part of the content that is next.
+    content: usize,
+    /// The comment or processing instruction there.
+    leaf: Option<Parts<'a>>,
+}
+
+#[cfg(feature = "xquery")]
+impl<'a, 'd, 'g> Making<'a, 'd, 'g> {
+    fn new(
+        b: &mut Builder<'a, 'd, 'g>,
+        e: &'a DirElement,
+        parent: Option<NodeId>,
+        isolate: bool,
+        outer: &Cx<'a, 'd, 'g>,
+    ) -> Result<Self> {
+        let cx = if e.namespaces.is_empty() {
+            outer.clone()
+        } else {
+            let mut sc = e.scope.statics.as_ref().clone();
+            sc.copy_host_tables(outer.static_context());
+            Cx::from((**outer).clone().with_static(sc))
+        };
+        let mut open =
+            b.open(e.name.clone(), parent, &e.namespaces, &e.scope)?;
+        open.isolate |= isolate;
+        Ok(Making {
+            element: e,
+            open,
+            cx,
+            attribute: 0,
+            part: 0,
+            value: String::new(),
+            content: 0,
+            leaf: None,
+        })
+    }
+
+    /// Goes on until an expression is needed, an element starts inside
+    /// this one, or this one is complete.
+    fn next(
+        &mut self,
+        mut value: Option<Sequence>,
+        b: &mut Builder<'a, 'd, 'g>,
+    ) -> Result<Made<'a>> {
+        while let Some((name, parts)) =
+            self.element.attributes.get(self.attribute)
+        {
+            if let Some(value) = value.take() {
+                self.value.push_str(&joined(&value, &self.cx)?);
+            }
+            let Some(part) = parts.get(self.part) else {
+                let value = core::mem::take(&mut self.value);
+                let value = attribute_value(name, value);
+                b.add_attribute(&mut self.open, name.clone(), value)?;
+                self.attribute += 1;
+                self.part = 0;
+                continue;
+            };
+            self.part += 1;
+            match part {
+                Part::Text(t) => self.value.push_str(t),
+                Part::Expr(e) => return Ok(Made::Eval(e)),
+            }
+        }
+        while let Some(content) = self.element.content.get(self.content) {
+            match content {
+                DirContent::Text(t) => {
+                    self.open.text.push_str(t);
+                    self.open.closed = true;
+                }
+                DirContent::Expr(e) => match value.take() {
+                    Some(value) => b.add(&mut self.open, &value)?,
+                    None => return Ok(Made::Eval(e)),
+                },
+                DirContent::Element(child) => {
+                    self.open.closed = true;
+                    b.flush(&mut self.open)?;
+                    self.content += 1;
+                    return Ok(Made::Start(child));
+                }
+                DirContent::Node(n) => {
+                    let leaf = self.leaf.get_or_insert_with(|| Parts::new(n));
+                    match leaf.next(value.take(), &self.cx)? {
+                        Wants::Eval(e) => return Ok(Made::Eval(e)),
+                        Wants::Nothing(named, value) => {
+                            self.leaf = None;
+                            self.open.closed = true;
+                            b.flush(&mut self.open)?;
+                            let id =
+                                b.leaf(named, &joined(&value, &self.cx)?)?;
+                            b.doc.append_child(self.open.node, id)?;
+                        }
+                    }
+                }
+            }
+            self.content += 1;
+        }
+        Ok(Made::Element)
+    }
+}
+
+/// What an element needs next.
+#[cfg(feature = "xquery")]
+enum Made<'a> {
+    Eval(&'a Expr),
+    /// The element inside it.
+    Start(&'a DirElement),
+    /// Nothing: it is complete.
+    Element,
+}
+
+#[cfg(feature = "xquery")]
+impl<'a, 'd, 'g> Elements<'a, 'd, 'g> {
+    pub(crate) fn new(top: &'a DirElement, cx: Cx<'a, 'd, 'g>) -> Self {
+        Elements { top, cx, builder: None, open: Vec::new() }
+    }
+}
+
+#[cfg(feature = "xquery")]
+impl<'a, 'd, 'g> Work<'a, 'd, 'g> for Elements<'a, 'd, 'g> {
+    fn next(
+        &mut self,
+        mut value: Option<Sequence>,
+    ) -> Result<Stage<'a, 'd, 'g>> {
+        let mut b = match self.builder.take() {
+            Some(b) => b,
+            None => {
+                let mut b = Builder::new(self.cx.clone())?;
+                let top =
+                    Making::new(&mut b, self.top, None, false, &self.cx)?;
+                self.open.push(top);
+                b
+            }
+        };
+        while let Some(now) = self.open.last_mut() {
+            match now.next(value.take(), &mut b)? {
+                Made::Eval(e) => {
+                    let cx = now.cx.clone();
+                    self.builder = Some(b);
+                    return Ok(Stage::Eval(e, cx));
+                }
+                Made::Start(child) => {
+                    let parent = Some(now.open.node);
+                    let isolate = now.open.synthesized;
+                    let inner =
+                        Making::new(&mut b, child, parent, isolate, &now.cx)?;
+                    self.open.push(inner);
+                }
+                Made::Element => {
+                    let Some(made) = self.open.pop() else { break };
+                    let id = b.close(made.open)?;
+                    if self.open.is_empty() {
+                        return Ok(Stage::Done(b.finish(id, false)));
+                    }
+                }
+            }
+        }
+        Ok(Stage::Done(Sequence::empty()))
     }
 }

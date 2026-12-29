@@ -3,9 +3,12 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+#[cfg(feature = "xquery")]
 use exi::OwnedName;
 
-use crate::xpath::{Expr, StaticContext};
+#[cfg(feature = "xquery")]
+use crate::xpath::Expr;
+use crate::xpath::StaticContext;
 
 /// Namespace bindings as prefix (empty for the default) and URI.
 ///
@@ -27,6 +30,7 @@ pub type Bindings = Vec<(Box<str>, Box<str>)>;
 /// assert!(Query::compile(q).is_ok());
 /// # }
 /// ```
+#[cfg(feature = "xquery")]
 #[derive(Clone, Debug, PartialEq)]
 pub struct NodeConstructor {
     pub kind: Constructor,
@@ -65,6 +69,7 @@ pub enum Constructor {
 /// assert!(Query::compile(q).is_ok());
 /// # }
 /// ```
+#[cfg(feature = "xquery")]
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConstructorName {
     Fixed(OwnedName),

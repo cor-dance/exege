@@ -26,6 +26,8 @@ All notable changes to `exege` are documented in this file.
 - Functions that call functions, such as `for-each`, `fold-left` and
   `sort`, use that loop too, and so do `for`, `some`, `every` and
   predicates in XPath. Recursion through them takes no stack.
+- XQuery evaluates its functions, FLWOR expressions, `switch`,
+  `typeswitch`, `try` and node constructors on that loop as well.
 
 ## 0.6.0 — 2026-12-27
 

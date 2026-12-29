@@ -54,7 +54,7 @@ mod flwor;
 mod options;
 pub(crate) mod parser;
 pub(crate) mod program;
-mod prolog;
+pub(crate) mod prolog;
 
 use alloc::boxed::Box;
 use alloc::rc::Rc;

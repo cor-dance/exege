@@ -52,11 +52,13 @@ pub(crate) mod numeric;
 pub(crate) mod picture;
 mod ranges;
 mod rng;
-mod run;
+pub(crate) mod run;
 use each::is_constant;
 use library::tasks::Need;
 #[cfg(feature = "xslt")]
 pub(crate) use run::apply_predicates;
+#[cfg(feature = "xquery")]
+pub(crate) use run::eval_invocation;
 use run::eval_resolved_call;
 pub(crate) use run::{eval_call_item, eval_expr};
 mod scope;
@@ -70,6 +72,7 @@ mod timezone;
 pub(crate) mod transform;
 mod unbounded;
 mod uri;
+pub(crate) mod work;
 #[cfg(feature = "xquery")]
 pub(crate) use library::is_record;
 #[cfg(feature = "xslt")]
@@ -270,6 +273,17 @@ pub trait HostFunctions<'g> {
         _ctx: &DynamicContext<'_, 'g>,
     ) -> Option<Item> {
         self.function(name, arity)
+    }
+
+    /// A function that a query declares, for the evaluator's loop.
+    #[doc(hidden)]
+    #[cfg(feature = "xquery")]
+    fn declared(
+        &self,
+        _name: &OwnedName,
+        _arity: usize,
+    ) -> Option<crate::xquery::program::Declared> {
+        None
     }
 
     #[doc(hidden)]
@@ -2331,8 +2345,6 @@ fn eval_other<'g>(
     host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
     match expr {
-        #[cfg(feature = "xquery")]
-        Expr::XQuery(e) => crate::xquery::eval::eval(e, ctx, host),
         Expr::Literal(a) => Ok(Sequence::from(a.clone())),
         Expr::QName(q) => {
             let name = ctx.static_ctx.resolve_attr_name(q)?;
@@ -2414,9 +2426,6 @@ fn eval_other<'g>(
         }
         Expr::Argument { value: None, .. } => {
             Err(Error::new(ErrorCode::Xpst0003, "a stray placeholder"))
-        }
-        Expr::Construct { kind, name, content } => {
-            build::computed(*kind, name, content, ctx, host)
         }
         Expr::NamedFunctionRef { name, arity } => {
             let qn = ctx.static_ctx.resolve_call(name, *arity)?;
@@ -2859,7 +2868,10 @@ fn call_item<'d, 'g>(
             if let Some(f) =
                 f.downcast_ref::<crate::xquery::program::DeclaredFunction>()
             {
-                return f.call(&args, &call_ctx).map(Called::from);
+                let ctx = Rc::new(call_ctx);
+                let call = f.call(args, ctx.clone())?;
+                let outcome = Outcome::Declared(Box::new(call));
+                return Ok(Called::Named(outcome, ctx));
             }
             let Some(callable) = f.downcast_ref::<Callable>() else {
                 return Err(Error::new(
@@ -6083,6 +6095,9 @@ enum Outcome<'d, 'g> {
     Need(Need),
     /// The body of a function that is written in XPath.
     Body(Rc<library::Function>, Rc<DynamicContext<'d, 'g>>),
+    /// A call of a function that a query declares.
+    #[cfg(feature = "xquery")]
+    Declared(Box<crate::xquery::program::Invocation<'d, 'g>>),
 }
 
 impl From<Sequence> for Outcome<'_, '_> {
@@ -6118,6 +6133,24 @@ fn start_call<'d, 'g>(
     }
     if let Some(need) = library::engine_task(uri, local, vals, ctx)? {
         return Ok(Outcome::Need(need));
+    }
+    #[cfg(feature = "xquery")]
+    if !matches!(uri, FN_NS | XS_NS | MAP_NS | ARRAY_NS) {
+        if let (Some(schema), [value]) =
+            (ctx.static_ctx.schema.as_deref(), vals)
+        {
+            let cast =
+                cast_user_simple_type(schema, uri, local, value, true, ctx);
+            if let Some(result) = cast {
+                return result.map(Outcome::from);
+            }
+        }
+        if let Some(f) = host.and_then(|h| h.declared(qn, vals.len())) {
+            let args = vals.iter().cloned().map(Some).collect();
+            let ctx = Rc::new(ctx.enter_call()?);
+            let call = f.invoke(args, ctx);
+            return Ok(Outcome::Declared(Box::new(call)));
+        }
     }
     eval_engine_call(qn, vals, ctx, host).map(Outcome::from)
 }

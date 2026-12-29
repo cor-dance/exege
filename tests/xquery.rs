@@ -377,3 +377,98 @@ fn nesting_has_a_limit() {
     let thread = std::thread::Builder::new().stack_size(256 << 20);
     thread.spawn(test).unwrap().join().unwrap();
 }
+
+/// Each function here calls itself through another kind of expression.
+#[test]
+fn recursion_does_not_use_the_stack() {
+    let strings = pool();
+    for call in [
+        "f:f($n - 1)",
+        "f:f#1($n - 1)",
+        "let $f := f:f(?) return $f($n - 1)",
+        "for $i in $n - 1 return f:f($i)",
+        "for $i in f:f($n - 1) where $i = 0 return $i",
+        "for $i in 1 where f:f($n - 1) = 0 return 0",
+        "let $i := f:f($n - 1) return $i",
+        "for $i in 1 while f:f($n - 1) = 0 return 0",
+        "for $i in 1 group by $k := f:f($n - 1) return $k",
+        "for $i in 1 order by f:f($n - 1) return 0",
+        "for $i in 0 count $c return f:f($n - $c)",
+        "for member $m in [$n - 1] return f:f($m)",
+        "for key $k value $v in { 1: $n - 1 } return f:f($v)",
+        "for tumbling window $w in 0 start when f:f($n - 1) = 0 return $w",
+        "for sliding window $w in 0 start when true()
+         end when f:f($n - 1) = 0 return $w",
+        "switch (f:f($n - 1)) case 0 return 0 default return 1",
+        "switch (0) case f:f($n - 1) return 0 default return 1",
+        "switch (1) case 0 return 1 default return f:f($n - 1)",
+        "typeswitch (1) case $i as xs:integer return f:f($n - $i)
+         default return 1",
+        "try { f:f($n - 1) } catch * { 1 }",
+        "try { error() } catch * { f:f($n - 1) }",
+        "try { 0 } catch * { 1 } finally { f:f($n - 1)[. = 1] }",
+        "xs:integer(<a>{ f:f($n - 1) }</a>)",
+        "xs:integer(<a b='{ f:f($n - 1) }'/>/@b)",
+        "xs:integer(<a><b><!--x--><c>{ f:f($n - 1) }</c></b></a>)",
+        "xs:integer(element a { f:f($n - 1) })",
+        "xs:integer(text { f:f($n - 1) })",
+        "xs:integer(string(attribute { 'a' } { f:f($n - 1) }))",
+        "xs:integer(``[`{ f:f($n - 1) }`]``)",
+        "$n ! g:g()",
+        "h:h()($n)",
+    ] {
+        let q = format!(
+            "declare namespace f = 'f';
+             declare namespace g = 'g';
+             declare namespace h = 'h';
+             declare function g:g($x := f:f(. - 1)) {{ $x }};
+             declare function h:h() {{ f:f(?) => (fn($f) {{
+                 fn($n) {{ $f($n - 1) }} }})() }};
+             declare function f:f($n) as xs:integer {{
+                 if ($n = 0) then 0 else {call} }};
+             f:f(1000)"
+        );
+        let q = Query::compile(&q).unwrap_or_else(|e| panic!("{call}: {e}"));
+        let ctx = DynamicContext::new(DocSet::new().with_strings(&strings))
+            .with_max_call_depth(100_000);
+        let value = q.evaluate_in(&ctx);
+        let value = value.unwrap_or_else(|e| panic!("{call}: {e}"));
+        let zero = Atomic::integer(0);
+        assert_eq!(value.first().unwrap().as_atomic(), Some(&zero), "{call}");
+    }
+}
+
+#[test]
+fn try_goes_on_from_any_depth() {
+    for (query, result) in [
+        ("try { error() } catch * { 'a' }", "a"),
+        ("try { (1, (2, abs('x'))) ! string() } catch * { 'a' }", "a"),
+        (
+            "try { for $i in 1 to 3 return 1 div (3 - $i) } catch * { 'a' }",
+            "a",
+        ),
+        (
+            "try { try { error() } catch err:XPTY0004 { 1 } } catch * { 2 }",
+            "2",
+        ),
+        (
+            "try { try { error() } catch * { error((), 'b') } }
+          catch * { $err:description }",
+            "b",
+        ),
+        (
+            "try { try { 1 } catch * { 2 } finally { error((), 'c') } }
+          catch * { $err:description }",
+            "c",
+        ),
+        (
+            "try { try { error((), 'd') } catch * { error((), 'e') }
+          finally { () } } catch * { $err:description }",
+            "e",
+        ),
+        ("(try { error() } catch * { 1 }, 2) ! (. + 1)", "2 3"),
+        ("<a>{ try { <b>{ error() }</b> } catch * { 'f' } }</a>", "<a>f</a>"),
+    ] {
+        assert_eq!(text(query).as_deref(), Ok(result), "{query}");
+    }
+}

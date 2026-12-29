@@ -14,10 +14,11 @@ use core::ops::Deref;
 
 use super::each::{Head, Items, Kind, Loop, Sift};
 use super::library::tasks::{Need, Task};
+use super::work::{Stage, Work};
 use super::*;
 
 type Host<'a, 'g> = Option<&'a dyn HostFunctions<'g>>;
-pub(super) type Context<'d, 'g> = DynamicContext<'d, 'g>;
+pub(crate) type Context<'d, 'g> = DynamicContext<'d, 'g>;
 
 /// Evaluates an expression.
 pub(crate) fn eval_expr<'g>(
@@ -40,9 +41,27 @@ fn is_bare(expr: &Expr) -> bool {
         | Expr::Root
         | Expr::VarRef(_) => true,
         Expr::Step(step) => step.predicates.is_empty(),
-        Expr::FunctionCall { args, .. } => args.is_empty(),
-        #[cfg(feature = "xquery")]
-        Expr::XQuery(_) => true,
+        // Only common functions of the library. A query's own functions
+        // need the loop.
+        Expr::FunctionCall {
+            name: QNameRef::Prefixed { prefix, local },
+            args,
+        } => {
+            args.is_empty()
+                && prefix.as_deref().is_none_or(|p| p == "fn")
+                && matches!(
+                    &**local,
+                    "position"
+                        | "last"
+                        | "true"
+                        | "false"
+                        | "string"
+                        | "name"
+                        | "local-name"
+                        | "number"
+                        | "data"
+                )
+        }
         _ => false,
     }
 }
@@ -242,51 +261,74 @@ pub(crate) fn eval_call_item<'g>(
     run(call, host)
 }
 
+/// Calls a function that a query declares.
+#[cfg(feature = "xquery")]
+pub(crate) fn eval_invocation<'g>(
+    call: crate::xquery::program::Invocation<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
+) -> Result<Sequence> {
+    let cx = Cx::Made(call.ctx.clone());
+    run(Next::Begin(Outcome::Declared(Box::new(call)), cx), host)
+}
+
 fn run<'a, 'd, 'g>(
     first: Next<'a, 'd, 'g>,
     host: Host<'a, 'g>,
 ) -> Result<Sequence> {
-    let bodies = Bodies::default();
+    let kept = List::default();
     let mut next = first;
     let mut run = Run {
         host,
         stack: Vec::new(),
         known: BTreeMap::new(),
         last: None,
-        free: &bodies,
+        free: &kept,
     };
     loop {
-        next = match next {
-            Next::Eval(expr, cx) => run.start(expr, cx)?,
-            Next::Call(f, args, cx) => run.call(f, args, cx)?,
-            Next::Begin(outcome, cx) => run.begin(outcome, cx)?,
-            Next::Loop(head, input, cx) => run.input(head, input, cx)?,
+        let result = match next {
+            Next::Eval(expr, cx) => run.start(expr, cx),
+            Next::Call(f, args, cx) => run.call(f, args, cx),
+            Next::Begin(outcome, cx) => run.begin(outcome, cx),
+            Next::Loop(head, input, cx) => run.input(head, input, cx),
             #[cfg(feature = "xslt")]
-            Next::Sift(sift) => run.sift(sift)?,
+            Next::Sift(sift) => run.sift(sift),
             Next::Value(value) => match run.stack.pop() {
-                Some(frame) => run.resume(frame, value)?,
+                Some(frame) => run.resume(frame, value),
                 None => return Ok(value),
             },
+        };
+        next = match result {
+            Ok(next) => next,
+            Err(error) => run.unwind(error)?,
         };
     }
 }
 
-/// The bodies of the functions that the loop runs. The list keeps them
-/// alive, and frames borrow from it.
-#[derive(Default)]
-struct Bodies(OnceCell<Box<(Arc<Expr>, Bodies)>>);
+/// What a frame can borrow from while the loop runs.
+enum Kept {
+    /// The body of a function.
+    Body(Arc<Expr>),
+    #[cfg(feature = "xquery")]
+    Declared(Rc<crate::xquery::prolog::Function>),
+    #[cfg(feature = "xquery")]
+    Instance(Rc<crate::xquery::program::Instance>),
+}
 
-impl Drop for Bodies {
+/// A list that keeps things alive, and never moves them.
+#[derive(Default)]
+struct List(OnceCell<Box<(Kept, List)>>);
+
+impl Drop for List {
     fn drop(&mut self) {
         let mut next = self.0.take();
-        while let Some(mut body) = next {
-            next = body.1.0.take();
+        while let Some(mut kept) = next {
+            next = kept.1.0.take();
         }
     }
 }
 
 /// The context of an expression: that of the caller, or one made here.
-pub(super) enum Cx<'a, 'd, 'g> {
+pub(crate) enum Cx<'a, 'd, 'g> {
     Given(&'a Context<'d, 'g>),
     Made(Rc<Context<'d, 'g>>),
 }
@@ -308,6 +350,12 @@ impl<'d, 'g> Deref for Cx<'_, 'd, 'g> {
             Cx::Given(c) => c,
             Cx::Made(c) => c,
         }
+    }
+}
+
+impl<'d, 'g> From<Context<'d, 'g>> for Cx<'_, 'd, 'g> {
+    fn from(ctx: Context<'d, 'g>) -> Self {
+        Cx::Made(Rc::new(ctx))
     }
 }
 
@@ -370,6 +418,11 @@ enum Frame<'a, 'd, 'g> {
     Library(Rc<library::Function>, Cx<'a, 'd, 'g>),
     /// A function that calls the functions it is given.
     Task(Task, Cx<'a, 'd, 'g>),
+    /// An expression with several parts.
+    Work(Box<dyn Work<'a, 'd, 'g> + 'a>),
+    /// The end of a call into another query. This was the host.
+    #[cfg(feature = "xquery")]
+    Host(Host<'a, 'g>),
 }
 
 /// One expression, for each item of a sequence.
@@ -413,12 +466,12 @@ struct Call<'a> {
 struct Run<'a, 'd, 'g> {
     host: Host<'a, 'g>,
     stack: Vec<Frame<'a, 'd, 'g>>,
-    /// Where `Bodies` holds each body.
-    known: BTreeMap<*const Expr, &'a Expr>,
-    /// The body that was asked for last.
-    last: Option<(*const Expr, &'a Expr)>,
-    /// The end of the list of bodies.
-    free: &'a Bodies,
+    /// Where the list has each thing, by its address.
+    known: BTreeMap<*const (), &'a Kept>,
+    /// What was asked for last.
+    last: Option<(*const (), &'a Kept)>,
+    /// The end of the list.
+    free: &'a List,
 }
 
 impl<'a, 'd, 'g> Run<'a, 'd, 'g> {
@@ -490,6 +543,17 @@ impl<'a, 'd, 'g> Run<'a, 'd, 'g> {
                 let inner = Cx::Made(Rc::new(cx.without_focus()));
                 self.stack.push(Frame::First(expr, cx));
                 Next::Eval(keys, inner)
+            }
+            #[cfg(feature = "xquery")]
+            Expr::XQuery(e) => {
+                let mut work = crate::xquery::eval::start(e, cx);
+                let step = work.next(None)?;
+                self.work(work, step)?
+            }
+            Expr::Construct { kind, name, content } => {
+                let mut work = build::computed(*kind, name, content, cx)?;
+                let step = work.next(None)?;
+                self.work(Box::new(work), step)?
             }
             Expr::For { bindings, body } => {
                 bindings_loop(Kind::For, bindings, body, cx)
@@ -603,6 +667,15 @@ impl<'a, 'd, 'g> Run<'a, 'd, 'g> {
                 Next::Value(function_conversion(&value, ret, &cx)?)
             }
             Frame::Task(task, cx) => self.task(task, Some(value), cx)?,
+            Frame::Work(mut work) => {
+                let step = work.next(Some(value))?;
+                self.work(work, step)?
+            }
+            #[cfg(feature = "xquery")]
+            Frame::Host(host) => {
+                self.host = host;
+                Next::Value(value)
+            }
         })
     }
 
@@ -919,7 +992,7 @@ impl<'a, 'd, 'g> Run<'a, 'd, 'g> {
     ) -> Result<Next<'a, 'd, 'g>> {
         if let Some((body, ret, inner)) = enter_inline(&f, &args, &cx)? {
             let converts = ret.is_some();
-            let body = self.keep(body);
+            let body = self.body(body);
             let inner = Cx::Made(Rc::new(inner));
             if converts {
                 self.stack.push(Frame::Returns(f, inner.clone()));
@@ -950,11 +1023,70 @@ impl<'a, 'd, 'g> Run<'a, 'd, 'g> {
                 let Some(body) = &f.body else {
                     return Ok(Next::Value(Sequence::empty()));
                 };
-                let body = self.keep(body);
+                let body = self.body(body);
                 self.stack.push(Frame::Library(f, cx));
                 Next::Eval(body, Cx::Made(ctx))
             }
+            #[cfg(feature = "xquery")]
+            Outcome::Declared(call) => {
+                let (instance, function) = self.declared(&call);
+                let host: &'a dyn HostFunctions<'g> = instance;
+                let same = self.host.is_some_and(|h| {
+                    core::ptr::addr_eq(core::ptr::from_ref(h), instance)
+                });
+                if !same {
+                    self.stack.push(Frame::Host(self.host));
+                    self.host = Some(host);
+                }
+                let mut work = call.start(instance, function)?;
+                let step = work.next(None)?;
+                self.work(work, step)?
+            }
         })
+    }
+
+    /// Evaluates what an expression needs, until that takes a frame.
+    fn work(
+        &mut self,
+        mut work: Box<dyn Work<'a, 'd, 'g> + 'a>,
+        mut step: Stage<'a, 'd, 'g>,
+    ) -> Result<Next<'a, 'd, 'g>> {
+        loop {
+            let (expr, cx) = match step {
+                Stage::Eval(expr, cx) => (expr, cx),
+                #[cfg(feature = "xquery")]
+                Stage::Last(expr, cx) => return Ok(Next::Eval(expr, cx)),
+                Stage::Done(value) => return Ok(Next::Value(value)),
+            };
+            step = match simple(expr, &cx, self.host) {
+                Some(Ok(value)) => work.next(Some(value))?,
+                Some(Err(error)) => work.fail(error)?,
+                None => {
+                    self.stack.push(Frame::Work(work));
+                    return Ok(Next::Eval(expr, cx));
+                }
+            };
+        }
+    }
+
+    /// Gives an error to the frames, innermost first, until one of them
+    /// goes on.
+    fn unwind(&mut self, mut error: Error) -> Result<Next<'a, 'd, 'g>> {
+        while let Some(frame) = self.stack.pop() {
+            match frame {
+                Frame::Work(mut work) => {
+                    let step = work.fail(error);
+                    match step.and_then(|step| self.work(work, step)) {
+                        Ok(next) => return Ok(next),
+                        Err(e) => error = e,
+                    }
+                }
+                #[cfg(feature = "xquery")]
+                Frame::Host(host) => self.host = host,
+                _ => {}
+            }
+        }
+        Err(error)
     }
 
     fn task(
@@ -976,23 +1108,59 @@ impl<'a, 'd, 'g> Run<'a, 'd, 'g> {
     }
 
     /// The same body, for as long as the loop runs.
-    fn keep(&mut self, body: &Arc<Expr>) -> &'a Expr {
-        let key = Arc::as_ptr(body);
+    fn body(&mut self, body: &Arc<Expr>) -> &'a Expr {
+        let key = Arc::as_ptr(body).cast();
+        match self.keep(key, || Kept::Body(body.clone())) {
+            Kept::Body(body) => body,
+            #[cfg(feature = "xquery")]
+            _ => unreachable!("an address has one kind"),
+        }
+    }
+
+    /// The query and the function of a call, for as long as the loop
+    /// runs.
+    #[cfg(feature = "xquery")]
+    fn declared(
+        &mut self,
+        call: &crate::xquery::program::Invocation<'d, 'g>,
+    ) -> (
+        &'a crate::xquery::program::Instance,
+        &'a crate::xquery::prolog::Function,
+    ) {
+        let key = Rc::as_ptr(&call.instance).cast();
+        let instance =
+            self.keep(key, || Kept::Instance(call.instance.clone()));
+        let key = Rc::as_ptr(&call.function).cast();
+        let function =
+            self.keep(key, || Kept::Declared(call.function.clone()));
+        match (instance, function) {
+            (Kept::Instance(i), Kept::Declared(f)) => (i, f),
+            _ => unreachable!("an address has one kind"),
+        }
+    }
+
+    fn keep(
+        &mut self,
+        key: *const (),
+        new: impl FnOnce() -> Kept,
+    ) -> &'a Kept {
         if let Some((_, last)) = self.last.filter(|(k, _)| *k == key) {
             return last;
         }
-        if let Some(known) = self.known.get(&key) {
-            self.last = Some((key, known));
-            return known;
-        }
-        let kept = self
-            .free
-            .0
-            .get_or_init(|| Box::new((body.clone(), Bodies::default())));
-        self.free = &kept.1;
-        self.known.insert(key, &kept.0);
-        self.last = Some((key, &kept.0));
-        &kept.0
+        let kept = match self.known.get(&key) {
+            Some(known) => known,
+            None => {
+                let kept = self
+                    .free
+                    .0
+                    .get_or_init(|| Box::new((new(), List::default())));
+                self.free = &kept.1;
+                self.known.insert(key, &kept.0);
+                &kept.0
+            }
+        };
+        self.last = Some((key, kept));
+        kept
     }
 }
 

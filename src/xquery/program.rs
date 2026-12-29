@@ -15,7 +15,7 @@
 //! |---|---|
 //! | An import makes a module's public names visible, not those the module itself imports | `link` |
 //! | A global is evaluated once, on first use. One that needs itself fails with XQDY0054 | [`Instance`] |
-//! | A function's body sees its own module's static context and no focus | `Instance::invoke` |
+//! | A function's body sees its own module's static context and no focus | `Invocation` |
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -38,9 +38,11 @@ use super::prolog::{
 use super::{ModuleResolver, ModuleSource};
 use crate::xdm::{Atomic, Item, Sequence, XdmFunction, XdmMap};
 use crate::xpath::ast::RecordField;
+use crate::xpath::eval::run::Cx;
 use crate::xpath::eval::serialize::Output;
+use crate::xpath::eval::work::{Stage, Work};
 use crate::xpath::eval::{
-    BareFunctions, NamedType, cast_to_item_type, eval_expr,
+    BareFunctions, NamedType, cast_to_item_type, eval_expr, eval_invocation,
     function_conversion, relabel_record, single_atomic,
 };
 use crate::xpath::{
@@ -1099,97 +1101,6 @@ impl Instance {
         }
     }
 
-    fn invoke(
-        &self,
-        f: &Function,
-        args: &[Option<Sequence>],
-        default_focus: Option<&Option<(Sequence, usize, usize)>>,
-        ctx: &DynamicContext<'_, '_>,
-    ) -> Result<Sequence> {
-        let Some(body) = &f.body else {
-            return Err(error(
-                ErrorCode::Xpdy0130,
-                "external functions are not supported",
-            ));
-        };
-        let mut inner = ctx.without_focus().with_static_rc(&f.statics);
-        inner.clear_vars();
-        if !self.trusted {
-            inner = inner.sandbox();
-        }
-        let mut default_ctx = match default_focus {
-            Some(snap) => ctx.with_focus_snapshot(snap.clone()),
-            None => ctx.clone(),
-        }
-        .with_static_rc(&f.statics);
-        default_ctx.clear_vars();
-        if !self.trusted {
-            default_ctx = default_ctx.sandbox();
-        }
-        if let Some(ctor) = &f.ctor {
-            return match ctor {
-                Ctor::Type(ty) => {
-                    let raw = match args.first().and_then(|a| a.as_ref()) {
-                        Some(v) => v.clone(),
-                        None => match &f.params[0].default {
-                            Some(expr) => {
-                                eval_expr(expr, &default_ctx, Some(self))?
-                            }
-                            None => Sequence::empty(),
-                        },
-                    };
-                    cast_to_item_type(&raw, ty, ctx)
-                }
-                Ctor::Record(rec_name) => {
-                    let mut map = XdmMap::new();
-                    for (i, p) in f.params.iter().enumerate() {
-                        let raw = match args.get(i).and_then(|a| a.as_ref()) {
-                            Some(v) => v.clone(),
-                            None => match &p.default {
-                                Some(expr) => {
-                                    eval_expr(expr, &default_ctx, Some(self))?
-                                }
-                                None => {
-                                    return Err(error(
-                                        ErrorCode::Xpty0004,
-                                        "wrong number of arguments",
-                                    ));
-                                }
-                            },
-                        };
-                        let value =
-                            function_conversion(&raw, p.ty.as_ref(), &inner)?;
-                        map.insert(
-                            Atomic::string(p.name.as_name().local_name()),
-                            value,
-                        );
-                    }
-                    let labeled =
-                        relabel_record(map, rec_name, &inner, Some(self))?;
-                    Ok(Sequence::one(labeled))
-                }
-            };
-        }
-        for (i, p) in f.params.iter().enumerate() {
-            let raw = match args.get(i).and_then(|a| a.as_ref()) {
-                Some(v) => v.clone(),
-                None => match &p.default {
-                    Some(expr) => eval_expr(expr, &default_ctx, Some(self))?,
-                    None => {
-                        return Err(error(
-                            ErrorCode::Xpty0004,
-                            "wrong number of arguments",
-                        ));
-                    }
-                },
-            };
-            let value = function_conversion(&raw, p.ty.as_ref(), &inner)?;
-            inner.bind_var(p.name.clone(), value);
-        }
-        let result = eval_expr(body, &inner, Some(self))?;
-        function_conversion(&result, f.ret.as_ref(), &inner)
-    }
-
     fn item_arity(
         &self,
         f: &Rc<Function>,
@@ -1215,19 +1126,175 @@ impl Instance {
     }
 }
 
+/// A declared function that is about to be called.
+pub(crate) struct Invocation<'d, 'g> {
+    pub(crate) instance: Rc<Instance>,
+    pub(crate) function: Rc<Function>,
+    /// `None` for an argument that takes its default.
+    args: Vec<Option<Sequence>>,
+    /// The focus for the defaults, if not that of the caller.
+    focus: Option<Option<(Sequence, usize, usize)>>,
+    pub(crate) ctx: Rc<DynamicContext<'d, 'g>>,
+}
+
+impl<'d, 'g> Invocation<'d, 'g> {
+    /// The state of the call at its start. `instance` and `f` are its
+    /// own.
+    pub(crate) fn start<'a>(
+        self,
+        instance: &'a Instance,
+        f: &'a Function,
+    ) -> Result<Box<dyn Work<'a, 'd, 'g> + 'a>>
+    where
+        'd: 'a,
+        'g: 'a,
+    {
+        let Some(body) = &f.body else {
+            return Err(error(
+                ErrorCode::Xpdy0130,
+                "external functions are not supported",
+            ));
+        };
+        let mut inner = self.ctx.without_focus().with_static_rc(&f.statics);
+        inner.clear_vars();
+        if !instance.trusted {
+            inner = inner.sandbox();
+        }
+        Ok(Box::new(Invoked {
+            instance,
+            f,
+            body,
+            args: self.args.into_iter(),
+            at: 0,
+            ctx: self.ctx,
+            inner: Rc::new(inner),
+            focus: self.focus,
+            fields: XdmMap::new(),
+            runs: false,
+        }))
+    }
+}
+
+/// A call of a declared function.
+struct Invoked<'a, 'd, 'g> {
+    instance: &'a Instance,
+    f: &'a Function,
+    body: &'a Expr,
+    args: alloc::vec::IntoIter<Option<Sequence>>,
+    /// The parameter that is next.
+    at: usize,
+    /// The context of the caller.
+    ctx: Rc<DynamicContext<'d, 'g>>,
+    inner: Rc<DynamicContext<'d, 'g>>,
+    focus: Option<Option<(Sequence, usize, usize)>>,
+    /// What a record constructor has so far.
+    fields: XdmMap,
+    /// Whether the body is evaluated.
+    runs: bool,
+}
+
+impl<'d, 'g> Invoked<'_, 'd, 'g> {
+    /// The context for the defaults of parameters.
+    fn defaults(&self) -> DynamicContext<'d, 'g> {
+        let mut ctx = match &self.focus {
+            Some(focus) => self.ctx.with_focus_snapshot(focus.clone()),
+            None => (*self.ctx).clone(),
+        }
+        .with_static_rc(&self.f.statics);
+        ctx.clear_vars();
+        if self.instance.trusted { ctx } else { ctx.sandbox() }
+    }
+}
+
+impl<'a, 'd, 'g> Work<'a, 'd, 'g> for Invoked<'a, 'd, 'g> {
+    fn next(
+        &mut self,
+        mut value: Option<Sequence>,
+    ) -> Result<Stage<'a, 'd, 'g>> {
+        let f = self.f;
+        if let (true, Some(value)) = (self.runs, &value) {
+            let ret = f.ret.as_ref();
+            return function_conversion(value, ret, &self.inner)
+                .map(Stage::Done);
+        }
+        while let Some(p) = f.params.get(self.at) {
+            let given = value.take().or_else(|| self.args.next().flatten());
+            let raw = match (given, &p.default, &f.ctor) {
+                (Some(raw), ..) => raw,
+                (None, Some(e), _) => {
+                    return Ok(Stage::Eval(e, Cx::from(self.defaults())));
+                }
+                (None, None, Some(Ctor::Type(_))) => Sequence::empty(),
+                (None, None, _) => {
+                    return Err(error(
+                        ErrorCode::Xpty0004,
+                        "wrong number of arguments",
+                    ));
+                }
+            };
+            self.at += 1;
+            if let Some(Ctor::Type(ty)) = &f.ctor {
+                return cast_to_item_type(&raw, ty, &self.ctx)
+                    .map(Stage::Done);
+            }
+            let value = function_conversion(&raw, p.ty.as_ref(), &self.inner)?;
+            if f.ctor.is_some() {
+                let key = Atomic::string(p.name.as_name().local_name());
+                self.fields.insert(key, value);
+            } else {
+                Rc::make_mut(&mut self.inner).bind_var(p.name.clone(), value);
+            }
+        }
+        if let Some(Ctor::Record(name)) = &f.ctor {
+            let map = core::mem::take(&mut self.fields);
+            let host = Some(self.instance as _);
+            let record = relabel_record(map, name, &self.inner, host)?;
+            return Ok(Stage::Done(Sequence::one(record)));
+        }
+        let cx = Cx::Made(self.inner.clone());
+        if f.ret.is_none() {
+            return Ok(Stage::Last(self.body, cx));
+        }
+        self.runs = true;
+        Ok(Stage::Eval(self.body, cx))
+    }
+}
+
+/// A declared function, for the evaluator's loop.
+pub struct Declared {
+    pub(crate) instance: Rc<Instance>,
+    pub(crate) function: Rc<Function>,
+}
+
+impl Declared {
+    /// Prepares a call in a context that counts it.
+    pub(crate) fn invoke<'d, 'g>(
+        self,
+        args: Vec<Option<Sequence>>,
+        ctx: Rc<DynamicContext<'d, 'g>>,
+    ) -> Invocation<'d, 'g> {
+        let Declared { instance, function } = self;
+        Invocation { instance, function, args, focus: None, ctx }
+    }
+}
+
 impl<'g> HostFunctions<'g> for Instance {
+    fn declared(&self, name: &OwnedName, arity: usize) -> Option<Declared> {
+        let f = self.program.functions.get(&(key(name), arity))?;
+        Some(Declared { instance: self.me.upgrade()?, function: f.clone() })
+    }
+
     fn call(
         &self,
         name: &OwnedName,
         args: &[Sequence],
         ctx: &DynamicContext<'_, 'g>,
     ) -> Option<Result<Sequence>> {
-        let f = self.program.functions.get(&(key(name), args.len()))?;
-        let opts: Vec<Option<Sequence>> =
-            args.iter().cloned().map(Some).collect();
-        Some(
-            ctx.enter_call().and_then(|ctx| self.invoke(f, &opts, None, &ctx)),
-        )
+        let f = HostFunctions::<'g>::declared(self, name, args.len())?;
+        let args = args.iter().cloned().map(Some).collect();
+        Some(ctx.enter_call().and_then(|ctx| {
+            eval_invocation(f.invoke(args, Rc::new(ctx)), Some(self))
+        }))
     }
 
     fn variable(
@@ -1292,7 +1359,10 @@ impl<'g> HostFunctions<'g> for Instance {
             .functions
             .get(&(key(name), args.len()))
             .or_else(|| self.find_for_kw(name))?;
-        Some(ctx.enter_call().and_then(|ctx| self.invoke(f, args, None, &ctx)))
+        let f = Declared { instance: self.me.upgrade()?, function: f.clone() };
+        Some(ctx.enter_call().and_then(|ctx| {
+            eval_invocation(f.invoke(args.to_vec(), Rc::new(ctx)), Some(self))
+        }))
     }
 }
 
@@ -1305,20 +1375,25 @@ pub(crate) struct DeclaredFunction {
 }
 
 impl DeclaredFunction {
-    pub(crate) fn call(
+    /// Prepares a call in a context that counts it.
+    pub(crate) fn call<'d, 'g>(
         &self,
-        args: &[Sequence],
-        ctx: &DynamicContext<'_, '_>,
-    ) -> Result<Sequence> {
+        args: Vec<Sequence>,
+        ctx: Rc<DynamicContext<'d, 'g>>,
+    ) -> Result<Invocation<'d, 'g>> {
         if args.len() != self.arity {
             return Err(error(
                 ErrorCode::Xpty0004,
                 "wrong number of arguments",
             ));
         }
-        let opts: Vec<Option<Sequence>> =
-            args.iter().cloned().map(Some).collect();
-        self.instance.invoke(&self.function, &opts, Some(&self.focus), ctx)
+        Ok(Invocation {
+            instance: self.instance.clone(),
+            function: self.function.clone(),
+            args: args.into_iter().map(Some).collect(),
+            focus: Some(self.focus.clone()),
+            ctx,
+        })
     }
 
     pub(crate) fn signature(
