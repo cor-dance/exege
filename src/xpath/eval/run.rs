@@ -12,11 +12,12 @@ use alloc::collections::BTreeMap;
 use core::cell::OnceCell;
 use core::ops::Deref;
 
+use super::each::{Head, Items, Kind, Loop, Sift};
 use super::library::tasks::{Need, Task};
 use super::*;
 
 type Host<'a, 'g> = Option<&'a dyn HostFunctions<'g>>;
-type Context<'d, 'g> = DynamicContext<'d, 'g>;
+pub(super) type Context<'d, 'g> = DynamicContext<'d, 'g>;
 
 /// Evaluates an expression.
 pub(crate) fn eval_expr<'g>(
@@ -30,19 +31,137 @@ pub(crate) fn eval_expr<'g>(
     }
 }
 
-/// Whether [`leaf`] can evaluate an expression.
+/// Whether [`bare`] can evaluate an expression.
 #[inline]
-fn is_leaf(expr: &Expr) -> bool {
+fn is_bare(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_)
         | Expr::ContextItem
         | Expr::Root
-        | Expr::VarRef(_)
-        | Expr::Step(_) => true,
+        | Expr::VarRef(_) => true,
+        Expr::Step(step) => step.predicates.is_empty(),
         Expr::FunctionCall { args, .. } => args.is_empty(),
         #[cfg(feature = "xquery")]
         Expr::XQuery(_) => true,
         _ => false,
+    }
+}
+
+/// Evaluates an expression that has no parts to wait for.
+#[inline]
+fn bare<'g>(
+    expr: &Expr,
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
+) -> Result<Sequence> {
+    match expr {
+        Expr::Literal(a) => Ok(Sequence::from(a.clone())),
+        Expr::FunctionCall { name, .. } => {
+            let name = resolve_call(name, 0, ctx, host)?;
+            eval_resolved_call(&name, &[], ctx, host)
+        }
+        Expr::Step(step) => at_each(ctx, |ctx| {
+            let (found, _) = step_nodes(step, ctx)?;
+            let reverse = step.axis.is_reverse();
+            Ok(Sift::new(found, &[], reverse, Cx::Given(ctx)).finish())
+        }),
+        _ => eval_other(expr, ctx, host),
+    }
+}
+
+/// Evaluates a step from the context item, or from each item of the
+/// context value.
+#[inline]
+fn at_each<'d, 'g>(
+    ctx: &Context<'d, 'g>,
+    step: impl Fn(&Context<'d, 'g>) -> Result<Sequence>,
+) -> Result<Sequence> {
+    match &ctx.context_value {
+        Some(value) => each_node(value, ctx, step),
+        None => step(ctx),
+    }
+}
+
+/// Whether an expression is one operator between parts that `is_part`
+/// accepts.
+#[inline]
+fn is_operator(expr: &Expr, is_part: impl Fn(&Expr) -> bool) -> bool {
+    match expr {
+        Expr::Binary { op, left, right } => {
+            !matches!(
+                op,
+                BinaryOp::Or
+                    | BinaryOp::And
+                    | BinaryOp::Otherwise
+                    | BinaryOp::SimpleMap
+            ) && is_part(left)
+                && is_part(right)
+        }
+        Expr::Path { base, step } => {
+            matches!(**step, Expr::Step(_)) && is_part(base) && is_part(step)
+        }
+        _ => false,
+    }
+}
+
+/// Evaluates an operator between parts that `part` evaluates.
+#[inline]
+fn operator<'d, 'g>(
+    expr: &Expr,
+    ctx: &Context<'d, 'g>,
+    part: impl Fn(&Expr, &Context<'d, 'g>) -> Result<Sequence>,
+) -> Result<Sequence> {
+    match expr {
+        Expr::Binary { op, left, right } => {
+            let left = part(left, ctx)?;
+            combine(*op, left, part(right, ctx)?, ctx)
+        }
+        Expr::Path { base, step } => {
+            simple_path(part(base, ctx)?, step, ctx, part)
+        }
+        _ => unreachable!("`is_operator` accepts no other"),
+    }
+}
+
+/// Whether [`small`] can evaluate an expression: it is one part, or at
+/// most two operators deep.
+#[inline]
+fn is_small(expr: &Expr, is_part: impl Fn(&Expr) -> bool) -> bool {
+    // A comparison with a range does not build the range.
+    let is_inner = |e: &Expr| {
+        is_part(e)
+            || is_operator(e, &is_part)
+                && !matches!(e, Expr::Binary { op: BinaryOp::To, .. })
+    };
+    is_part(expr) || is_operator(expr, is_inner)
+}
+
+/// Evaluates operators, and with `part` what they are between.
+#[inline]
+fn small<'d, 'g>(
+    expr: &Expr,
+    ctx: &Context<'d, 'g>,
+    part: impl Fn(&Expr, &Context<'d, 'g>) -> Result<Sequence>,
+) -> Result<Sequence> {
+    let is_operator =
+        |e: &Expr| matches!(e, Expr::Binary { .. } | Expr::Path { .. });
+    if !is_operator(expr) {
+        return part(expr, ctx);
+    }
+    operator(expr, ctx, |e, ctx| {
+        if is_operator(e) { operator(e, ctx, &part) } else { part(e, ctx) }
+    })
+}
+
+/// Whether [`leaf`] can evaluate an expression. A step can if its
+/// predicates are small.
+#[inline]
+fn is_leaf(expr: &Expr) -> bool {
+    match expr {
+        Expr::Step(step) => {
+            step.predicates.iter().all(|p| is_small(p, is_bare))
+        }
+        _ => is_bare(expr),
     }
 }
 
@@ -54,53 +173,45 @@ fn leaf<'g>(
     host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
     match expr {
-        Expr::Literal(a) => Ok(Sequence::from(a.clone())),
-        Expr::FunctionCall { name, .. } => {
-            let name = resolve_call(name, 0, ctx, host)?;
-            eval_resolved_call(&name, &[], ctx, host)
+        Expr::Step(step) if !step.predicates.is_empty() => {
+            at_each(ctx, |ctx| {
+                let (found, predicates) = step_nodes(step, ctx)?;
+                let reverse = step.axis.is_reverse();
+                let cx = Cx::Given(ctx);
+                let mut sift = Sift::new(found, predicates, reverse, cx);
+                sift.next(|e, ctx| {
+                    Some(small(e, ctx, |e, ctx| bare(e, ctx, host)))
+                })?;
+                Ok(sift.finish())
+            })
         }
-        _ => eval_other(expr, ctx, host),
+        _ => bare(expr, ctx, host),
     }
 }
 
-/// The value of an expression that needs no frame: a leaf, or one
-/// operator between leaves. Most operands are of this kind, and a frame
-/// for each would cost more than its value.
+/// The value of an expression that needs no frame, since it is small.
+/// Most operands are, and a frame for each would cost more than its
+/// value.
 #[inline]
 fn simple<'g>(
     expr: &Expr,
     ctx: &DynamicContext<'_, 'g>,
     host: Option<&dyn HostFunctions<'g>>,
 ) -> Option<Result<Sequence>> {
-    if is_leaf(expr) {
-        return Some(leaf(expr, ctx, host));
-    }
-    match expr {
-        Expr::Binary { op, left, right }
-            if !matches!(
-                op,
-                BinaryOp::Or
-                    | BinaryOp::And
-                    | BinaryOp::Otherwise
-                    | BinaryOp::SimpleMap
-            ) && is_leaf(left)
-                && is_leaf(right) =>
-        {
-            Some(
-                leaf(left, ctx, host).and_then(|l| {
-                    combine(*op, l, leaf(right, ctx, host)?, ctx)
-                }),
-            )
-        }
-        Expr::Path { base, step }
-            if is_leaf(base) && matches!(**step, Expr::Step(_)) =>
-        {
-            leaf(base, ctx, host)
-                .and_then(|base| simple_path(&base, step, ctx, host))
-                .transpose()
-        }
-        _ => None,
-    }
+    is_small(expr, is_leaf)
+        .then(|| small(expr, ctx, |e, ctx| leaf(e, ctx, host)))
+}
+
+/// The items that satisfy the predicates.
+#[cfg(feature = "xslt")]
+pub(crate) fn apply_predicates<'g>(
+    items: Sequence,
+    predicates: &[Expr],
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
+) -> Result<Sequence> {
+    let sift = Sift::new(items, predicates, false, Cx::Given(ctx));
+    run(Next::Sift(Box::new(sift)), host)
 }
 
 /// Calls a function by name.
@@ -149,6 +260,9 @@ fn run<'a, 'd, 'g>(
             Next::Eval(expr, cx) => run.start(expr, cx)?,
             Next::Call(f, args, cx) => run.call(f, args, cx)?,
             Next::Begin(outcome, cx) => run.begin(outcome, cx)?,
+            Next::Loop(head, input, cx) => run.input(head, input, cx)?,
+            #[cfg(feature = "xslt")]
+            Next::Sift(sift) => run.sift(sift)?,
             Next::Value(value) => match run.stack.pop() {
                 Some(frame) => run.resume(frame, value)?,
                 None => return Ok(value),
@@ -172,7 +286,7 @@ impl Drop for Bodies {
 }
 
 /// The context of an expression: that of the caller, or one made here.
-enum Cx<'a, 'd, 'g> {
+pub(super) enum Cx<'a, 'd, 'g> {
     Given(&'a Context<'d, 'g>),
     Made(Rc<Context<'d, 'g>>),
 }
@@ -198,7 +312,7 @@ impl<'d, 'g> Deref for Cx<'_, 'd, 'g> {
 }
 
 impl<'d, 'g> Cx<'_, 'd, 'g> {
-    fn shared(&self) -> Rc<Context<'d, 'g>> {
+    pub(super) fn shared(&self) -> Rc<Context<'d, 'g>> {
         match self {
             Cx::Given(c) => Rc::new((*c).clone()),
             Cx::Made(c) => c.clone(),
@@ -213,6 +327,11 @@ enum Next<'a, 'd, 'g> {
     Call(Item, Vec<Sequence>, Cx<'a, 'd, 'g>),
     /// Goes on with a call by name.
     Begin(Outcome<'d, 'g>, Cx<'a, 'd, 'g>),
+    /// Starts a loop over the items of an expression.
+    Loop(Head<'a>, &'a Expr, Cx<'a, 'd, 'g>),
+    /// Goes on with predicates.
+    #[cfg(feature = "xslt")]
+    Sift(Box<Sift<'a, 'd, 'g>>),
     /// The value of the expression that was started last.
     Value(Sequence),
 }
@@ -229,6 +348,16 @@ enum Frame<'a, 'd, 'g> {
     Map(Box<Each<'a, 'd, 'g>>, Sequence),
     /// `A / B`: what the steps found so far.
     Path(Box<(Each<'a, 'd, 'g>, Found)>, Cx<'a, 'd, 'g>),
+    /// A loop over a range that waits for its start.
+    From(Box<Head<'a>>, &'a Expr, Cx<'a, 'd, 'g>),
+    /// A loop over a range that waits for its end.
+    To(Box<Head<'a>>, Sequence, Cx<'a, 'd, 'g>),
+    /// A loop that waits for its input.
+    Input(Box<Head<'a>>, Cx<'a, 'd, 'g>),
+    /// `for`, `some` and `every`: waits for the body.
+    Loop(Box<Loop<'a, 'd, 'g>>),
+    /// `E[P]`: waits for the predicate.
+    Sift(Box<Sift<'a, 'd, 'g>>),
     /// `let`: the variable that waits, and the bindings left.
     Let(&'a QNameRef, &'a [(QNameRef, Expr)], &'a Expr, Rc<Context<'d, 'g>>),
     /// The arguments of a call by name.
@@ -249,11 +378,14 @@ struct Each<'a, 'd, 'g> {
     items: Sequence,
     at: usize,
     ctx: Rc<Context<'d, 'g>>,
+    /// Whether the value is not nodes but the keys of a JNode's
+    /// children. It has no focus then (XPath 4.0 §4.7.3).
+    keys: bool,
 }
 
 impl<'a, 'd, 'g> Each<'a, 'd, 'g> {
     fn new(expr: &'a Expr, items: Sequence, cx: &Cx<'a, 'd, 'g>) -> Self {
-        Each { expr, items, at: 0, ctx: cx.shared() }
+        Each { expr, items, at: 0, ctx: cx.shared(), keys: false }
     }
 
     fn next(&mut self) -> Option<Next<'a, 'd, 'g>> {
@@ -261,10 +393,11 @@ impl<'a, 'd, 'g> Each<'a, 'd, 'g> {
         self.at += 1;
         // The last item's context is reused if nothing kept it.
         let ctx = Rc::make_mut(&mut self.ctx);
-        ctx.context_item = Some(item);
+        let focus = !(self.keys && matches!(item, Item::JNode(_)));
+        ctx.context_item = focus.then_some(item);
         ctx.context_value = None;
-        ctx.position = self.at;
-        ctx.size = self.items.len();
+        ctx.position = if focus { self.at } else { 0 };
+        ctx.size = if focus { self.items.len() } else { 0 };
         Some(Next::Eval(self.expr, Cx::Made(self.ctx.clone())))
     }
 }
@@ -329,9 +462,46 @@ impl<'a, 'd, 'g> Run<'a, 'd, 'g> {
             }
             Expr::Filter { base, predicates } => {
                 match filter_shortcut(base, predicates, &cx, host)? {
-                    Some(value) => Next::Value(value),
+                    Some((items, predicates)) => {
+                        let sift = Sift::new(items, predicates, false, cx);
+                        self.sift(Box::new(sift))?
+                    }
                     None => self.first(expr, base, cx)?,
                 }
+            }
+            Expr::Step(_) if is_leaf(expr) => {
+                Next::Value(leaf(expr, &cx, host)?)
+            }
+            Expr::Step(_) | Expr::DynamicStep { .. }
+                if cx.context_value.is_some() =>
+            {
+                let value = cx.context_value.clone().unwrap_or_default();
+                let each = Each::new(expr, value, &cx);
+                self.path(Box::new((each, Found::default())), cx)?
+            }
+            Expr::Step(step) => {
+                let (found, predicates) = step_nodes(step, &cx)?;
+                let reverse = step.axis.is_reverse();
+                let sift = Sift::new(found, predicates, reverse, cx);
+                self.sift(Box::new(sift))?
+            }
+            Expr::DynamicStep { keys, .. } => {
+                cx.require_context_item()?;
+                let inner = Cx::Made(Rc::new(cx.without_focus()));
+                self.stack.push(Frame::First(expr, cx));
+                Next::Eval(keys, inner)
+            }
+            Expr::For { bindings, body } => {
+                bindings_loop(Kind::For, bindings, body, cx)
+            }
+            Expr::Quantified { every, bindings, satisfies } => {
+                let kind = |name| Kind::Quantified(*every, name);
+                bindings_loop(kind, bindings, satisfies, cx)
+            }
+            Expr::ForEach { over, name, value, position, input, body } => {
+                let names = [name.as_ref(), value.as_ref(), position.as_ref()];
+                let kind = Kind::Over(*over, names);
+                Next::Loop(Head { kind, rest: &[], body }, input, cx)
             }
             Expr::Convert { expr: first, .. }
             | Expr::Unary { expr: first, .. }
@@ -384,8 +554,32 @@ impl<'a, 'd, 'g> Run<'a, 'd, 'g> {
             }
             Frame::Map(each, out) => self.map(each, out.concat(value)),
             Frame::Path(mut steps, cx) => {
-                steps.1.add(value);
+                let (each, found) = &mut *steps;
+                let item = each.items.get(each.at - 1);
+                found.add(match item {
+                    Some(item @ Item::JNode(_)) if each.keys => {
+                        jnode::select(Axis::Child, item, &value, &cx)?
+                    }
+                    _ => value,
+                });
                 self.path(steps, cx)?
+            }
+            Frame::From(head, end, cx) => self.range(*head, value, end, cx)?,
+            Frame::To(head, start, cx) => {
+                let range = Items::Range(range_of(&start, &value, &cx)?);
+                self.turn(Box::new(Loop::new(*head, range, cx)?))?
+            }
+            Frame::Input(head, cx) => {
+                let items = Items::All(value);
+                self.turn(Box::new(Loop::new(*head, items, cx)?))?
+            }
+            Frame::Loop(mut each) => match each.take(value)? {
+                Some(value) => Next::Value(value),
+                None => self.turn(each)?,
+            },
+            Frame::Sift(mut sift) => {
+                sift.take(value)?;
+                self.sift(sift)?
             }
             Frame::Let(name, rest, body, mut ctx) => {
                 let name = ctx.static_ctx.resolve_var_name(name)?;
@@ -444,12 +638,28 @@ impl<'a, 'd, 'g> Run<'a, 'd, 'g> {
                 Next::Eval(right, cx)
             }
             Expr::Path { step, .. } => {
-                if let Some(found) = simple_path(&value, step, &cx, self.host)?
-                {
-                    return Ok(Next::Value(found));
+                let host = self.host;
+                if matches!(**step, Expr::Step(_)) && is_leaf(step) {
+                    return simple_path(value, step, &cx, |e, ctx| {
+                        leaf(e, ctx, host)
+                    })
+                    .map(Next::Value);
                 }
-                let each = Each::new(step, value, &cx);
+                let items = origins(value, &cx)?;
+                let tree = items.iter().any(|i| matches!(i, Item::JNode(_)));
+                let mut each = Each::new(step, items, &cx);
+                each.keys = tree && !jnode::navigates(step);
                 self.path(Box::new((each, Found::default())), cx)?
+            }
+            Expr::Filter { predicates, .. } => {
+                let sift = Sift::new(value, predicates, false, cx);
+                self.sift(Box::new(sift))?
+            }
+            Expr::DynamicStep { axis, predicates, .. } => {
+                let item = cx.require_context_item()?;
+                let found = jnode::select(*axis, item, &value, &cx)?;
+                let sift = Sift::new(found, predicates, axis.is_reverse(), cx);
+                self.sift(Box::new(sift))?
             }
             Expr::If { then_branch, else_branch, .. } => {
                 if value.effective_boolean_value()? {
@@ -512,6 +722,100 @@ impl<'a, 'd, 'g> Run<'a, 'd, 'g> {
         };
         self.stack.push(Frame::Path(steps, cx));
         Ok(next)
+    }
+
+    /// Evaluates the input of a loop.
+    fn input(
+        &mut self,
+        head: Head<'a>,
+        mut input: &'a Expr,
+        cx: Cx<'a, 'd, 'g>,
+    ) -> Result<Next<'a, 'd, 'g>> {
+        while let Expr::Sequence(parts) = input {
+            let [part] = &parts[..] else { break };
+            input = part;
+        }
+        let pairs =
+            matches!(head.kind, Kind::Over(k, _) if k != ForEachKind::Item);
+        if !pairs {
+            if let Expr::Binary { op: BinaryOp::To, left, right } = input {
+                if let Some(start) = simple(left, &cx, self.host) {
+                    return self.range(head, start?, right, cx);
+                }
+                let head = Box::new(head);
+                self.stack.push(Frame::From(head, right, cx.clone()));
+                return Ok(Next::Eval(left, cx));
+            }
+            if let Some(range) = compact_range(input, &cx, self.host)? {
+                let items = Items::Range(range);
+                return self.turn(Box::new(Loop::new(head, items, cx)?));
+            }
+        }
+        if let Some(value) = simple(input, &cx, self.host) {
+            let items = Items::All(value?);
+            return self.turn(Box::new(Loop::new(head, items, cx)?));
+        }
+        self.stack.push(Frame::Input(Box::new(head), cx.clone()));
+        Ok(Next::Eval(input, cx))
+    }
+
+    /// Evaluates the end of the range that a loop goes through.
+    fn range(
+        &mut self,
+        head: Head<'a>,
+        start: Sequence,
+        end: &'a Expr,
+        cx: Cx<'a, 'd, 'g>,
+    ) -> Result<Next<'a, 'd, 'g>> {
+        let Some(end) = simple(end, &cx, self.host) else {
+            self.stack.push(Frame::To(Box::new(head), start, cx.clone()));
+            return Ok(Next::Eval(end, cx));
+        };
+        let items = Items::Range(range_of(&start, &end?, &cx)?);
+        self.turn(Box::new(Loop::new(head, items, cx)?))
+    }
+
+    /// Goes on with the next item of a loop.
+    fn turn(
+        &mut self,
+        mut each: Box<Loop<'a, 'd, 'g>>,
+    ) -> Result<Next<'a, 'd, 'g>> {
+        while each.next()? {
+            let Head { kind, rest, body } = each.head;
+            if rest.is_empty() {
+                if let Some(value) = simple(body, &each.ctx, self.host) {
+                    match each.take(value?)? {
+                        Some(value) => return Ok(Next::Value(value)),
+                        None => continue,
+                    }
+                }
+            }
+            let cx = Cx::Made(each.ctx.clone());
+            self.stack.push(Frame::Loop(each));
+            return Ok(match kind {
+                Kind::Quantified(every, _) => {
+                    let kind = |name| Kind::Quantified(every, name);
+                    bindings_loop(kind, rest, body, cx)
+                }
+                _ => bindings_loop(Kind::For, rest, body, cx),
+            });
+        }
+        Ok(Next::Value(each.finish()))
+    }
+
+    /// Goes on with the predicates of a filter or a step.
+    fn sift(
+        &mut self,
+        mut sift: Box<Sift<'a, 'd, 'g>>,
+    ) -> Result<Next<'a, 'd, 'g>> {
+        let host = self.host;
+        Ok(match sift.next(|e, ctx| simple(e, ctx, host))? {
+            Some((predicate, cx)) => {
+                self.stack.push(Frame::Sift(sift));
+                Next::Eval(predicate, cx)
+            }
+            None => Next::Value(sift.finish()),
+        })
     }
 
     fn bind(
@@ -692,6 +996,21 @@ impl<'a, 'd, 'g> Run<'a, 'd, 'g> {
     }
 }
 
+/// The loop for the first of the bindings, or the body after the last.
+fn bindings_loop<'a, 'd, 'g>(
+    kind: impl Fn(&'a QNameRef) -> Kind<'a>,
+    bindings: &'a [(QNameRef, Expr)],
+    body: &'a Expr,
+    cx: Cx<'a, 'd, 'g>,
+) -> Next<'a, 'd, 'g> {
+    match bindings.split_first() {
+        Some(((name, input), rest)) => {
+            Next::Loop(Head { kind: kind(name), rest, body }, input, cx)
+        }
+        None => Next::Eval(body, cx),
+    }
+}
+
 /// What the steps of a path found.
 #[derive(Default)]
 struct Found {
@@ -737,34 +1056,35 @@ impl Found {
     }
 }
 
-/// A path that needs no frame: its last step is an axis step, or its
-/// input is not all nodes.
-fn simple_path<'g>(
-    base: &Sequence,
+/// A path that needs no frame, since its last step is an axis step
+/// that `part` evaluates.
+fn simple_path<'d, 'g>(
+    base: Sequence,
     step: &Expr,
-    ctx: &DynamicContext<'_, 'g>,
-    host: Option<&dyn HostFunctions<'g>>,
-) -> Result<Option<Sequence>> {
-    if !base.iter().all(|i| matches!(i, Item::Node(_))) {
-        return tree_path(base, step, ctx, host).map(Some);
-    }
-    let Expr::Step(step) = step else { return Ok(None) };
-    if let Step {
-        axis: axis @ (Axis::Child | Axis::Attribute),
-        test: NodeTest::Name(NameTest::Name(q)),
-        predicates,
-    } = step
-    {
-        if predicates.is_empty() && !ctx.static_ctx.any_namespace(q) {
-            return named_path(base, *axis, q, ctx).map(Some);
+    ctx: &Context<'d, 'g>,
+    part: impl Fn(&Expr, &Context<'d, 'g>) -> Result<Sequence>,
+) -> Result<Sequence> {
+    let base = origins(base, ctx)?;
+    let nodes = base.iter().all(|i| matches!(i, Item::Node(_)));
+    if let Expr::Step(Step { axis, test, predicates }) = step {
+        if let (
+            Axis::Child | Axis::Attribute,
+            NodeTest::Name(NameTest::Name(q)),
+        ) = (axis, test)
+        {
+            if nodes
+                && predicates.is_empty()
+                && !ctx.static_ctx.any_namespace(q)
+            {
+                return named_path(&base, *axis, q, ctx);
+            }
         }
-    }
-    // A single axis step already yields unique nodes in document
-    // order, except that namespace bindings use declaration order.
-    if let (1, Some(item)) = (base.len(), base.first()) {
-        if step.axis != Axis::Namespace {
-            let ctx = ctx.with_focus(item.clone(), 1, 1);
-            return eval_step(step, &ctx, host).map(Some);
+        // A single axis step already yields unique nodes in document
+        // order, except that namespace bindings use declaration order.
+        if let (1, Some(item)) = (base.len(), base.first()) {
+            if nodes && *axis != Axis::Namespace {
+                return part(step, &ctx.with_focus(item.clone(), 1, 1));
+            }
         }
     }
     let mut found = Found::default();
@@ -774,9 +1094,9 @@ fn simple_path<'g>(
     for (i, item) in base.iter().enumerate() {
         inner.context_item = Some(item.clone());
         inner.position = i + 1;
-        found.add(eval_step(step, &inner, host)?);
+        found.add(part(step, &inner)?);
     }
-    found.finish(ctx).map(Some)
+    found.finish(ctx)
 }
 
 /// What a dynamic call has left to do.

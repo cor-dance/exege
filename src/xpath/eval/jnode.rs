@@ -217,52 +217,31 @@ pub(super) fn matches(
     })
 }
 
-/// An axis step from a JNode.
-pub(super) fn step<'g>(
+/// The nodes that an axis step finds from a JNode.
+pub(super) fn step(
     step: &Step,
     node: &Rc<JNode>,
-    ctx: &DynamicContext<'_, 'g>,
-    host: Option<&dyn HostFunctions<'g>>,
+    ctx: &DynamicContext<'_, '_>,
 ) -> Result<Sequence> {
-    let mut found = Vec::new();
+    let mut found = Sequence::empty();
     for n in axis_nodes(step.axis, node)? {
         if matches(&step.test, &n, ctx)? {
             found.push(Item::JNode(n));
         }
     }
-    finish(found, step.axis, &step.predicates, ctx, host)
+    Ok(found)
 }
 
-fn finish<'g>(
-    found: Vec<Item>,
+/// `axis::{ E }` (§4.7.5.2) from a node: what has one of the keys.
+pub(super) fn select(
     axis: Axis,
-    predicates: &[Expr],
-    ctx: &DynamicContext<'_, 'g>,
-    host: Option<&dyn HostFunctions<'g>>,
+    item: &Item,
+    keys: &Sequence,
+    ctx: &DynamicContext<'_, '_>,
 ) -> Result<Sequence> {
-    let found = found.into_iter().collect();
-    let kept = apply_predicates(found, predicates, false, ctx, host)?;
-    if !axis.is_reverse() {
-        return Ok(kept);
-    }
-    let mut kept: Vec<Item> = kept.into_iter().collect();
-    kept.reverse();
-    Ok(kept.into_iter().collect())
-}
-
-/// `axis::{ E }` (§4.7.5.2), from the context node.
-pub(super) fn dynamic_step<'g>(
-    axis: Axis,
-    keys: &Expr,
-    predicates: &[Expr],
-    ctx: &DynamicContext<'_, 'g>,
-    host: Option<&dyn HostFunctions<'g>>,
-) -> Result<Sequence> {
-    let item = ctx.require_context_item()?;
     let Some(node) = origin(item) else { return Err(axis_error()) };
-    let keys = eval_expr(keys, &ctx.without_focus(), host)?;
-    let keys = ctx.docs.atomize_sequence(&keys, ctx.atomization)?;
-    let mut found = Vec::new();
+    let keys = ctx.docs.atomize_sequence(keys, ctx.atomization)?;
+    let mut found = Sequence::empty();
     match &node {
         Item::JNode(node) => {
             for n in axis_nodes(axis, node)? {
@@ -292,7 +271,7 @@ pub(super) fn dynamic_step<'g>(
         }
         _ => {}
     }
-    finish(found, axis, predicates, ctx, host)
+    Ok(found)
 }
 
 fn named(node: &Node, key: &Atomic, view: &TreeView<'_, '_>) -> bool {

@@ -170,5 +170,6 @@ pub(super) fn reach<'g>(
         return Ok(None);
     }
     let value = eval_expr(first, ctx, host)?;
-    Ok(places(&value, ctx).map(|p| p.into_iter().fold(0.0, f64::max) as usize))
+    Ok(each::places(&value, ctx)
+        .map(|p| p.into_iter().fold(0.0, f64::max) as usize))
 }

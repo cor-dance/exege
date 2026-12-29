@@ -39,6 +39,7 @@ pub use compile::CompiledXPath;
 mod coerce;
 mod collections;
 mod compat;
+mod each;
 mod functions;
 mod ietf;
 mod jnode;
@@ -52,7 +53,10 @@ pub(crate) mod picture;
 mod ranges;
 mod rng;
 mod run;
+use each::is_constant;
 use library::tasks::Need;
+#[cfg(feature = "xslt")]
+pub(crate) use run::apply_predicates;
 use run::eval_resolved_call;
 pub(crate) use run::{eval_call_item, eval_expr};
 mod scope;
@@ -2293,6 +2297,33 @@ impl Expr {
     }
 }
 
+/// The root of the tree of the context item.
+fn eval_root(ctx: &DynamicContext<'_, '_>) -> Result<Sequence> {
+    if let Some(Item::JNode(n)) = &ctx.context_item {
+        return Ok(Sequence::one(Item::JNode(jnode::root(n))));
+    }
+    if let Some(item @ (Item::Map(_) | Item::Array(_))) = &ctx.context_item {
+        if !ctx.static_ctx.xpath31 {
+            return Ok(jnode::origin(item)
+                .map(Sequence::one)
+                .unwrap_or_default());
+        }
+    }
+    let node = ctx.require_context_node()?;
+    let root = root_node(node, ctx)?;
+    let kind = match &root {
+        Node::Dom { doc, id } => ctx.view(*doc)?.kind(*id),
+        Node::Namespace(_) => None,
+    };
+    if kind != Some(XdmNodeKind::Document) {
+        return Err(Error::new(
+            ErrorCode::Xpdy0050,
+            "the root of this tree is not a document node",
+        ));
+    }
+    Ok(Sequence::from(root))
+}
+
 /// Evaluates an expression that leaves no frame in [`run`].
 fn eval_other<'g>(
     expr: &Expr,
@@ -2311,84 +2342,11 @@ fn eval_other<'g>(
             };
             Ok(Sequence::from(Atomic::qname(name.with_prefix(prefix))))
         }
-        Expr::ForEach { over, name, value, position, input, body } => {
-            let input = eval_expr(input, ctx, host)?;
-            let steps: Vec<(Sequence, Sequence)> = match over {
-                ForEachKind::Item => input
-                    .into_iter()
-                    .map(|i| (Sequence::one(i), Sequence::empty()))
-                    .collect(),
-                ForEachKind::Member => {
-                    let mut out = Vec::new();
-                    for item in input.iter().flat_map(jvalues) {
-                        let array = Sequence::one(item);
-                        let members = single_array(&array)?.members();
-                        out.extend(
-                            members
-                                .iter()
-                                .map(|m| (m.clone(), Sequence::empty())),
-                        );
-                    }
-                    out
-                }
-                ForEachKind::Entry => {
-                    let mut out = Vec::new();
-                    for item in input.iter().flat_map(jvalues) {
-                        let map = Sequence::one(item);
-                        let entries = single_map(&map)?.entries();
-                        out.extend(entries.iter().map(|(k, v)| {
-                            (Sequence::from(k.clone()), v.clone())
-                        }));
-                    }
-                    out
-                }
-            };
-            let mut out = Sequence::empty();
-            for (i, (item, entry)) in steps.into_iter().enumerate() {
-                let mut inner = ctx.clone();
-                let at = Sequence::from(Atomic::integer(i as i64 + 1));
-                let bound = [(name, item), (value, entry), (position, at)];
-                for (q, value) in bound {
-                    if let Some(q) = q {
-                        let q = ctx.static_ctx.resolve_var_name(q)?;
-                        inner.bind_var(q, value);
-                    }
-                }
-                out = out.concat(eval_expr(body, &inner, host)?);
-            }
-            Ok(out)
-        }
         Expr::ContextItem => ctx.require_context_value(),
-        Expr::Root => {
-            if let Some(value) = &ctx.context_value {
-                return each_node(value, expr, ctx, host);
-            }
-            if let Some(Item::JNode(n)) = &ctx.context_item {
-                return Ok(Sequence::one(Item::JNode(jnode::root(n))));
-            }
-            if let Some(item @ (Item::Map(_) | Item::Array(_))) =
-                &ctx.context_item
-            {
-                if !ctx.static_ctx.xpath31 {
-                    return Ok(jnode::origin(item)
-                        .map(Sequence::one)
-                        .unwrap_or_default());
-                }
-            }
-            let node = ctx.require_context_node()?;
-            let root = root_node(node, ctx)?;
-            let kind = match &root {
-                Node::Dom { doc, id } => ctx.view(*doc)?.kind(*id),
-                Node::Namespace(_) => None,
-            };
-            if kind != Some(XdmNodeKind::Document) {
-                return Err(Error::new(
-                    ErrorCode::Xpdy0050,
-                    "the root of this tree is not a document node",
-                ));
-            }
-            Ok(Sequence::from(root))
-        }
+        Expr::Root => match &ctx.context_value {
+            Some(value) => each_node(value, ctx, eval_root),
+            None => eval_root(ctx),
+        },
         Expr::VarRef(q) => {
             let name = ctx.static_ctx.expanded_name(q, "")?;
             if let Some(value) = ctx.vars.get(name) {
@@ -2454,28 +2412,11 @@ fn eval_other<'g>(
         Expr::UnaryLookup(key) => {
             eval_lookup(&ctx.require_context_value()?, key, ctx, host)
         }
-        Expr::Step(step) => match &ctx.context_value {
-            Some(value) => each_node(value, expr, ctx, host),
-            None => eval_step(step, ctx, host),
-        },
-        Expr::DynamicStep { axis, keys, predicates } => {
-            match &ctx.context_value {
-                Some(value) => each_node(value, expr, ctx, host),
-                None => {
-                    jnode::dynamic_step(*axis, keys, predicates, ctx, host)
-                }
-            }
-        }
         Expr::Argument { value: None, .. } => {
             Err(Error::new(ErrorCode::Xpst0003, "a stray placeholder"))
         }
         Expr::Construct { kind, name, content } => {
             build::computed(*kind, name, content, ctx, host)
-        }
-        Expr::For { bindings, body } => eval_for(bindings, body, ctx, host),
-        Expr::Quantified { every, bindings, satisfies } => {
-            let res = eval_quantified(*every, bindings, satisfies, ctx, host)?;
-            Ok(Sequence::from(Atomic::boolean(res)))
         }
         Expr::NamedFunctionRef { name, arity } => {
             let qn = ctx.static_ctx.resolve_call(name, *arity)?;
@@ -2623,9 +2564,6 @@ fn eval_operand<'g>(
             }
             Ok(out)
         }
-        Expr::Filter { predicates, .. } => {
-            apply_predicates(value, predicates, false, ctx, host)
-        }
         Expr::InstanceOf { ty, .. } => {
             let seq = value;
             let ok = matches_sequence_type(&seq, ty, ctx)?;
@@ -2668,19 +2606,20 @@ fn eval_operand<'g>(
     }
 }
 
-/// `E[P]` where only a part of `E` has to be evaluated.
-fn filter_shortcut<'g>(
+/// `E[P]` where only a part of `E` has to be evaluated: that part, and
+/// the predicates left.
+fn filter_shortcut<'a, 'g>(
     base: &Expr,
-    predicates: &[Expr],
+    predicates: &'a [Expr],
     ctx: &DynamicContext<'_, 'g>,
     host: Option<&dyn HostFunctions<'g>>,
-) -> Result<Option<Sequence>> {
+) -> Result<Option<(Sequence, &'a [Expr])>> {
     if let Some((Expr::Literal(Atomic::Integer(pos)), rest)) =
         predicates.split_first()
     {
         if let Some(r) = compact_range(base, ctx, host)? {
             let seq = range_position(r, pos, ctx.max_sequence_len)?;
-            return apply_predicates(seq, rest, false, ctx, host).map(Some);
+            return Ok(Some((seq, rest)));
         }
     }
     let list = matches!(base, Expr::Sequence(e) if e.len() > 1);
@@ -2692,7 +2631,7 @@ fn filter_shortcut<'g>(
         return Ok(None);
     };
     let seq = unbounded::first(base, n, ctx, host)?;
-    apply_predicates(seq, predicates, false, ctx, host).map(Some)
+    Ok(Some((seq, predicates)))
 }
 
 #[derive(Clone)]
@@ -4202,53 +4141,6 @@ fn array_get_1based(arr: &XdmArray, index: i64) -> Result<Sequence> {
     Ok(arr.get((index - 1) as usize).cloned().unwrap_or_default())
 }
 
-fn eval_for<'g>(
-    bindings: &[(QNameRef, Expr)],
-    body: &Expr,
-    ctx: &DynamicContext<'_, 'g>,
-    host: Option<&dyn HostFunctions<'g>>,
-) -> Result<Sequence> {
-    if bindings.is_empty() {
-        return eval_expr(body, ctx, host);
-    }
-    let (name, seq_expr) = &bindings[0];
-    let qn = ctx.static_ctx.resolve_var_name(name)?;
-    let mut out = Sequence::empty();
-    let mut inner = ctx.clone();
-    ranges::each(seq_expr, false, ctx, host, &mut |item| {
-        inner.vars = ctx.vars.clone();
-        inner.bind_var(qn.clone(), item);
-        let value = eval_for(&bindings[1..], body, &inner, host)?;
-        out = core::mem::take(&mut out).concat(value);
-        Ok(true)
-    })?;
-    Ok(out)
-}
-
-fn eval_quantified<'g>(
-    every: bool,
-    bindings: &[(QNameRef, Expr)],
-    satisfies: &Expr,
-    ctx: &DynamicContext<'_, 'g>,
-    host: Option<&dyn HostFunctions<'g>>,
-) -> Result<bool> {
-    if bindings.is_empty() {
-        return eval_expr(satisfies, ctx, host)?.effective_boolean_value();
-    }
-    let (name, seq_expr) = &bindings[0];
-    let qn = ctx.static_ctx.resolve_var_name(name)?;
-    let mut answer = every;
-    let mut inner = ctx.clone();
-    ranges::each(seq_expr, true, ctx, host, &mut |item| {
-        inner.vars = ctx.vars.clone();
-        inner.bind_var(qn.clone(), item);
-        answer =
-            eval_quantified(every, &bindings[1..], satisfies, &inner, host)?;
-        Ok(answer == every)
-    })?;
-    Ok(answer)
-}
-
 fn resolve_axis_name<'a>(
     sc: &'a StaticContext,
     axis: Axis,
@@ -4317,11 +4209,12 @@ fn named_path(
     Ok(nodes.into_iter().map(Item::Node).collect())
 }
 
-fn eval_step<'g>(
-    step: &Step,
-    ctx: &DynamicContext<'_, 'g>,
-    host: Option<&dyn HostFunctions<'g>>,
-) -> Result<Sequence> {
+/// The nodes that a step finds, in proximity order, and the predicates
+/// that are left to apply to them.
+fn step_nodes<'a>(
+    step: &'a Step,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<(Sequence, &'a [Expr])> {
     let node = match ctx.require_context_item()? {
         Item::Node(node) => node,
         item => {
@@ -4337,7 +4230,7 @@ fn eval_step<'g>(
                     "axis requires a node",
                 ));
             };
-            return jnode::step(step, &node, ctx, host);
+            return Ok((jnode::step(step, &node, ctx)?, &step.predicates));
         }
     };
     if step.axis == Axis::Item {
@@ -4356,7 +4249,7 @@ fn eval_step<'g>(
             let name = resolve_axis_name(sc, axis, q)?;
             let Some(gid) = view.lookup_name(name.uri(), name.local_name())
             else {
-                return Ok(Sequence::empty());
+                return Ok((Sequence::empty(), &[]));
             };
             Some(gid)
         }
@@ -4382,10 +4275,10 @@ fn eval_step<'g>(
         Some((Expr::Literal(Atomic::Integer(n)), tail)) => {
             let Some(pos) = n.as_i64().and_then(|n| usize::try_from(n).ok())
             else {
-                return Ok(Sequence::empty());
+                return Ok((Sequence::empty(), &[]));
             };
             if pos == 0 {
-                return Ok(Sequence::empty());
+                return Ok((Sequence::empty(), &[]));
             }
             (Some(pos), tail)
         }
@@ -4405,96 +4298,7 @@ fn eval_step<'g>(
         seq.push(Item::Node(candidate));
         position.is_none()
     });
-    let filtered =
-        apply_predicates(seq, predicates, step.axis.is_reverse(), ctx, host)?;
-    if step.axis.is_reverse() && filtered.len() > 1 {
-        // Predicates preserve proximity order.
-        let mut items: Vec<_> = filtered.into_iter().collect();
-        items.reverse();
-        Ok(items.into_iter().collect())
-    } else {
-        Ok(filtered)
-    }
-}
-
-/// The positions that a predicate's value selects, if it is a number
-/// or, in XPath 4.0, several numbers.
-fn places(value: &Sequence, ctx: &DynamicContext<'_, '_>) -> Option<Vec<f64>> {
-    if value.is_empty() || value.len() > 1 && ctx.static_ctx.xpath31 {
-        return None;
-    }
-    value
-        .iter()
-        .map(|item| match item {
-            Item::Atomic(a) if a.atomic_type().is_numeric() => a.to_f64().ok(),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Whether an expression has the same value for every item. Only
-/// common forms count.
-fn is_constant(e: &Expr) -> bool {
-    match e {
-        Expr::Literal(_) | Expr::VarRef(_) => true,
-        Expr::Binary { op, left, right } => {
-            matches!(
-                op,
-                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::To
-            ) && is_constant(left)
-                && is_constant(right)
-        }
-        Expr::Sequence(items) => items.iter().all(is_constant),
-        _ => false,
-    }
-}
-
-pub(crate) fn apply_predicates<'g>(
-    mut seq: Sequence,
-    predicates: &[Expr],
-    _reverse: bool,
-    ctx: &DynamicContext<'_, 'g>,
-    host: Option<&dyn HostFunctions<'g>>,
-) -> Result<Sequence> {
-    for pred in predicates {
-        if seq.len() > 1 && is_constant(pred) {
-            let v = eval_expr(pred, ctx, host)?;
-            seq = match places(&v, ctx) {
-                Some(mut places) => {
-                    places.sort_by(f64::total_cmp);
-                    places.dedup();
-                    places
-                        .into_iter()
-                        .filter(|n| *n >= 1.0 && n % 1.0 == 0.0)
-                        .filter_map(|n| seq.get(n as usize - 1).cloned())
-                        .collect()
-                }
-                None if v.effective_boolean_value()? => seq,
-                None => Sequence::empty(),
-            };
-            continue;
-        }
-        let size = seq.len();
-        let mut out = Sequence::empty();
-        let mut pctx = ctx.clone();
-        pctx.size = size;
-        pctx.context_value = None;
-        for (idx, item) in seq.iter().enumerate() {
-            let pos = idx + 1;
-            pctx.context_item = Some(item.clone());
-            pctx.position = pos;
-            let res = eval_expr(pred, &pctx, host)?;
-            let keep = match places(&res, ctx) {
-                Some(places) => places.contains(&(pos as f64)),
-                None => res.effective_boolean_value()?,
-            };
-            if keep {
-                out.push(item.clone());
-            }
-        }
-        seq = out;
-    }
-    Ok(seq)
+    Ok((seq, predicates))
 }
 
 /// Whether XPath 3.1 or 4.0 has the function with this many arguments.
@@ -6224,54 +6028,30 @@ fn not_a_node(ctx: &DynamicContext<'_, '_>) -> Error {
 }
 
 /// Evaluates a step once for each item of a context value.
-fn each_node<'g>(
+fn each_node<'d, 'g>(
     value: &Sequence,
-    step: &Expr,
-    ctx: &DynamicContext<'_, 'g>,
-    host: Option<&dyn HostFunctions<'g>>,
+    ctx: &DynamicContext<'d, 'g>,
+    step: impl Fn(&DynamicContext<'d, 'g>) -> Result<Sequence>,
 ) -> Result<Sequence> {
     let mut out = Vec::new();
     for (i, item) in value.iter().enumerate() {
-        let inner = ctx.with_focus(item.clone(), i + 1, value.len());
-        out.extend(eval_expr(step, &inner, host)?);
+        out.extend(step(&ctx.with_focus(item.clone(), i + 1, value.len()))?);
     }
     Ok(jnode::sort(out, ctx))
 }
 
-/// `E1/E2` where `E1` gives maps, arrays or JNodes (XPath 4.0 §4.7.3).
-fn tree_path<'g>(
-    base: &Sequence,
-    step: &Expr,
-    ctx: &DynamicContext<'_, 'g>,
-    host: Option<&dyn HostFunctions<'g>>,
-) -> Result<Sequence> {
-    let mut found = Vec::new();
-    let len = base.len();
-    let navigates = jnode::navigates(step);
-    for (i, item) in base.iter().enumerate() {
-        let origin = jnode::origin(item).filter(|_| !ctx.static_ctx.xpath31);
-        let Some(origin) = origin else { return Err(not_a_node(ctx)) };
-        let is_jnode = matches!(origin, Item::JNode(_));
-        let inner = ctx.with_focus(origin, i + 1, len);
-        let part = if is_jnode && !navigates {
-            jnode::dynamic_step(Axis::Child, step, &[], &inner, host)?
-        } else {
-            eval_expr(step, &inner, host)?
-        };
-        found.extend(part);
+/// The nodes that `E1/E2` starts from. `E1` can also give maps, arrays
+/// and JNodes (XPath 4.0 §4.7.3).
+fn origins(base: Sequence, ctx: &DynamicContext<'_, '_>) -> Result<Sequence> {
+    if base.iter().all(|i| matches!(i, Item::Node(_))) {
+        return Ok(base);
     }
-    let nodes = |i: &Item| matches!(i, Item::Node(_) | Item::JNode(_));
-    let count = found.iter().filter(|i| nodes(i)).count();
-    if count == found.len() {
-        Ok(jnode::sort(found, ctx))
-    } else if count == 0 {
-        Ok(found.into_iter().collect())
-    } else {
-        Err(Error::new(
-            ErrorCode::Xpty0018,
-            "path step cannot mix nodes and atomic values",
-        ))
-    }
+    let origin = |item: &Item| {
+        jnode::origin(item)
+            .filter(|_| !ctx.static_ctx.xpath31)
+            .ok_or_else(|| not_a_node(ctx))
+    };
+    base.iter().map(origin).collect()
 }
 
 fn combine_nodes(

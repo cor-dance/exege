@@ -2834,9 +2834,9 @@ fn a_long_chain_does_not_use_the_stack() {
 }
 
 /// Each function here calls `$f` again, through a function of the
-/// library.
+/// library, a loop or a predicate.
 #[test]
-fn recursion_through_the_library_does_not_use_the_stack() {
+fn recursion_does_not_use_the_stack() {
     let ctx = DynamicContext::new(DocSet::new()).with_max_call_depth(100_000);
     for call in [
         "$f($f, $n - 1)",
@@ -2856,6 +2856,21 @@ fn recursion_through_the_library_does_not_use_the_stack() {
         "map:build(0, (), fn($i) { $f($f, $n - 1) })?0",
         "array:for-each([1], fn($i) { $f($f, $n - 1) })?1",
         "array:fold-left([1], 0, fn($a, $m) { $f($f, $n - 1) })",
+        // Loops and predicates.
+        "for $i in $n - 1 return $f($f, $i)",
+        "for $i in 1, $j in $n - 1 return $f($f, $j)",
+        "for $i in 0 to $f($f, $n - 1) return $i",
+        "for $i in $f($f, $n - 1) to 0 return $i",
+        "for $i in $f($f, $n - 1) return $i",
+        "for $i at $p in $n - 1 return $f($f, $i)",
+        "for member $m in [$n - 1] return $f($f, $m)",
+        "for key $k value $v in { 1: $n - 1 } return $f($f, $v)",
+        "count((some $i in 1 satisfies $f($f, $n - 1) = 0)[not(.)])",
+        "count((every $i in 1, $j in 1 satisfies $f($f, $n - 1) = 0)[not(.)])",
+        "0[$f($f, $n - 1) = 0]",
+        "count([0]/*[$f($f, $n - 1) = 1])",
+        "count([0]/child::{ $f($f, $n - 1) })",
+        "count([0]/($f($f, $n - 1)))",
     ] {
         let source = format!(
             "let $f := fn($f, $n) {{ if ($n = 0) then 0 else {call} }}

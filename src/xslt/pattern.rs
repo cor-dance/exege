@@ -637,7 +637,6 @@ fn predicate_pattern<'g>(
     let filtered = crate::xpath::eval::apply_predicates(
         Sequence::one(item.clone()),
         preds,
-        false,
         &ctx.clone().with_static(sc.clone()),
         host,
     )?;
@@ -1073,7 +1072,6 @@ fn predicates_match<'g>(
         let filtered = crate::xpath::eval::apply_predicates(
             peers.into_iter().map(crate::xdm::Item::Node).collect(),
             &step.predicates,
-            false,
             &ctx.clone().with_static(sc.clone()),
             host,
         )?;

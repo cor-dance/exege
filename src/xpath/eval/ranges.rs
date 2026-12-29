@@ -27,7 +27,7 @@ pub(super) fn is_longer(r: &Range, limit: usize) -> bool {
     !r.is_empty() && r.end().abs_diff(*r.start()) >= limit as u128
 }
 
-fn item(n: i128) -> Result<Sequence> {
+pub(super) fn item(n: i128) -> Result<Sequence> {
     numeric::integer(n).map(Sequence::from)
 }
 
@@ -93,36 +93,6 @@ pub(super) fn end(r: Range, n: usize, last: bool) -> Range {
     }
     let (lo, hi) = r.into_inner();
     if last { hi - n as i128 + 1..=hi } else { lo..=lo + n as i128 - 1 }
-}
-
-/// Gives the items of `e` to `visit` until it answers `false`. A loop
-/// that `may_stop` reads up to the limit of a longer range.
-pub(super) fn each<'g>(
-    e: &Expr,
-    may_stop: bool,
-    ctx: &DynamicContext<'_, 'g>,
-    host: Option<&dyn HostFunctions<'g>>,
-    visit: &mut dyn FnMut(Sequence) -> Result<bool>,
-) -> Result<()> {
-    let limit = ctx.max_sequence_len;
-    let Some(r) = compact_range(e, ctx, host)? else {
-        for item in eval_expr(e, ctx, host)?.iter() {
-            if !visit(Sequence::one(item.clone()))? {
-                break;
-            }
-        }
-        return Ok(());
-    };
-    let longer = is_longer(&r, limit);
-    if longer && !may_stop {
-        return Err(exceeded(limit));
-    }
-    for n in end(r, limit, false) {
-        if !visit(item(n)?)? {
-            return Ok(());
-        }
-    }
-    if longer { Err(exceeded(limit)) } else { Ok(()) }
 }
 
 /// The result of a fold over a range, when its action has the form
