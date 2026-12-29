@@ -52,7 +52,9 @@ pub(crate) mod picture;
 mod ranges;
 mod rng;
 mod run;
-pub(crate) use run::eval_expr;
+use library::tasks::Need;
+use run::eval_resolved_call;
+pub(crate) use run::{eval_call_item, eval_expr};
 mod scope;
 pub(crate) mod serialize;
 mod signatures;
@@ -2804,15 +2806,84 @@ fn enter_inline<'f, 'd, 'g>(
     Ok(Some((body, ret.as_ref(), inner)))
 }
 
-pub(crate) fn eval_call_item<'g>(
+/// What a call of a function item comes to.
+enum Called<'d, 'g> {
+    Named(Outcome<'d, 'g>, Rc<DynamicContext<'d, 'g>>),
+    /// Another call. The result is converted to the type that the
+    /// function declares.
+    Coerced(Item, Vec<Sequence>),
+    /// Another call.
+    Again(Item, Vec<Sequence>),
+    Value(Sequence),
+}
+
+impl From<Sequence> for Called<'_, '_> {
+    fn from(value: Sequence) -> Self {
+        Called::Value(value)
+    }
+}
+
+/// The type that a function item declares for its result.
+fn declared_result(callee: &Item) -> Option<&SequenceType> {
+    let Item::Function(f) = callee else { return None };
+    match f.downcast_ref::<Callable>()? {
+        Callable::Inline { ret, .. } => ret.as_ref(),
+        Callable::Coerced { ret, .. } => Some(ret),
+        _ => None,
+    }
+}
+
+/// Starts a call of a function item that is not inline.
+fn call_item<'d, 'g>(
     callee: &Item,
-    args: &[Sequence],
-    ctx: &DynamicContext<'_, 'g>,
+    mut args: Vec<Sequence>,
+    ctx: &DynamicContext<'d, 'g>,
     host: Option<&dyn HostFunctions<'g>>,
-) -> Result<Sequence> {
-    if let Some((body, ret, inner)) = enter_inline(callee, args, ctx)? {
-        let res = eval_expr(body, &inner, host)?;
-        return function_conversion(&res, ret, &inner);
+) -> Result<Called<'d, 'g>> {
+    // These only change the arguments of another function.
+    let wrapper = match callee {
+        Item::Function(f) => f.downcast_ref::<Callable>(),
+        _ => None,
+    };
+    match wrapper {
+        Some(Callable::Coerced { target, params, .. }) => {
+            if params.len() != args.len() {
+                return Err(Error::new(
+                    ErrorCode::Xpty0004,
+                    "function arity mismatch",
+                ));
+            }
+            for (v, t) in args.iter_mut().zip(params) {
+                *v = function_conversion(v, Some(t), ctx)?;
+            }
+            // XPath 4.0: a function can ignore the last
+            // arguments.
+            let n = item_function_arity(target)?;
+            args.truncate(n);
+            return Ok(Called::Coerced(target.clone(), args));
+        }
+        Some(Callable::Partial { target, bound }) => {
+            let expected = bound.iter().filter(|s| s.is_none()).count();
+            if args.len() != expected {
+                return Err(Error::new(
+                    ErrorCode::Xpty0004,
+                    format!(
+                        "expected {expected} arguments, got {}",
+                        args.len()
+                    ),
+                ));
+            }
+            let mut arg_iter = args.into_iter();
+            let mut full = Vec::with_capacity(bound.len());
+            for slot in bound {
+                match slot {
+                    Some(v) => full.push(v.clone()),
+                    None => full.push(arg_iter.next().unwrap()),
+                }
+            }
+            return Ok(Called::Again(target.clone(), full));
+        }
+        _ => {}
     }
     let call_ctx = ctx.enter_call()?;
     match callee {
@@ -2825,12 +2896,12 @@ pub(crate) fn eval_call_item<'g>(
             }
             let key = single_atomic(&args[0], &call_ctx)?;
             match m.get(&key) {
-                Some(v) => Ok(v.clone()),
+                Some(v) => Ok(v.clone().into()),
                 None if m.label().is_some() => Err(Error::new(
                     ErrorCode::Xpty0004,
                     "no such field in the record",
                 )),
-                None => Ok(Sequence::empty()),
+                None => Ok(Sequence::empty().into()),
             }
         }
         Item::Array(a) => {
@@ -2842,14 +2913,14 @@ pub(crate) fn eval_call_item<'g>(
             }
             let idx =
                 array_index(single_atomic(&args[0], &call_ctx)?, &call_ctx)?;
-            array_get_1based(a, idx)
+            array_get_1based(a, idx).map(Called::from)
         }
         Item::Function(f) => {
             #[cfg(feature = "xquery")]
             if let Some(f) =
                 f.downcast_ref::<crate::xquery::program::DeclaredFunction>()
             {
-                return f.call(args, &call_ctx);
+                return f.call(&args, &call_ctx).map(Called::from);
             }
             let Some(callable) = f.downcast_ref::<Callable>() else {
                 return Err(Error::new(
@@ -2860,14 +2931,14 @@ pub(crate) fn eval_call_item<'g>(
             match callable {
                 Callable::Inline { .. } => unreachable!("called above"),
                 Callable::Cast { schema, ty } => {
-                    let [value] = args else {
+                    let [value] = &args[..] else {
                         return Err(Error::new(
                             ErrorCode::Xpty0004,
                             "function arity mismatch",
                         ));
                     };
                     if value.is_empty() {
-                        return Ok(Sequence::empty());
+                        return Ok(Sequence::empty().into());
                     }
                     let atom = single_atomic(value, &call_ctx)?;
                     let text = atom.to_xpath_string();
@@ -2879,6 +2950,7 @@ pub(crate) fn eval_call_item<'g>(
                         &call_ctx,
                         0,
                     )
+                    .map(Called::from)
                 }
                 Callable::Named {
                     name,
@@ -2909,56 +2981,11 @@ pub(crate) fn eval_call_item<'g>(
                         inner = inner.sandbox();
                     }
                     inner.static_ctx = static_ctx.clone();
-                    eval_resolved_call(name, args, &inner, host)
+                    let outcome = start_call(name, &args, &inner, host)?;
+                    Ok(Called::Named(outcome, Rc::new(inner)))
                 }
-                Callable::Coerced { target, params, ret } => {
-                    if params.len() != args.len() {
-                        return Err(Error::new(
-                            ErrorCode::Xpty0004,
-                            "function arity mismatch",
-                        ));
-                    }
-                    let converted = args
-                        .iter()
-                        .zip(params)
-                        .map(|(v, t)| {
-                            function_conversion(v, Some(t), &call_ctx)
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    // XPath 4.0: a function can ignore the last
-                    // arguments.
-                    let n = item_function_arity(target)?.min(converted.len());
-                    let result = eval_call_item(
-                        target,
-                        &converted[..n],
-                        &call_ctx,
-                        host,
-                    )?;
-                    function_conversion(&result, Some(ret), &call_ctx)
-                }
-                Callable::Partial { target, bound } => {
-                    let expected =
-                        bound.iter().filter(|s| s.is_none()).count();
-                    if args.len() != expected {
-                        return Err(Error::new(
-                            ErrorCode::Xpty0004,
-                            format!(
-                                "expected {expected} arguments, got {}",
-                                args.len()
-                            ),
-                        ));
-                    }
-                    let mut arg_iter = args.iter();
-                    let mut full = Vec::with_capacity(bound.len());
-                    for slot in bound {
-                        match slot {
-                            Some(v) => full.push(v.clone()),
-                            None => {
-                                full.push(arg_iter.next().unwrap().clone())
-                            }
-                        }
-                    }
-                    eval_call_item(target, &full, &call_ctx, host)
+                Callable::Coerced { .. } | Callable::Partial { .. } => {
+                    unreachable!("called above")
                 }
             }
         }
@@ -5736,14 +5763,14 @@ fn has_shortcut(name: exi::Name<'_>) -> bool {
 
 /// A call that reads only a part of its arguments: a range or a
 /// sequence without an end.
-fn call_shortcut<'g>(
+fn call_shortcut<'d, 'g>(
     qn: &OwnedName,
     local: &str,
     args: &[&Expr],
-    ctx: &DynamicContext<'_, 'g>,
+    ctx: &DynamicContext<'d, 'g>,
     host: Option<&dyn HostFunctions<'g>>,
-) -> Result<Option<Sequence>> {
-    let some = |value: Result<Sequence>| value.map(Some);
+) -> Result<Option<Outcome<'d, 'g>>> {
+    let some = |value: Result<Sequence>| value.map(|v| Some(v.into()));
     match (local, args) {
         ("codepoints-to-string", [arg]) => {
             if let Some(r) = compact_range(arg, ctx, host)? {
@@ -5766,12 +5793,7 @@ fn call_shortcut<'g>(
             let (_, end) = subsequence_window(&start, Some(&len), ctx)?;
             let n = usize::try_from(end - 1).unwrap_or(0);
             let seq = unbounded::first(arg, n, ctx, host)?;
-            return some(eval_resolved_call(
-                qn,
-                &[seq, start, len],
-                ctx,
-                host,
-            ));
+            return start_call(qn, &[seq, start, len], ctx, host).map(Some);
         }
         (local @ ("head" | "exists" | "empty"), [arg]) => {
             if let Some(r) = compact_range(arg, ctx, host)? {
@@ -5828,7 +5850,7 @@ fn call_shortcut<'g>(
                 for e in compare {
                     vals.push(eval_expr(e, ctx, host)?);
                 }
-                return some(eval_resolved_call(qn, &vals, ctx, host));
+                return start_call(qn, &vals, ctx, host).map(Some);
             }
         }
         (local @ ("fold-left" | "fold-right"), [seq, zero, action]) => {
@@ -5836,14 +5858,12 @@ fn call_shortcut<'g>(
                 let zero = eval_expr(zero, ctx, host)?;
                 let action = eval_expr(action, ctx, host)?;
                 let right = local == "fold-right";
-                if let Some(v) =
-                    ranges::fold(&r, right, &zero, &action, ctx, host)?
-                {
-                    return some(Ok(v));
+                if let Some(task) = ranges::fold(&r, right, &zero, &action)? {
+                    return Ok(Some(Outcome::Need(Need::Task(task))));
                 }
                 let seq = numeric::range(r, ctx.max_sequence_len)?;
                 let vals = [seq, zero, action];
-                return some(eval_resolved_call(qn, &vals, ctx, host));
+                return start_call(qn, &vals, ctx, host).map(Some);
             }
         }
         _ => {}
@@ -6277,30 +6297,49 @@ fn combine_nodes(
     Ok(jnode::sort(kept, ctx))
 }
 
-fn eval_resolved_call<'g>(
+/// What a call by name comes to.
+enum Outcome<'d, 'g> {
+    /// A value, or more calls.
+    Need(Need),
+    /// The body of a function that is written in XPath.
+    Body(Rc<library::Function>, Rc<DynamicContext<'d, 'g>>),
+}
+
+impl From<Sequence> for Outcome<'_, '_> {
+    fn from(value: Sequence) -> Self {
+        Outcome::Need(Need::Done(value))
+    }
+}
+
+fn start_call<'d, 'g>(
     qn: &OwnedName,
     vals: &[Sequence],
-    ctx: &DynamicContext<'_, 'g>,
+    ctx: &DynamicContext<'d, 'g>,
     host: Option<&dyn HostFunctions<'g>>,
-) -> Result<Sequence> {
+) -> Result<Outcome<'d, 'g>> {
     let uri = qn.as_name().uri();
     let local = qn.as_name().local_name();
 
     // XPath 4.0 takes arguments and defaults from the signature. A
     // host's own functions come first.
+    let mut coerced;
+    let mut vals = vals;
     if let Some(f) = library::find(uri, local, ctx)? {
-        let mut coerced = vals.to_vec();
         if matches!(local, "doc" | "doc-available") {
             if let Some(res) = host.and_then(|h| h.call(qn, vals, ctx)) {
-                return res;
+                return res.map(Outcome::from);
             }
         }
+        coerced = vals.to_vec();
         if let Some(result) = library::call(&f, &mut coerced, ctx, host) {
             return result;
         }
-        return eval_engine_call(qn, &coerced, ctx, host);
+        vals = &coerced;
     }
-    eval_engine_call(qn, vals, ctx, host)
+    if let Some(need) = library::engine_task(uri, local, vals, ctx)? {
+        return Ok(Outcome::Need(need));
+    }
+    eval_engine_call(qn, vals, ctx, host).map(Outcome::from)
 }
 
 /// Runs a function on the arguments as they are.
@@ -6346,10 +6385,10 @@ fn eval_engine_call<'g>(
         }
     }
     if uri == MAP_NS {
-        return eval_map_fn(local, vals, ctx, host);
+        return eval_map_fn(local, vals, ctx);
     }
     if uri == ARRAY_NS {
-        return eval_array_fn(local, vals, ctx, host);
+        return eval_array_fn(local, vals, ctx);
     }
     #[cfg(feature = "std")]
     if uri == mathfn::MATH_NS {
@@ -7186,123 +7225,16 @@ fn eval_fn_call<'g>(
                 )),
             }
         }
-        ("apply", [func, arr]) => {
-            let fitem = single_item(func)?;
-            let a = single_array(arr)?;
-            let arity = item_function_arity(fitem)?;
-            if arity < a.len() && !ctx.static_ctx.xpath31 {
-                // Arguments beyond the last parameter do not count.
-                let args = &a.members()[..arity];
-                return eval_call_item(fitem, args, ctx, host);
-            }
-            if arity != a.len() {
-                return Err(Error::new(
-                    ErrorCode::Foap0001,
-                    "argument array length differs from function arity",
-                ));
-            }
-            eval_call_item(fitem, a.members(), ctx, host)
-        }
-        ("for-each", [seq, action]) => {
-            let fitem = single_item(action)?;
-            let mut out = Sequence::empty();
-            for item in seq.iter() {
-                let res = eval_call_item(
-                    fitem,
-                    &[Sequence::one(item.clone())],
-                    ctx,
-                    host,
-                )?;
-                out = out.concat(res);
-            }
-            Ok(out)
-        }
-        ("filter", [seq, pred]) => {
-            let fitem = single_item(pred)?;
-            let arity = item_function_arity(fitem)?;
-            if arity > 2 || (ctx.static_ctx.xpath31 && arity != 1) {
-                return Err(Error::new(
-                    ErrorCode::Xpty0004,
-                    "filter predicate takes at most two arguments",
-                ));
-            }
-            let mut out = Sequence::empty();
-            for (index, item) in seq.iter().enumerate() {
-                let args = [
-                    Sequence::one(item.clone()),
-                    Sequence::from(Atomic::integer(index as i64 + 1)),
-                ];
-                let res = eval_call_item(fitem, &args[..arity], ctx, host)?;
-                if ctx.static_ctx.xpath31 && res.is_empty() {
-                    return Err(Error::new(
-                        ErrorCode::Xpty0004,
-                        "filter predicate must return a boolean",
-                    ));
-                }
-                if predicate_value(&res, ctx)? {
-                    out.push(item.clone());
-                }
-            }
-            Ok(out)
-        }
-        ("fold-left", [seq, zero, action]) => {
-            let fitem = single_item(action)?;
-            let mut acc = zero.clone();
-            for item in seq.iter() {
-                acc = eval_call_item(
-                    fitem,
-                    &[acc, Sequence::one(item.clone())],
-                    ctx,
-                    host,
-                )?;
-            }
-            Ok(acc)
-        }
-        ("fold-right", [seq, zero, action]) => {
-            let fitem = single_item(action)?;
-            let mut acc = zero.clone();
-            let items: Vec<&Item> = seq.iter().collect();
-            for item in items.into_iter().rev() {
-                acc = eval_call_item(
-                    fitem,
-                    &[Sequence::one(item.clone()), acc],
-                    ctx,
-                    host,
-                )?;
-            }
-            Ok(acc)
-        }
-        ("for-each-pair", [s1, s2, action]) => {
-            let fitem = single_item(action)?;
-            let mut out = Sequence::empty();
-            for (a, b) in s1.iter().zip(s2.iter()) {
-                let res = eval_call_item(
-                    fitem,
-                    &[Sequence::one(a.clone()), Sequence::one(b.clone())],
-                    ctx,
-                    host,
-                )?;
-                out = out.concat(res);
-            }
-            Ok(out)
-        }
         ("sort", [input]) => {
             let col = sort_collation(&Sequence::empty(), ctx)?;
             let mut items: Vec<Item> = input.iter().cloned().collect();
-            sort_with_keys(&mut items, None, &col, ctx, host)?;
+            sort_with_keys(&mut items, &col, ctx)?;
             Ok(items.into_iter().collect())
         }
         ("sort", [input, collation]) => {
             let col = sort_collation(collation, ctx)?;
             let mut items: Vec<Item> = input.iter().cloned().collect();
-            sort_with_keys(&mut items, None, &col, ctx, host)?;
-            Ok(items.into_iter().collect())
-        }
-        ("sort", [input, collation, key_fn]) => {
-            let col = sort_collation(collation, ctx)?;
-            let fitem = single_item(key_fn)?;
-            let mut items: Vec<Item> = input.iter().cloned().collect();
-            sort_with_keys(&mut items, Some(fitem), &col, ctx, host)?;
+            sort_with_keys(&mut items, &col, ctx)?;
             Ok(items.into_iter().collect())
         }
         ("matches", [input, pat]) => {
@@ -7544,11 +7476,10 @@ fn single_item(seq: &Sequence) -> Result<&Item> {
     Ok(seq.first().unwrap())
 }
 
-fn eval_map_fn<'g>(
+fn eval_map_fn(
     local: &str,
     vals: &[Sequence],
-    ctx: &DynamicContext<'_, 'g>,
-    host: Option<&dyn HostFunctions<'g>>,
+    ctx: &DynamicContext<'_, '_>,
 ) -> Result<Sequence> {
     match (local, vals) {
         ("size", [m]) => {
@@ -7600,38 +7531,6 @@ fn eval_map_fn<'g>(
             }
             Ok(Sequence::from(Item::from(out)))
         }
-        ("for-each", [m, action]) => {
-            let map = single_map(m)?;
-            let fitem = single_item(action)?;
-            let mut out = Sequence::empty();
-            for (k, v) in map.entries() {
-                let res = eval_call_item(
-                    fitem,
-                    &[Sequence::from(k.clone()), v.clone()],
-                    ctx,
-                    host,
-                )?;
-                out = out.concat(res);
-            }
-            Ok(out)
-        }
-        ("filter", [m, pred]) => {
-            let map = single_map(m)?;
-            let fitem = single_item(pred)?;
-            let mut out = XdmMap::new();
-            for (k, v) in map.entries() {
-                let res = eval_call_item(
-                    fitem,
-                    &[Sequence::from(k.clone()), v.clone()],
-                    ctx,
-                    host,
-                )?;
-                if res.effective_boolean_value()? {
-                    out.insert(k.clone(), v.clone());
-                }
-            }
-            Ok(Sequence::from(Item::from(out)))
-        }
         ("entries", [m]) => {
             let map = single_map(m)?;
             Ok(map
@@ -7670,11 +7569,10 @@ fn predicate_value(
     }
 }
 
-fn eval_array_fn<'g>(
+fn eval_array_fn(
     local: &str,
     vals: &[Sequence],
-    ctx: &DynamicContext<'_, 'g>,
-    host: Option<&dyn HostFunctions<'g>>,
+    ctx: &DynamicContext<'_, '_>,
 ) -> Result<Sequence> {
     match (local, vals) {
         ("size", [a]) => {
@@ -7717,67 +7615,11 @@ fn eval_array_fn<'g>(
             members.push(v.clone());
             Ok(Sequence::from(Item::from(XdmArray::from_members(members))))
         }
-        ("for-each", [a, action]) => {
-            let arr = single_array(a)?;
-            let fitem = single_item(action)?;
-            let mut out = Vec::with_capacity(arr.len());
-            for m in arr.members() {
-                out.push(eval_call_item(
-                    fitem,
-                    core::slice::from_ref(m),
-                    ctx,
-                    host,
-                )?);
-            }
-            Ok(Sequence::from(Item::from(XdmArray::from_members(out))))
-        }
-        ("filter", [a, pred]) => {
-            let arr = single_array(a)?;
-            let fitem = single_item(pred)?;
-            let mut out = Vec::new();
-            for m in arr.members() {
-                let res = eval_call_item(
-                    fitem,
-                    core::slice::from_ref(m),
-                    ctx,
-                    host,
-                )?;
-                if predicate_value(&res, ctx)? {
-                    out.push(m.clone());
-                }
-            }
-            Ok(Sequence::from(Item::from(XdmArray::from_members(out))))
-        }
-        ("fold-left", [a, zero, action]) => {
-            let arr = single_array(a)?;
-            let fitem = single_item(action)?;
-            let mut acc = zero.clone();
-            for m in arr.members() {
-                acc = eval_call_item(fitem, &[acc, m.clone()], ctx, host)?;
-            }
-            Ok(acc)
-        }
-        ("fold-right", [a, zero, action]) => {
-            let arr = single_array(a)?;
-            let fitem = single_item(action)?;
-            let mut acc = zero.clone();
-            for m in arr.members().iter().rev() {
-                acc = eval_call_item(fitem, &[m.clone(), acc], ctx, host)?;
-            }
-            Ok(acc)
-        }
         ("sort", [a]) | ("sort", [a, _]) => {
             let col = vals.get(1).cloned().unwrap_or_default();
             let col = sort_collation(&col, ctx)?;
             let mut members = single_array(a)?.members().to_vec();
-            sort_seqs_with_keys(&mut members, None, &col, ctx, host)?;
-            Ok(Sequence::from(Item::from(XdmArray::from_members(members))))
-        }
-        ("sort", [a, collation, key_fn]) => {
-            let col = sort_collation(collation, ctx)?;
-            let mut members = single_array(a)?.members().to_vec();
-            let fitem = single_item(key_fn)?;
-            sort_seqs_with_keys(&mut members, Some(fitem), &col, ctx, host)?;
+            sort_seqs_with_keys(&mut members, &col, ctx)?;
             Ok(Sequence::from(Item::from(XdmArray::from_members(members))))
         }
         ("members", [a]) => {
@@ -7792,14 +7634,12 @@ fn eval_array_fn<'g>(
                 })
                 .collect())
         }
-        _ => collections::array_call(local, vals, ctx, host).unwrap_or_else(
-            || {
-                Err(Error::new(
-                    ErrorCode::Xpst0017,
-                    format!("unknown function array:{local}/{}", vals.len()),
-                ))
-            },
-        ),
+        _ => collections::array_call(local, vals, ctx).unwrap_or_else(|| {
+            Err(Error::new(
+                ErrorCode::Xpst0017,
+                format!("unknown function array:{local}/{}", vals.len()),
+            ))
+        }),
     }
 }
 
@@ -7815,21 +7655,14 @@ fn sort_collation(
     }
 }
 
-fn sort_with_keys<'g>(
+fn sort_with_keys(
     items: &mut [Item],
-    key_fn: Option<&Item>,
     col: &collation::Collation,
-    ctx: &DynamicContext<'_, 'g>,
-    host: Option<&dyn HostFunctions<'g>>,
+    ctx: &DynamicContext<'_, '_>,
 ) -> Result<()> {
     let mut keyed: Vec<(Vec<Atomic>, Item)> = Vec::with_capacity(items.len());
     for it in items.iter() {
-        let key_seq = match key_fn {
-            Some(f) => {
-                eval_call_item(f, &[Sequence::one(it.clone())], ctx, host)?
-            }
-            None => Sequence::one(it.clone()),
-        };
+        let key_seq = Sequence::one(it.clone());
         let keys = ctx.docs.atomize_sequence(&key_seq, ctx.atomization)?;
         keyed.push((keys, it.clone()));
     }
@@ -7840,21 +7673,15 @@ fn sort_with_keys<'g>(
     Ok(())
 }
 
-fn sort_seqs_with_keys<'g>(
+fn sort_seqs_with_keys(
     members: &mut [Sequence],
-    key_fn: Option<&Item>,
     col: &collation::Collation,
-    ctx: &DynamicContext<'_, 'g>,
-    host: Option<&dyn HostFunctions<'g>>,
+    ctx: &DynamicContext<'_, '_>,
 ) -> Result<()> {
     let mut keyed: Vec<(Vec<Atomic>, Sequence)> =
         Vec::with_capacity(members.len());
     for m in members.iter() {
-        let key_seq = match key_fn {
-            Some(f) => eval_call_item(f, core::slice::from_ref(m), ctx, host)?,
-            None => m.clone(),
-        };
-        let keys = ctx.docs.atomize_sequence(&key_seq, ctx.atomization)?;
+        let keys = ctx.docs.atomize_sequence(m, ctx.atomization)?;
         keyed.push((keys, m.clone()));
     }
     sort_keys(&mut keyed, col)?;

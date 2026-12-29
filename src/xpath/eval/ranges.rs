@@ -10,6 +10,7 @@
 //
 // The context's sequence limit bounds the items that are read, so a
 // range may be longer than the limit, but no loop is.
+use super::library::tasks::{Need, Task};
 use super::*;
 
 pub(super) type Range = core::ops::RangeInclusive<i128>;
@@ -128,14 +129,12 @@ pub(super) fn each<'g>(
 /// `fn($acc, $item) { if (TEST) then $acc else … }`, or with the
 /// branches swapped, and TEST does not use `$item`. Once the action
 /// answers `$acc` it does so for every later item, so the fold ends.
-pub(super) fn fold<'g>(
+pub(super) fn fold(
     r: &Range,
     right: bool,
     zero: &Sequence,
     action: &Sequence,
-    ctx: &DynamicContext<'_, 'g>,
-    host: Option<&dyn HostFunctions<'g>>,
-) -> Result<Option<Sequence>> {
+) -> Result<Option<Task>> {
     let Some((ended, answer)) = action
         .first()
         .filter(|_| action.len() == 1)
@@ -143,36 +142,46 @@ pub(super) fn fold<'g>(
     else {
         return Ok(None);
     };
-    let action = single_item(action)?;
-    let order = |acc: Sequence, item: Sequence| {
-        if right { [item, acc] } else { [acc, item] }
+    let action = single_item(action)?.clone();
+    let order = move |acc: Sequence, item: Sequence| {
+        if right { vec![item, acc] } else { vec![acc, item] }
     };
     let mut acc = zero.clone();
     let mut steps = 0;
     let mut r = r.clone();
-    while let Some(n) = if right { r.next_back() } else { r.next() } {
+    let mut tests = false;
+    Ok(Some(Box::new(move |value, ctx| {
+        match value {
+            Some(value) if tests => {
+                tests = false;
+                if value.effective_boolean_value()? == answer {
+                    return Ok(Need::Done(acc.clone()));
+                }
+            }
+            Some(next) => {
+                // Test only a result that did not change, since most do.
+                let same = match (acc.first(), next.first()) {
+                    (Some(Item::Atomic(a)), Some(Item::Atomic(b))) => a == b,
+                    (None, None) => true,
+                    _ => false,
+                };
+                acc = next;
+                if same && acc.len() < 2 {
+                    tests = true;
+                    let args = order(acc.clone(), Sequence::empty());
+                    return Ok(Need::Call(ended.clone(), args));
+                }
+            }
+            None => {}
+        }
+        let next = if right { r.next_back() } else { r.next() };
+        let Some(n) = next else { return Ok(Need::Done(acc.clone())) };
         if steps == ctx.max_sequence_len {
             return Err(exceeded(steps));
         }
         steps += 1;
-        let next =
-            eval_call_item(action, &order(acc.clone(), item(n)?), ctx, host)?;
-        // Test only a result that did not change, since most do.
-        let same = match (acc.first(), next.first()) {
-            (Some(Item::Atomic(a)), Some(Item::Atomic(b))) => a == b,
-            (None, None) => true,
-            _ => false,
-        };
-        acc = next;
-        if same && acc.len() < 2 {
-            let args = order(acc.clone(), Sequence::empty());
-            let test = eval_call_item(&ended, &args, ctx, host)?;
-            if test.effective_boolean_value()? == answer {
-                break;
-            }
-        }
-    }
-    Ok(Some(acc))
+        Ok(Need::Call(action.clone(), order(acc.clone(), item(n)?)))
+    })))
 }
 
 /// The test that ends a fold with this action, as a function of the

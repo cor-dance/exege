@@ -130,14 +130,57 @@ fn pieces(text: &str, re: &Regex) -> Result<Vec<Piece>> {
     Ok(out)
 }
 
+/// `replace` with a function that gives each replacement.
+pub(super) fn replace_with(
+    c: &Call<'_, '_, '_>,
+) -> Result<Option<tasks::Task>> {
+    let f = match c.vals.get(2).and_then(Sequence::first) {
+        Some(f) if !matches!(f, Item::Atomic(_)) => f.clone(),
+        _ => return Ok(None),
+    };
+    let s = c.string(0).unwrap_or_default();
+    let flags = c.string(3).unwrap_or_default();
+    let re = Regex::compile(&c.string(1).unwrap_or_default(), &flags)?;
+    let chars: Vec<char> = s.chars().collect();
+    let untyped = |(a, b): (usize, usize)| {
+        let s: String = chars[a..b].iter().collect();
+        Sequence::from(Atomic::UntypedAtomic(s.into()))
+    };
+    let mut calls = Vec::new();
+    let mut at = 0;
+    for spans in re.find_spans(&s)? {
+        let Some((start, end)) = spans[0] else { continue };
+        let before: String = chars[at..start].iter().collect();
+        at = end;
+        let mut groups = XdmMap::new();
+        for (n, span) in spans.iter().enumerate().skip(1) {
+            if let Some(span) = span {
+                groups.insert(group_key(&re, n), untyped(*span));
+            }
+        }
+        let groups = Sequence::one(Item::from(groups));
+        calls.push((f.clone(), vec![untyped((start, end)), groups], before));
+    }
+    let rest: String = chars[at..].iter().collect();
+    Ok(Some(tasks::each(
+        calls.into_iter(),
+        String::new(),
+        |out, before, value, ctx| {
+            *out += &before;
+            for item in value.iter() {
+                *out += &ctx.item_string(item)?;
+            }
+            Ok(true)
+        },
+        move |out, _| Ok(tasks::Need::Done(native::text(&(out + &rest)))),
+    )))
+}
+
 fn replace(c: &Call<'_, '_, '_>) -> Result<Sequence> {
     let s = c.string(0).unwrap_or_default();
     let flags = c.string(3).unwrap_or_default();
     let re = Regex::compile(&c.string(1).unwrap_or_default(), &flags)?;
-    let function =
-        matches!(c.vals[2].first(), Some(i) if !matches!(i, Item::Atomic(_)));
-    let text =
-        if function { String::new() } else { c.string(2).unwrap_or_default() };
+    let text = c.string(2).unwrap_or_default();
     let parts = if flags.contains('q') {
         text.chars().map(Piece::Char).collect()
     } else {
@@ -150,32 +193,15 @@ fn replace(c: &Call<'_, '_, '_>) -> Result<Sequence> {
         let Some((start, end)) = spans[0] else { continue };
         out.extend(&chars[at..start]);
         at = end;
-        if !function {
-            for p in &parts {
-                match p {
-                    Piece::Char(c) => out.push(*c),
-                    Piece::Group(n) => {
-                        if let Some(Some((a, b))) = spans.get(*n) {
-                            out.extend(&chars[*a..*b]);
-                        }
+        for p in &parts {
+            match p {
+                Piece::Char(c) => out.push(*c),
+                Piece::Group(n) => {
+                    if let Some(Some((a, b))) = spans.get(*n) {
+                        out.extend(&chars[*a..*b]);
                     }
                 }
             }
-            continue;
-        }
-        let untyped = |(a, b): (usize, usize)| {
-            let s: String = chars[a..b].iter().collect();
-            Sequence::from(Atomic::UntypedAtomic(s.into()))
-        };
-        let mut groups = XdmMap::new();
-        for (n, span) in spans.iter().enumerate().skip(1) {
-            if let Some(span) = span {
-                groups.insert(group_key(&re, n), untyped(*span));
-            }
-        }
-        let args = [untyped((start, end)), Sequence::one(Item::from(groups))];
-        for item in c.apply(2, &args)?.iter() {
-            out += &c.ctx.item_string(item)?;
         }
     }
     out.extend(&chars[at..]);

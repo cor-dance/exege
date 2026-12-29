@@ -2832,3 +2832,38 @@ fn a_long_chain_does_not_use_the_stack() {
         assert_eq!(text, last, "{link}");
     }
 }
+
+/// Each function here calls `$f` again, through a function of the
+/// library.
+#[test]
+fn recursion_through_the_library_does_not_use_the_stack() {
+    let ctx = DynamicContext::new(DocSet::new()).with_max_call_depth(100_000);
+    for call in [
+        "$f($f, $n - 1)",
+        "for-each($n - 1, fn($m) { $f($f, $m) })",
+        "for-each-pair($n - 1, 1, fn($m, $o) { $f($f, $m) })",
+        "fold-left(($n - 1), 0, fn($a, $m) { $f($f, $m) })",
+        "fold-right(1 to 1, 0, fn($i, $a) { $f($f, $n - 1) })",
+        "apply($f, [$f, $n - 1])",
+        "sort((2, 1), (), fn($i) { if ($i = 1) then $f($f, $n - 1) else 9 })[1]
+            - 1",
+        "sort-with((2, 1), fn($a, $b) { $f($f, $n - 1) })[2]",
+        "filter(0, fn($i) { $f($f, $n - 1) = 0 })",
+        "highest(0, (), fn($i) { $f($f, $n - 1) })",
+        "while-do($n, fn($m, $p) { $p = 1 }, fn($m) { $f($f, $m - 1) })",
+        "do-until($n, fn($m) { $f($f, $m - 1) }, fn($m) { true() })",
+        "map:for-each({ 1: 1 }, fn($k, $v) { $f($f, $n - 1) })",
+        "map:build(0, (), fn($i) { $f($f, $n - 1) })?0",
+        "array:for-each([1], fn($i) { $f($f, $n - 1) })?1",
+        "array:fold-left([1], 0, fn($a, $m) { $f($f, $n - 1) })",
+    ] {
+        let source = format!(
+            "let $f := fn($f, $n) {{ if ($n = 0) then 0 else {call} }}
+             return $f($f, 1000)"
+        );
+        let value = parse(&source).unwrap().evaluate(&ctx);
+        let value = value.unwrap_or_else(|e| panic!("{call}: {e}"));
+        let text = value.first().and_then(|i| i.as_atomic());
+        assert!(text.is_some(), "{call}");
+    }
+}

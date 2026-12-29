@@ -23,6 +23,8 @@ All notable changes to `exege` are documented in this file.
 - Parsing a nested expression takes about half as much stack.
 - A long chain such as `1+1+1…`, `a/b/c…` or `f() => g() => …`
   overflowed the stack when it was evaluated. A loop evaluates it now.
+- Functions that call functions, such as `for-each`, `fold-left` and
+  `sort`, use that loop too. Recursion through them takes no stack.
 
 ## 0.6.0 — 2026-12-27
 

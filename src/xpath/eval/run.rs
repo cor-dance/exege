@@ -12,6 +12,7 @@ use alloc::collections::BTreeMap;
 use core::cell::OnceCell;
 use core::ops::Deref;
 
+use super::library::tasks::{Need, Task};
 use super::*;
 
 type Host<'a, 'g> = Option<&'a dyn HostFunctions<'g>>;
@@ -25,7 +26,7 @@ pub(crate) fn eval_expr<'g>(
 ) -> Result<Sequence> {
     match simple(expr, ctx, host) {
         Some(value) => value,
-        None => run(expr, ctx, host),
+        None => run(Next::Eval(expr, Cx::Given(ctx)), host),
     }
 }
 
@@ -102,18 +103,52 @@ fn simple<'g>(
     }
 }
 
-fn run<'g>(
-    expr: &Expr,
+/// Calls a function by name.
+pub(super) fn eval_resolved_call<'g>(
+    name: &OwnedName,
+    vals: &[Sequence],
     ctx: &DynamicContext<'_, 'g>,
     host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Sequence> {
+    match start_call(name, vals, ctx, host)? {
+        Outcome::Need(Need::Done(value)) => Ok(value),
+        outcome => run(Next::Begin(outcome, Cx::Given(ctx)), host),
+    }
+}
+
+/// Calls a function item.
+pub(crate) fn eval_call_item<'g>(
+    callee: &Item,
+    args: &[Sequence],
+    ctx: &DynamicContext<'_, 'g>,
+    host: Option<&dyn HostFunctions<'g>>,
+) -> Result<Sequence> {
+    if let Some((body, ret, inner)) = enter_inline(callee, args, ctx)? {
+        let res = eval_expr(body, &inner, host)?;
+        return function_conversion(&res, ret, &inner);
+    }
+    let call = Next::Call(callee.clone(), args.to_vec(), Cx::Given(ctx));
+    run(call, host)
+}
+
+fn run<'a, 'd, 'g>(
+    first: Next<'a, 'd, 'g>,
+    host: Host<'a, 'g>,
+) -> Result<Sequence> {
     let bodies = Bodies::default();
-    let mut run =
-        Run { host, stack: Vec::new(), known: BTreeMap::new(), free: &bodies };
-    let mut next = Next::Eval(expr, Cx::Given(ctx));
+    let mut next = first;
+    let mut run = Run {
+        host,
+        stack: Vec::new(),
+        known: BTreeMap::new(),
+        last: None,
+        free: &bodies,
+    };
     loop {
         next = match next {
             Next::Eval(expr, cx) => run.start(expr, cx)?,
+            Next::Call(f, args, cx) => run.call(f, args, cx)?,
+            Next::Begin(outcome, cx) => run.begin(outcome, cx)?,
             Next::Value(value) => match run.stack.pop() {
                 Some(frame) => run.resume(frame, value)?,
                 None => return Ok(value),
@@ -174,6 +209,10 @@ impl<'d, 'g> Cx<'_, 'd, 'g> {
 /// What the loop does next.
 enum Next<'a, 'd, 'g> {
     Eval(&'a Expr, Cx<'a, 'd, 'g>),
+    /// Calls a function item.
+    Call(Item, Vec<Sequence>, Cx<'a, 'd, 'g>),
+    /// Goes on with a call by name.
+    Begin(Outcome<'d, 'g>, Cx<'a, 'd, 'g>),
     /// The value of the expression that was started last.
     Value(Sequence),
 }
@@ -196,8 +235,12 @@ enum Frame<'a, 'd, 'g> {
     Call(Box<Call<'a>>, Cx<'a, 'd, 'g>),
     /// The arguments of a call of a function item.
     Apply(Item, &'a [Option<Expr>], Vec<Sequence>, Cx<'a, 'd, 'g>),
-    /// The body of a function with a declared result type.
-    Body(Box<SequenceType>, Cx<'a, 'd, 'g>),
+    /// A call of a function item that declares the type of its result.
+    Returns(Item, Cx<'a, 'd, 'g>),
+    /// The body of a library function that is written in XPath.
+    Library(Rc<library::Function>, Cx<'a, 'd, 'g>),
+    /// A function that calls the functions it is given.
+    Task(Task, Cx<'a, 'd, 'g>),
 }
 
 /// One expression, for each item of a sequence.
@@ -239,6 +282,8 @@ struct Run<'a, 'd, 'g> {
     stack: Vec<Frame<'a, 'd, 'g>>,
     /// Where `Bodies` holds each body.
     known: BTreeMap<*const Expr, &'a Expr>,
+    /// The body that was asked for last.
+    last: Option<(*const Expr, &'a Expr)>,
     /// The end of the list of bodies.
     free: &'a Bodies,
 }
@@ -355,9 +400,15 @@ impl<'a, 'd, 'g> Run<'a, 'd, 'g> {
                 vals.push(value);
                 self.apply(target, args, vals, cx)?
             }
-            Frame::Body(ret, cx) => {
-                Next::Value(function_conversion(&value, Some(&ret), &cx)?)
+            Frame::Returns(f, cx) => {
+                let ret = declared_result(&f);
+                Next::Value(function_conversion(&value, ret, &cx)?)
             }
+            Frame::Library(f, cx) => {
+                let ret = Some(&f.signature.ret);
+                Next::Value(function_conversion(&value, ret, &cx)?)
+            }
+            Frame::Task(task, cx) => self.task(task, Some(value), cx)?,
         })
     }
 
@@ -497,10 +548,10 @@ impl<'a, 'd, 'g> Run<'a, 'd, 'g> {
         let name = resolve_call(name, count, &cx, self.host)?;
         if has_shortcut(name.as_name()) {
             let local = name.as_name().local_name();
-            if let Some(value) =
+            if let Some(outcome) =
                 call_shortcut(&name, local, &all(), &cx, self.host)?
             {
-                return Ok(Next::Value(value));
+                return Ok(Next::Begin(outcome, cx));
             }
         }
         let vals = Vec::with_capacity(count);
@@ -531,7 +582,10 @@ impl<'a, 'd, 'g> Run<'a, 'd, 'g> {
         if cx.static_ctx.compat && name.as_name().uri() == FN_NS {
             vals = compat::arguments(name.as_name().local_name(), &vals, &cx)?;
         }
-        eval_resolved_call(&name, &vals, &cx, self.host).map(Next::Value)
+        Ok(match start_call(&name, &vals, &cx, self.host)? {
+            Outcome::Need(Need::Done(value)) => Next::Value(value),
+            outcome => Next::Begin(outcome, cx),
+        })
     }
 
     /// Evaluates the next argument, or calls the function item.
@@ -550,22 +604,81 @@ impl<'a, 'd, 'g> Run<'a, 'd, 'g> {
             self.stack.push(Frame::Apply(target, args, vals, cx.clone()));
             return Ok(Next::Eval(arg, cx));
         }
-        let Some((body, ret, inner)) = enter_inline(&target, &vals, &cx)?
-        else {
-            return eval_call_item(&target, &vals, &cx, self.host)
-                .map(Next::Value);
-        };
-        let body = self.keep(body);
-        let inner = Cx::Made(Rc::new(inner));
-        if let Some(ret) = ret {
-            self.stack.push(Frame::Body(Box::new(ret.clone()), inner.clone()));
+        Ok(Next::Call(target, vals, cx))
+    }
+
+    fn call(
+        &mut self,
+        f: Item,
+        args: Vec<Sequence>,
+        cx: Cx<'a, 'd, 'g>,
+    ) -> Result<Next<'a, 'd, 'g>> {
+        if let Some((body, ret, inner)) = enter_inline(&f, &args, &cx)? {
+            let converts = ret.is_some();
+            let body = self.keep(body);
+            let inner = Cx::Made(Rc::new(inner));
+            if converts {
+                self.stack.push(Frame::Returns(f, inner.clone()));
+            }
+            return Ok(Next::Eval(body, inner));
         }
-        Ok(Next::Eval(body, inner))
+        Ok(match call_item(&f, args, &cx, self.host)? {
+            Called::Value(value) => Next::Value(value),
+            Called::Named(outcome, ctx) => Next::Begin(outcome, Cx::Made(ctx)),
+            Called::Coerced(target, args) => {
+                self.stack.push(Frame::Returns(f, cx.clone()));
+                Next::Call(target, args, cx)
+            }
+            Called::Again(target, args) => Next::Call(target, args, cx),
+        })
+    }
+
+    fn begin(
+        &mut self,
+        outcome: Outcome<'d, 'g>,
+        cx: Cx<'a, 'd, 'g>,
+    ) -> Result<Next<'a, 'd, 'g>> {
+        Ok(match outcome {
+            Outcome::Need(Need::Done(value)) => Next::Value(value),
+            Outcome::Need(Need::Call(f, args)) => Next::Call(f, args, cx),
+            Outcome::Need(Need::Task(task)) => self.task(task, None, cx)?,
+            Outcome::Body(f, ctx) => {
+                let Some(body) = &f.body else {
+                    return Ok(Next::Value(Sequence::empty()));
+                };
+                let body = self.keep(body);
+                self.stack.push(Frame::Library(f, cx));
+                Next::Eval(body, Cx::Made(ctx))
+            }
+        })
+    }
+
+    fn task(
+        &mut self,
+        mut task: Task,
+        mut value: Option<Sequence>,
+        cx: Cx<'a, 'd, 'g>,
+    ) -> Result<Next<'a, 'd, 'g>> {
+        loop {
+            match task(value.take(), &cx)? {
+                Need::Done(value) => return Ok(Next::Value(value)),
+                Need::Task(next) => task = next,
+                Need::Call(f, args) => {
+                    self.stack.push(Frame::Task(task, cx.clone()));
+                    return Ok(Next::Call(f, args, cx));
+                }
+            }
+        }
     }
 
     /// The same body, for as long as the loop runs.
     fn keep(&mut self, body: &Arc<Expr>) -> &'a Expr {
-        if let Some(known) = self.known.get(&Arc::as_ptr(body)) {
+        let key = Arc::as_ptr(body);
+        if let Some((_, last)) = self.last.filter(|(k, _)| *k == key) {
+            return last;
+        }
+        if let Some(known) = self.known.get(&key) {
+            self.last = Some((key, known));
             return known;
         }
         let kept = self
@@ -573,7 +686,8 @@ impl<'a, 'd, 'g> Run<'a, 'd, 'g> {
             .0
             .get_or_init(|| Box::new((body.clone(), Bodies::default())));
         self.free = &kept.1;
-        self.known.insert(Arc::as_ptr(body), &kept.0);
+        self.known.insert(key, &kept.0);
+        self.last = Some((key, &kept.0));
         &kept.0
     }
 }

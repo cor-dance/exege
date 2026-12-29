@@ -75,12 +75,6 @@ impl<'g> Call<'_, '_, 'g> {
         eval_call_item(f, args, self.ctx, self.host)
     }
 
-    /// Calls a predicate in argument `i`. No value counts as false.
-    fn test(&self, i: usize, args: &[Sequence]) -> Result<bool> {
-        let result = self.apply(i, args)?;
-        predicate_value(&result, self.ctx)
-    }
-
     /// Runs the engine's own code for a function.
     pub(super) fn engine(&self, name: &str, n: usize) -> Result<Sequence> {
         let (uri, local) = match name.split_once(':') {
@@ -333,39 +327,6 @@ fn functions(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
             )))
         }
 
-        "for-each" => {
-            let mut out = Sequence::empty();
-            for (i, it) in vals[0].iter().enumerate() {
-                let args = [Sequence::one(it.clone()), number(i + 1)];
-                out = out.concat(c.apply(1, &args)?);
-            }
-            Ok(out)
-        }
-        "filter" | "take-while" => {
-            let mut out = Sequence::empty();
-            for (i, it) in vals[0].iter().enumerate() {
-                let args = [Sequence::one(it.clone()), number(i + 1)];
-                if c.test(1, &args)? {
-                    out.push(it.clone());
-                } else if name == "take-while" {
-                    break;
-                }
-            }
-            Ok(out)
-        }
-        "for-each-pair" => {
-            let mut out = Sequence::empty();
-            let pairs = vals[0].iter().zip(vals[1].iter());
-            for (i, (x, y)) in pairs.enumerate() {
-                let args = [
-                    Sequence::one(x.clone()),
-                    Sequence::one(y.clone()),
-                    number(i + 1),
-                ];
-                out = out.concat(c.apply(2, &args)?);
-            }
-            Ok(out)
-        }
         "remove" => {
             let drop = positions(&vals[1]);
             Ok(vals[0]
@@ -454,131 +415,6 @@ fn functions(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
             }))
         }
         "min" | "max" => extremum(name, c),
-        "highest" | "lowest" => {
-            let col = c.collation(1)?;
-            let mut keyed = Vec::new();
-            for it in vals[0].iter() {
-                let mut key = Vec::new();
-                for k in c.apply(2, &[Sequence::one(it.clone())])?.iter() {
-                    if let Item::Atomic(a) = k {
-                        key.push(match a {
-                            Atomic::UntypedAtomic(_) => {
-                                Atomic::double(a.to_f64()?)
-                            }
-                            a => a.clone(),
-                        });
-                    }
-                }
-                keyed.push((key, it));
-            }
-            let mut out: Vec<(&Vec<Atomic>, &Item)> = Vec::new();
-            for (key, it) in &keyed {
-                let order = match out.first() {
-                    None => Ordering::Equal,
-                    Some((best, _)) => key_order(key, best, &col)?,
-                };
-                match order {
-                    Ordering::Equal => out.push((key, it)),
-                    o if (o == Ordering::Greater) == (name == "highest") => {
-                        out = vec![(key, it)];
-                    }
-                    _ => {}
-                }
-            }
-            Ok(out.into_iter().map(|(_, it)| it.clone()).collect())
-        }
-        "sort" | "sort-by" => {
-            let keys = if name == "sort" {
-                vec![SortKey {
-                    collation: c.collation(1)?,
-                    key: vals[2].first().cloned(),
-                    descending: false,
-                }]
-            } else {
-                sort_keys_of(c, 1)?
-            };
-            let items: Vec<Sequence> =
-                vals[0].iter().cloned().map(Sequence::one).collect();
-            Ok(sort(items, &keys, c)?
-                .into_iter()
-                .flat_map(Sequence::into_iter)
-                .collect())
-        }
-        "sort-with" => {
-            let items = vals[0].iter().cloned().map(Sequence::one).collect();
-            Ok(sort_with(items, &vals[1], c)?
-                .into_iter()
-                .flat_map(Sequence::into_iter)
-                .collect())
-        }
-        "partition" => {
-            let mut out: Vec<Sequence> = Vec::new();
-            let mut now = Sequence::empty();
-            for (i, it) in vals[0].iter().enumerate() {
-                let one = Sequence::one(it.clone());
-                if i > 0 && c.test(1, &[now.clone(), one, number(i + 1)])? {
-                    out.push(core::mem::take(&mut now));
-                }
-                now.push(it.clone());
-            }
-            if !now.is_empty() {
-                out.push(now);
-            }
-            let each =
-                |m: Sequence| m.into_iter().map(Sequence::one).collect();
-            Ok(out.into_iter().flat_map(|m| array(each(m))).collect())
-        }
-        "scan" => {
-            let mut now = vals[1].clone();
-            let mut out = Vec::new();
-            for (i, it) in vals[0].iter().enumerate() {
-                let it = Sequence::one(it.clone());
-                now = c.apply(2, &[now, it, number(i + 1)])?;
-                out.push(now.clone());
-            }
-            let mut all = vec![vals[1].clone()];
-            all.extend(out);
-            Ok(all.into_iter().flat_map(|m| array(vec![m])).collect())
-        }
-        "while-do" | "do-until" => {
-            let mut now = vals[0].clone();
-            let mut i = 1;
-            loop {
-                if name == "while-do" {
-                    if !c.test(1, &[now.clone(), number(i)])? {
-                        return Ok(now);
-                    }
-                    now = c.apply(2, &[now, number(i)])?;
-                } else {
-                    now = c.apply(1, &[now, number(i)])?;
-                    if c.test(2, &[now.clone(), number(i)])? {
-                        return Ok(now);
-                    }
-                }
-                i += 1;
-            }
-        }
-        "transitive-closure" => {
-            let mut found: Vec<Item> = Vec::new();
-            let mut next: Vec<Item> = vals[0].iter().cloned().collect();
-            while !next.is_empty() {
-                let mut fresh = Vec::new();
-                for node in next {
-                    for it in c.apply(1, &[Sequence::one(node)])?.iter() {
-                        let known = found.iter().any(|f| {
-                            jnode::compare(f, it, c.ctx)
-                                .is_ok_and(Ordering::is_eq)
-                        });
-                        if !known {
-                            found.push(it.clone());
-                            fresh.push(it.clone());
-                        }
-                    }
-                }
-                next = fresh;
-            }
-            Ok(jnode::sort(found, c.ctx))
-        }
         "partial-apply" => {
             let target = single_item(&vals[0])?;
             let arity = item_function_arity(target)?;
@@ -627,21 +463,6 @@ fn functions(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
                 ));
             }
             c.expression(&format!("fn($x, $y) {{ $x {op} $y }}"), &[])
-        }
-        "generate" => {
-            let mut now = vals[0].clone();
-            let mut out = Sequence::empty();
-            while !now.is_empty() {
-                now.iter().for_each(|i| out.push(i.clone()));
-                now = c.apply(1, &[now, number(out.len())])?;
-                if out.len() > c.ctx.max_sequence_len {
-                    return Err(Error::new(
-                        ErrorCode::LimitExceeded,
-                        "the sequence is too long",
-                    ));
-                }
-            }
-            Ok(out)
         }
         "jtree" => {
             Ok(Sequence::one(Item::JNode(JNode::root(vals[0].clone()))))
@@ -887,13 +708,16 @@ fn extremum(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
 }
 
 pub(super) struct SortKey {
-    collation: collation::Collation,
-    key: Option<Item>,
-    descending: bool,
+    pub(super) collation: collation::Collation,
+    pub(super) key: Option<Item>,
+    pub(super) descending: bool,
 }
 
 /// The sort keys in argument `i`, which are `fn:sort-key-record`s.
-fn sort_keys_of(c: &Call<'_, '_, '_>, i: usize) -> Result<Vec<SortKey>> {
+pub(super) fn sort_keys_of(
+    c: &Call<'_, '_, '_>,
+    i: usize,
+) -> Result<Vec<SortKey>> {
     let field = |m: &XdmMap, name: &str| {
         m.get(&Atomic::string(name)).and_then(Sequence::first).cloned()
     };
@@ -924,38 +748,25 @@ fn sort_keys_of(c: &Call<'_, '_, '_>, i: usize) -> Result<Vec<SortKey>> {
     Ok(keys)
 }
 
-fn sort(
+/// Sorts items. `values` has a value for each item and key.
+pub(super) fn sort(
     items: Vec<Sequence>,
     keys: &[SortKey],
-    c: &Call<'_, '_, '_>,
+    values: Vec<Sequence>,
+    ctx: &DynamicContext<'_, '_>,
 ) -> Result<Vec<Sequence>> {
-    let value = |k: &SortKey, it: &Sequence| match &k.key {
-        Some(f) => eval_call_item(f, core::slice::from_ref(it), c.ctx, c.host),
-        None => Ok(it.clone()),
-    };
-    let atoms =
-        |v: &Sequence| c.ctx.docs.atomize_sequence(v, c.ctx.atomization);
-    let mut keyed = Vec::with_capacity(items.len());
-    if let [k] = keys {
-        let mut values = Vec::with_capacity(items.len());
-        for it in &items {
-            values.push(value(k, it)?);
-        }
-        let items = match sort_plain(&values, items, k) {
+    let items = match keys {
+        [k] => match sort_plain(&values, items, k) {
             Ok(sorted) => return Ok(sorted),
             Err(items) => items,
-        };
-        for (v, it) in values.iter().zip(items) {
-            keyed.push((vec![atoms(v)?], it));
-        }
-    } else {
-        for it in items {
-            let mut values = Vec::with_capacity(keys.len());
-            for k in keys {
-                values.push(atoms(&value(k, &it)?)?);
-            }
-            keyed.push((values, it));
-        }
+        },
+        _ => items,
+    };
+    let mut keyed = Vec::with_capacity(items.len());
+    for (values, it) in values.chunks(keys.len()).zip(items) {
+        let atoms = |v| ctx.docs.atomize_sequence(v, ctx.atomization);
+        let atoms = values.iter().map(atoms).collect::<Result<Vec<_>>>()?;
+        keyed.push((atoms, it));
     }
     let sorted = merge_sort(keyed, &mut |(a, _), (b, _)| {
         for ((x, y), k) in a.iter().zip(b).zip(keys) {
@@ -968,27 +779,6 @@ fn sort(
         Ok(Ordering::Equal)
     })?;
     Ok(sorted.into_iter().map(|(_, it)| it).collect())
-}
-
-fn sort_with(
-    items: Vec<Sequence>,
-    comparators: &Sequence,
-    c: &Call<'_, '_, '_>,
-) -> Result<Vec<Sequence>> {
-    merge_sort(items, &mut |a, b| {
-        for f in comparators.iter() {
-            let v = eval_call_item(f, &[a.clone(), b.clone()], c.ctx, c.host)?;
-            let order = total_order(
-                &single_atomic(&v, c.ctx)?,
-                &Atomic::integer(0),
-                &collation::Collation::Codepoint,
-            )?;
-            if order != Ordering::Equal {
-                return Ok(order);
-            }
-        }
-        Ok(Ordering::Equal)
-    })
 }
 
 /// Sorts by keys that are all small integers, or all strings compared
@@ -1042,35 +832,83 @@ fn sort_plain(
 }
 
 /// A stable sort whose comparison may fail, or be no total order.
-pub(super) fn merge_sort<T>(
+fn merge_sort<T>(
     items: Vec<T>,
     compare: &mut dyn FnMut(&T, &T) -> Result<Ordering>,
 ) -> Result<Vec<T>> {
-    let n = items.len();
-    let mut from: Vec<usize> = (0..n).collect();
-    let mut to = Vec::with_capacity(n);
-    let mut width = 1;
-    while width < n {
-        to.clear();
-        for run in from.chunks(2 * width) {
-            let (mut a, mut b) = run.split_at(width.min(run.len()));
-            while let ([x, left @ ..], [y, right @ ..]) = (a, b) {
-                if compare(&items[*x], &items[*y])? == Ordering::Greater {
-                    to.push(*y);
-                    b = right;
-                } else {
-                    to.push(*x);
-                    a = left;
-                }
-            }
-            to.extend_from_slice(a);
-            to.extend_from_slice(b);
-        }
-        core::mem::swap(&mut from, &mut to);
-        width *= 2;
+    let mut merge = Merge::new(items);
+    while let Some((a, b)) = merge.pair() {
+        let order = compare(a, b)?;
+        merge.take(order);
     }
-    let mut items: Vec<Option<T>> = items.into_iter().map(Some).collect();
-    Ok(from.into_iter().filter_map(|i| items[i].take()).collect())
+    Ok(merge.finish())
+}
+
+/// A merge sort that stops for each comparison.
+pub(super) struct Merge<T> {
+    items: Vec<T>,
+    /// Places in `items`: sorted runs of `width`, and what the merge of
+    /// their pairs has so far.
+    from: Vec<usize>,
+    to: Vec<usize>,
+    width: usize,
+    /// What is left of the two runs that are merged now.
+    left: core::ops::Range<usize>,
+    right: core::ops::Range<usize>,
+}
+
+impl<T> Merge<T> {
+    pub(super) fn new(items: Vec<T>) -> Self {
+        let n = items.len();
+        Merge {
+            items,
+            from: (0..n).collect(),
+            to: Vec::with_capacity(n),
+            width: 1,
+            left: 0..n.min(1),
+            right: n.min(1)..n.min(2),
+        }
+    }
+
+    /// The next two items to compare, unless all are sorted.
+    pub(super) fn pair(&mut self) -> Option<(&T, &T)> {
+        let n = self.items.len();
+        while self.width < n {
+            if !self.left.is_empty() && !self.right.is_empty() {
+                let a = self.from[self.left.start];
+                let b = self.from[self.right.start];
+                return Some((&self.items[a], &self.items[b]));
+            }
+            self.to.extend_from_slice(&self.from[self.left.clone()]);
+            self.to.extend_from_slice(&self.from[self.right.clone()]);
+            let mut start = self.right.end;
+            if start == n {
+                core::mem::swap(&mut self.from, &mut self.to);
+                self.to.clear();
+                self.width *= 2;
+                start = 0;
+            }
+            let middle = n.min(start + self.width);
+            self.left = start..middle;
+            self.right = middle..n.min(middle + self.width);
+        }
+        None
+    }
+
+    /// Takes the first of the pair, unless it is the greater.
+    pub(super) fn take(&mut self, order: Ordering) {
+        let run = match order {
+            Ordering::Greater => &mut self.right,
+            _ => &mut self.left,
+        };
+        self.to.push(self.from[run.start]);
+        run.start += 1;
+    }
+
+    pub(super) fn finish(self) -> Vec<T> {
+        let mut items: Vec<_> = self.items.into_iter().map(Some).collect();
+        self.from.into_iter().filter_map(|i| items[i].take()).collect()
+    }
 }
 
 fn map(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
@@ -1081,66 +919,28 @@ fn map(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
             let key = single_atomic(&vals[1], c.ctx)?;
             Ok(map.get(&key).unwrap_or(&vals[2]).clone())
         }
-        "for-each" | "filter" => {
-            let mut out = Sequence::empty();
-            let mut kept = XdmMap::new();
-            let map = single_map(&vals[0])?;
-            for (i, (k, v)) in map.entries().iter().enumerate() {
-                let args =
-                    [Sequence::from(k.clone()), v.clone(), number(i + 1)];
-                if name == "for-each" {
-                    out = out.concat(c.apply(1, &args)?);
-                } else if c.test(1, &args)? {
-                    kept.insert(k.clone(), v.clone());
-                }
-            }
-            Ok(if name == "for-each" {
-                out
-            } else {
-                Sequence::one(Item::from(kept))
-            })
-        }
-        "build" => {
-            let mut entries = Vec::new();
-            for (i, it) in vals[0].iter().enumerate() {
-                let args = [Sequence::one(it.clone()), number(i + 1)];
-                let value = c.apply(2, &args)?;
-                for key in c.apply(1, &args)?.iter() {
-                    entries.push((
-                        single_atomic(&Sequence::one(key.clone()), c.ctx)?,
-                        value.clone(),
-                    ));
-                }
-            }
-            combine(entries, 3, "combine", c)
-        }
-        "merge" => {
-            let mut entries = Vec::new();
-            for it in vals[0].iter() {
-                if let Item::Map(m) = it {
-                    entries.extend(m.entries().iter().cloned());
-                }
-            }
-            combine(entries, 1, "use-first", c)
-        }
         _ => c.engine(&format!("map:{name}"), vals.len()),
     }
 }
 
-/// Makes a map, treating duplicate keys as the options in argument `i`
-/// say (F&O 4.0 map:merge).
-fn combine(
-    entries: Vec<(Atomic, Sequence)>,
+/// What a map does with a key that it has.
+pub(super) struct Duplicates {
+    word: String,
+    rule: Option<Item>,
+}
+
+/// What the options in argument `i` say about duplicate keys.
+pub(super) fn duplicates(
     i: usize,
     default: &str,
     c: &Call<'_, '_, '_>,
-) -> Result<Sequence> {
+) -> Result<Duplicates> {
     let opts = c.options(
         i,
         &[("duplicates", "(xs:string | fn(item()*, item()*) as item()*)?")],
     )?;
-    let rule = opts.item("duplicates");
-    let word = match rule {
+    let rule = opts.item("duplicates").cloned();
+    let word = match &rule {
         Some(Item::Atomic(a)) => a.to_xpath_string(),
         Some(_) => "function".into(),
         None => default.into(),
@@ -1159,6 +959,18 @@ fn combine(
             format!("unknown duplicates option '{word}'"),
         ));
     }
+    Ok(Duplicates { word, rule })
+}
+
+/// Makes a map from entries (F&O 4.0 map:merge).
+pub(super) fn combine(
+    entries: Vec<(Atomic, Sequence)>,
+    duplicates: Duplicates,
+) -> Result<tasks::Need> {
+    let Duplicates { word, rule } = duplicates;
+    if let (Some(rule), "function") = (rule, &*word) {
+        return Ok(tasks::Need::Task(tasks::merge(entries, rule)));
+    }
     let mut out = XdmMap::new();
     for (key, value) in entries {
         let value = match (out.get(&key), &*word) {
@@ -1170,15 +982,11 @@ fn combine(
                 ));
             }
             (Some(old), "combine") => old.clone().concat(value),
-            (Some(old), "function") => {
-                let args = [old.clone(), value];
-                eval_call_item(rule.unwrap(), &args, c.ctx, c.host)?
-            }
             _ => continue,
         };
         out.insert(key, value);
     }
-    Ok(Sequence::one(Item::from(out)))
+    Ok(tasks::Need::Done(Sequence::one(Item::from(out))))
 }
 
 fn arrays(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
@@ -1191,40 +999,9 @@ fn arrays(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
                 usize::try_from(at - 1).ok().and_then(|i| members.get(i));
             Ok(found.unwrap_or(&vals[2]).clone())
         }
+        // `Given::array` takes the other calls.
         "build" => {
-            let mut out = Vec::new();
-            for (i, it) in vals[0].iter().enumerate() {
-                let one = Sequence::one(it.clone());
-                out.push(if vals[1].is_empty() {
-                    one
-                } else {
-                    c.apply(1, &[one, number(i + 1)])?
-                });
-            }
-            Ok(array(out))
-        }
-        "for-each" | "filter" | "index-where" => {
-            let mut out = Vec::new();
-            let mut found = Sequence::empty();
-            for (i, m) in c.members(0)?.iter().enumerate() {
-                let args = [m.clone(), number(i + 1)];
-                if name == "for-each" {
-                    out.push(c.apply(1, &args)?);
-                } else if c.test(1, &args)? {
-                    out.push(m.clone());
-                    found.push(Item::from(Atomic::integer(i as i64 + 1)));
-                }
-            }
-            Ok(if name == "index-where" { found } else { array(out) })
-        }
-        "for-each-pair" => {
-            let mut out = Vec::new();
-            let pairs = c.members(0)?.iter().zip(c.members(1)?);
-            for (i, (x, y)) in pairs.enumerate() {
-                let args = [x.clone(), y.clone(), number(i + 1)];
-                out.push(c.apply(2, &args)?);
-            }
-            Ok(array(out))
+            Ok(array(vals[0].iter().cloned().map(Sequence::one).collect()))
         }
         "members" => {
             let root = JNode::root(vals[0].clone());
@@ -1248,21 +1025,6 @@ fn arrays(name: &str, c: &Call<'_, '_, '_>) -> Result<Sequence> {
             let members = c.members(0)?;
             let picked = slice(members.len(), c)?;
             Ok(array(picked.into_iter().map(|i| members[i].clone()).collect()))
-        }
-        "sort" => {
-            let keys = [SortKey {
-                collation: c.collation(1)?,
-                key: vals[2].first().cloned(),
-                descending: false,
-            }];
-            Ok(array(sort(c.members(0)?.to_vec(), &keys, c)?))
-        }
-        "sort-by" => {
-            let keys = sort_keys_of(c, 1)?;
-            Ok(array(sort(c.members(0)?.to_vec(), &keys, c)?))
-        }
-        "sort-with" => {
-            Ok(array(sort_with(c.members(0)?.to_vec(), &vals[1], c)?))
         }
         "remove" => {
             let drop = positions(&vals[1]);

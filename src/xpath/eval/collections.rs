@@ -137,11 +137,10 @@ fn array(members: Vec<Sequence>) -> Sequence {
     Sequence::from(Item::from(XdmArray::from_members(members)))
 }
 
-pub(super) fn array_call<'g>(
+pub(super) fn array_call(
     local: &str,
     vals: &[Sequence],
-    ctx: &DynamicContext<'_, 'g>,
-    host: Option<&dyn HostFunctions<'g>>,
+    ctx: &DynamicContext<'_, '_>,
 ) -> Option<Result<Sequence>> {
     let run = || -> Result<Sequence> {
         match (local, vals) {
@@ -215,20 +214,6 @@ pub(super) fn array_call<'g>(
                         ));
                     };
                     members.extend(a.members().iter().cloned());
-                }
-                Ok(array(members))
-            }
-            ("for-each-pair", [a1, a2, f]) => {
-                let (a1, a2) = (single_array(a1)?, single_array(a2)?);
-                let f = single_item(f)?;
-                let mut members = Vec::new();
-                for (x, y) in a1.members().iter().zip(a2.members()) {
-                    members.push(eval_call_item(
-                        f,
-                        &[x.clone(), y.clone()],
-                        ctx,
-                        host,
-                    )?);
                 }
                 Ok(array(members))
             }

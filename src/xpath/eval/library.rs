@@ -40,6 +40,7 @@ mod regexes;
 pub(crate) mod resources;
 mod strings;
 mod table;
+pub(super) mod tasks;
 mod types;
 mod update;
 mod uris;
@@ -70,7 +71,7 @@ pub(super) struct Row {
 pub(super) struct Function {
     row: &'static Row,
     pub(super) signature: Signature,
-    body: Option<Expr>,
+    pub(super) body: Option<Arc<Expr>>,
 }
 
 impl Function {
@@ -210,7 +211,7 @@ pub(super) fn find(
     }
     signature.ret = sc.expand_sequence_type(&signature.ret)?;
     let body = match row.how {
-        How::Body(text) => Some(parse(text)?),
+        How::Body(text) => Some(Arc::new(parse(text)?)),
         _ => None,
     };
     let f = Rc::new(Function { row, signature, body });
@@ -343,12 +344,12 @@ pub(super) fn default(
 
 /// Runs a built-in function of XPath 4.0. `None` leaves the call to
 /// the engine, with coerced arguments in `vals`.
-pub(super) fn call<'g>(
+pub(super) fn call<'d, 'g>(
     f: &Rc<Function>,
     vals: &mut Vec<Sequence>,
-    ctx: &DynamicContext<'_, 'g>,
+    ctx: &DynamicContext<'d, 'g>,
     host: Option<&dyn HostFunctions<'g>>,
-) -> Option<Result<Sequence>> {
+) -> Option<Result<Outcome<'d, 'g>>> {
     // Without a default, a position out of bounds is an error.
     if f.row.prefix == "array" && f.row.name == "get" && vals.len() == 2 {
         for (i, v) in vals.iter_mut().enumerate() {
@@ -423,7 +424,7 @@ pub(super) fn call<'g>(
     if f.row.name == "atomic-type-annotation" {
         let c = native::Call { vals, ctx, host };
         if let Some(res) = types::of_values(&vals[0], &c).transpose() {
-            return Some(res);
+            return Some(res.map(Outcome::from));
         }
     }
     for (i, v) in vals.iter_mut().enumerate() {
@@ -437,31 +438,52 @@ pub(super) fn call<'g>(
         }
     }
     match &f.body {
-        Some(body) => Some(run(f, body, vals, ctx, host)),
+        Some(_) => Some(enter(f, vals, ctx)),
         None if matches!(f.row.how, How::Native) => {
-            let result =
-                native::call(f.row.prefix, f.row.name, vals, ctx, host);
-            Some(result)
+            let c = native::Call { vals, ctx, host };
+            Some(match tasks::start(f.row.prefix, f.row.name, true, &c) {
+                Ok(Some(need)) => Ok(Outcome::Need(need)),
+                Ok(None) => {
+                    native::call(f.row.prefix, f.row.name, vals, ctx, host)
+                        .map(Outcome::from)
+                }
+                Err(e) => Err(e),
+            })
         }
         None => None,
     }
 }
 
-fn run<'g>(
-    f: &Function,
-    body: &Expr,
+/// The context in which a function written in XPath runs.
+fn enter<'d, 'g>(
+    f: &Rc<Function>,
     vals: &[Sequence],
-    ctx: &DynamicContext<'_, 'g>,
-    host: Option<&dyn HostFunctions<'g>>,
-) -> Result<Sequence> {
+    ctx: &DynamicContext<'d, 'g>,
+) -> Result<Outcome<'d, 'g>> {
     let mut inner = ctx.enter_call()?.without_focus();
     inner.static_ctx = scope();
     inner.vars = scope::Vars::default();
     for (p, v) in f.signature.params.iter().zip(vals) {
         inner.bind_var(OwnedName::new("", &p.name), v.clone());
     }
-    let value = eval_expr(body, &inner, host)?;
-    function_conversion(&value, Some(&f.signature.ret), ctx)
+    Ok(Outcome::Body(f.clone(), Rc::new(inner)))
+}
+
+/// As [`call`], for a function that XPath 3.1 has too.
+pub(super) fn engine_task(
+    uri: &str,
+    local: &str,
+    vals: &[Sequence],
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Option<tasks::Need>> {
+    let prefix = match uri {
+        FN_NS => "fn",
+        MAP_NS => "map",
+        ARRAY_NS => "array",
+        _ => return Ok(None),
+    };
+    let c = native::Call { vals, ctx, host: None };
+    tasks::start(prefix, local, false, &c)
 }
 
 fn any() -> SequenceType {
