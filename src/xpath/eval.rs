@@ -1268,7 +1268,7 @@ impl StaticContext {
     }
 }
 
-const DEFAULT_MAX_CALL_DEPTH: usize = 256;
+const DEFAULT_MAX_CALL_DEPTH: usize = 64;
 const DEFAULT_MAX_SEQUENCE_LEN: usize = 1_000_000;
 
 struct Capture {
@@ -1832,7 +1832,7 @@ impl<'d, 'g> DynamicContext<'d, 'g> {
     /// ```
     /// use exege::xdm::DocSet;
     /// use exege::xpath::DynamicContext;
-    /// assert_eq!(DynamicContext::new(DocSet::new()).max_call_depth(), 256);
+    /// assert_eq!(DynamicContext::new(DocSet::new()).max_call_depth(), 64);
     /// ```
     pub fn max_call_depth(&self) -> usize {
         self.max_call_depth

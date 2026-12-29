@@ -9,6 +9,12 @@ All notable changes to `exege` are documented in this file.
 - `xpath::parse_nested`, `StaticContext::set_max_nesting` and
   `CompileOptions::with_max_nesting` set how deep expressions may nest.
 
+### Changed
+
+- Calls of functions and templates may nest 64 deep by default. It was
+  256, and 3,000 in the `exege` command. `with_max_call_depth`,
+  `with_max_depth` and `exege --max-depth` raise it.
+
 ### Fixed
 
 - An expression nested too deeply overflowed the stack and aborted the

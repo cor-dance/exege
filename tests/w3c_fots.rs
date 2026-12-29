@@ -41,6 +41,16 @@ const STACK: usize = 4 << 30;
 /// How long one case may take.
 const PATIENCE: Duration = Duration::from_secs(40);
 
+/// Cases that call deeper than the default limit allows.
+const DEEP: &[&str] = &[
+    "Axes089",
+    "default_namespace-007",
+    "fn-random-number-generator-21",
+    "fn-random-number-generator-22",
+    "function-declaration-007",
+    "numberformat122",
+];
+
 /// The language that runs the cases.
 #[derive(Clone, Copy)]
 struct Lang {
@@ -263,11 +273,14 @@ fn run_case(
 
     let mut ctx = DynamicContext::new(docs)
         .with_max_sequence_len(1 << 22)
-        .with_max_call_depth(5200)
         .with_module_resolver(modules.clone())
         .with_text_resolver(Rc::new(Files {
             resources: env.resources.clone(),
         }));
+    let name = doc.attribute(case, "name");
+    if name.is_some_and(|n| DEEP.contains(&&*n)) {
+        ctx = ctx.with_max_call_depth(5200);
+    }
     if env.sandpit.is_some() {
         if let Some(dir) = sandpit {
             ctx = ctx.with_file_dir(dir);

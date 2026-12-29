@@ -66,6 +66,13 @@ relationship to `exi`, and what is still open.
   carry tables of rules where helpful.
 - `rustfmt.toml` enforces 79-column code and 72-column comments.
 - Broken and private rustdoc intra-doc links are denied as errors.
+- Linear only, no recursion. A function never calls itself, directly or
+  through anything it calls: if A calls B, then nothing B calls may lead
+  back to A. Code that walks an expression, a tree or a value uses a
+  loop, with a `Vec` as its stack when it has to come back. Input then
+  can't overflow the thread's stack, which aborts the program. Older
+  code that still recurses is to be converted. Until then `MAX_NESTING`
+  limits nested input, but not long chains such as `1+1+1`.
 
 ## Layout
 

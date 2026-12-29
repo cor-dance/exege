@@ -55,6 +55,15 @@ fn elements<'a>(
     })
 }
 
+/// Cases that call deeper than the default limit allows.
+const DEEP: &[&str] = &[
+    "call-template-1001",
+    "call-template-ext-1001",
+    "function-0701",
+    "function-1031",
+    "higher-order-functions-068",
+];
+
 fn child(d: &Document<'_>, p: NodeId, name: &str) -> Option<NodeId> {
     elements(d, p).find(|&n| d.node_name(n) == name)
 }
@@ -714,11 +723,14 @@ impl<'g> Set<'_, 'g> {
         let mut base_output = file_url(&self.dir.join("result.xml"));
         let mut opts = TransformOptions::new()
             .with_assertions(true)
-            .with_max_depth(700)
             .with_max_output_nodes(400_000)
             .with_max_sequence_len(400_000)
             .with_message_listener(messages.clone())
             .with_text_resolver(texts.clone());
+        let name = d.attribute(case, "name");
+        if name.is_some_and(|n| DEEP.contains(&&*n)) {
+            opts = opts.with_max_depth(700);
+        }
         let mut compile_params = Vec::new();
         for &n in &setup {
             let role = d.attribute(n, "role").unwrap_or_default();

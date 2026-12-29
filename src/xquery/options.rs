@@ -20,7 +20,7 @@ use crate::xpath::DynamicContext;
 #[cfg(doc)]
 use crate::xquery::Query;
 
-const DEFAULT_MAX_DEPTH: usize = 256;
+const DEFAULT_MAX_DEPTH: usize = 64;
 const DEFAULT_MAX_SEQUENCE_LEN: usize = 1_000_000;
 
 /// Runtime options for [`Query::evaluate_with`] and
@@ -62,7 +62,7 @@ impl QueryOptions {
     ///
     /// ```
     /// use exege::xquery::QueryOptions;
-    /// assert_eq!(QueryOptions::new().max_depth(), 256);
+    /// assert_eq!(QueryOptions::new().max_depth(), 64);
     /// ```
     pub fn new() -> Self {
         QueryOptions::default()
@@ -144,7 +144,7 @@ impl QueryOptions {
     ///
     /// ```
     /// use exege::xquery::QueryOptions;
-    /// assert_eq!(QueryOptions::new().max_depth(), 256);
+    /// assert_eq!(QueryOptions::new().max_depth(), 64);
     /// ```
     pub fn max_depth(&self) -> usize {
         self.max_depth

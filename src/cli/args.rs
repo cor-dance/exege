@@ -46,7 +46,7 @@ impl Args {
             template: None,
             mode: None,
             assert: false,
-            max_depth: 3000,
+            max_depth: 64,
             time: false,
         };
         let mut it = args.iter();

@@ -57,7 +57,7 @@ options:
                            converts to the type it is declared with
   -x, --expr-param NAME=XPATH
                            set it to the value of an XPath expression
-      --max-depth N        how deeply calls may nest (default 3000)
+      --max-depth N        how deeply calls may nest (default 64)
       --time               say how long each step took
 
 xpath options:

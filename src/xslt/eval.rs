@@ -53,7 +53,7 @@ use crate::{Error, ErrorCode, Result};
 
 const FN_NS: &str = "http://www.w3.org/2005/xpath-functions";
 const ERR_NS: &str = "http://www.w3.org/2005/xqt-errors";
-const DEFAULT_MAX_DEPTH: usize = 256;
+const DEFAULT_MAX_DEPTH: usize = 64;
 
 /// The namespace of `exsl:node-set`. XSLT 1.0 stylesheets use it to
 /// select within a temporary tree, which later versions allow without.
@@ -573,7 +573,7 @@ impl TransformOptions {
     ///
     /// ```
     /// use exege::xslt::TransformOptions;
-    /// assert_eq!(TransformOptions::new().max_depth(), 256);
+    /// assert_eq!(TransformOptions::new().max_depth(), 64);
     /// ```
     pub fn max_depth(&self) -> usize {
         self.max_depth

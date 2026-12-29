@@ -280,14 +280,12 @@ fn entity_files_beside_a_document_are_read() {
 
 #[test]
 fn endless_recursion_is_an_error() {
-    // Frames are several times larger without optimization, so these
-    // do not go to the default depth.
     let d = Dir::new("depth");
     d.put(
         "a.xq",
         "declare function local:f($n) { 1 + local:f($n + 1) }; local:f(0)",
     );
-    let e = d.err(&["xquery", "--max-depth", "1000", "a.xq"]);
+    let e = d.err(&["xquery", "a.xq"]);
     assert!(e.contains("depth"), "{e}");
     d.put(
         "a.xsl",
@@ -297,7 +295,7 @@ fn endless_recursion_is_an_error() {
              </xsl:for-each></a></xsl:template>",
         ),
     );
-    let e = d.err(&["xslt", "--max-depth", "1000", "a.xsl"]);
+    let e = d.err(&["xslt", "a.xsl"]);
     assert!(e.contains("depth"), "{e}");
 }
 
@@ -305,7 +303,7 @@ fn endless_recursion_is_an_error() {
 fn deep_recursion_works() {
     let d = Dir::new("deep");
     d.put("a.xq", "declare function local:f($n) { if ($n = 0) then 0 else 1 + local:f($n - 1) }; local:f(2500)");
-    assert_eq!(d.ok(&["xquery", "a.xq"]), "2500\n");
+    assert_eq!(d.ok(&["xquery", "--max-depth", "3000", "a.xq"]), "2500\n");
 }
 
 #[test]
