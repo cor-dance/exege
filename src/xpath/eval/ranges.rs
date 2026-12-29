@@ -33,7 +33,7 @@ fn item(n: i128) -> Result<Sequence> {
 /// The range that a call selects from the range in its first argument.
 pub(super) fn select<'g>(
     local: &str,
-    args: &[Expr],
+    args: &[&Expr],
     ctx: &DynamicContext<'_, 'g>,
     host: Option<&dyn HostFunctions<'g>>,
 ) -> Result<Option<Range>> {
@@ -217,7 +217,7 @@ fn ending(f: &Item, acc: usize) -> Option<(Item, bool)> {
     let test = Callable::Inline {
         params: params.clone(),
         ret: None,
-        body: Rc::new((**cond).clone()),
+        body: Arc::new((**cond).clone()),
         closure_vars: closure_vars.clone(),
         static_ctx: static_ctx.clone(),
         sandboxed: *sandboxed,

@@ -2812,3 +2812,23 @@ fn a_static_context_carries_the_nesting_limit() {
         assert!(sc.compile(&deep).is_ok());
     });
 }
+
+#[test]
+fn a_long_chain_does_not_use_the_stack() {
+    let ctx = DynamicContext::new(DocSet::new());
+    for (first, link, last) in [
+        ("1", " + 1", "2001"),
+        ("1", " ! 1", "1"),
+        ("1", " => abs()", "1"),
+        ("()", " otherwise ()", ""),
+        ("true()", " and true()", "true"),
+        ("1", " ! fn($x) { $x }(.)", "1"),
+        ("1", " -> (. + 1)", "2001"),
+    ] {
+        let source = format!("{first}{}", link.repeat(2000));
+        let value = parse(&source).unwrap().evaluate(&ctx).unwrap();
+        let text = value.first().and_then(|i| i.as_atomic());
+        let text = text.map(|a| a.to_xpath_string()).unwrap_or_default();
+        assert_eq!(text, last, "{link}");
+    }
+}

@@ -751,6 +751,86 @@ pub enum Expr {
 }
 
 impl Expr {
+    /// Gives the expressions directly inside this one to `visit`, in
+    /// the order they are written. What only XQuery has is left out.
+    pub(crate) fn each_part<'a>(&'a self, visit: &mut dyn FnMut(&'a Expr)) {
+        match self {
+            Expr::Literal(_)
+            | Expr::ContextItem
+            | Expr::Root
+            | Expr::VarRef(_)
+            | Expr::QName(_)
+            | Expr::NamedFunctionRef { .. } => {}
+            #[cfg(feature = "xquery")]
+            Expr::XQuery(_) => {}
+            Expr::Step(step) => step.predicates.iter().for_each(visit),
+            Expr::FunctionCall { args, .. }
+            | Expr::Sequence(args)
+            | Expr::ArrayConstructor { items: args, .. } => {
+                args.iter().for_each(visit)
+            }
+            Expr::Binary { left, right, .. }
+            | Expr::Path { base: left, step: right }
+            | Expr::ForEach { input: left, body: right, .. } => {
+                visit(left);
+                visit(right);
+            }
+            Expr::Filter { base, predicates: args }
+            | Expr::Arrow { base, args, .. } => {
+                visit(base);
+                args.iter().for_each(visit);
+            }
+            Expr::MapConstructor(entries) => {
+                for (key, value) in entries {
+                    visit(key);
+                    value.iter().for_each(&mut *visit);
+                }
+            }
+            Expr::Lookup { base, key } => {
+                visit(base);
+                if let LookupKey::Expr(e) = key {
+                    visit(e);
+                }
+            }
+            Expr::UnaryLookup(key) => {
+                if let LookupKey::Expr(e) = key {
+                    visit(e);
+                }
+            }
+            Expr::Unary { expr, .. }
+            | Expr::Convert { expr, .. }
+            | Expr::InstanceOf { expr, .. }
+            | Expr::TreatAs { expr, .. }
+            | Expr::CastableAs { expr, .. }
+            | Expr::CastAs { expr, .. } => visit(expr),
+            Expr::If { cond, then_branch, else_branch } => {
+                visit(cond);
+                visit(then_branch);
+                visit(else_branch);
+            }
+            Expr::Let { bindings, body }
+            | Expr::For { bindings, body }
+            | Expr::Quantified { bindings, satisfies: body, .. } => {
+                bindings.iter().for_each(|(_, e)| visit(e));
+                visit(body);
+            }
+            Expr::InlineFunction { body, .. } => visit(body),
+            Expr::DynamicCall { callee, args } => {
+                visit(callee);
+                args.iter().flatten().for_each(visit);
+            }
+            Expr::Argument { .. }
+            | Expr::Pipeline { .. }
+            | Expr::ButWith { .. }
+            | Expr::MethodCall { .. }
+            | Expr::DynamicStep { .. }
+            | Expr::Construct { .. }
+            | Expr::Namespaces { .. } => {
+                self.parts().into_iter().for_each(visit)
+            }
+        }
+    }
+
     /// The parts of the expressions that only XPath 4.0 has: calls with
     /// keywords, pipelines, records, constructors and dynamic steps.
     /// The walkers handle all of these alike.

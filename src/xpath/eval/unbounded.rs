@@ -8,19 +8,20 @@ pub(super) fn starts(e: &Expr, ctx: &DynamicContext<'_, '_>) -> bool {
     if ctx.static_ctx.xpath31 {
         return false;
     }
-    match e {
-        Expr::FunctionCall { name, args } if args.len() == 2 => {
-            name.local() == "generate" && is_generate(name, ctx)
+    let mut e = e;
+    loop {
+        e = match e {
+            Expr::FunctionCall { name, args } if args.len() == 2 => {
+                return name.local() == "generate" && is_generate(name, ctx);
+            }
+            Expr::Arrow { name, args, .. } if args.len() == 1 => {
+                return name.local() == "generate" && is_generate(name, ctx);
+            }
+            Expr::Lookup { base, .. } => base,
+            Expr::Sequence(items) if items.len() == 1 => &items[0],
+            Expr::Binary { op: BinaryOp::SimpleMap, left, .. } => left,
+            _ => return false,
         }
-        Expr::Arrow { name, args, .. } if args.len() == 1 => {
-            name.local() == "generate" && is_generate(name, ctx)
-        }
-        Expr::Lookup { base, .. } => starts(base, ctx),
-        Expr::Sequence(items) => items.len() == 1 && starts(&items[0], ctx),
-        Expr::Binary { op: BinaryOp::SimpleMap, left, .. } => {
-            starts(left, ctx)
-        }
-        _ => false,
     }
 }
 

@@ -21,6 +21,8 @@ All notable changes to `exege` are documented in this file.
   program. More than 100 levels are now a `LimitExceeded` error, in
   XPath, XQuery and XSLT. The `exege` command allows 2,000.
 - Parsing a nested expression takes about half as much stack.
+- A long chain such as `1+1+1…`, `a/b/c…` or `f() => g() => …`
+  overflowed the stack when it was evaluated. A loop evaluates it now.
 
 ## 0.6.0 — 2026-12-27
 
