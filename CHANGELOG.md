@@ -2,7 +2,7 @@
 
 All notable changes to `exege` are documented in this file.
 
-## Unreleased
+## 0.7.0 — 2026-12-29
 
 ### Added
 
@@ -28,6 +28,12 @@ All notable changes to `exege` are documented in this file.
   predicates in XPath. Recursion through them takes no stack.
 - XQuery evaluates its functions, FLWOR expressions, `switch`,
   `typeswitch`, `try` and node constructors on that loop as well.
+
+### Known problems
+
+- XSLT does not use the loop yet. Templates and functions that call
+  themselves can still overflow a small stack, and so can chains of
+  many hundred operators in XQuery and XSLT.
 
 ## 0.6.0 — 2026-12-27
 
