@@ -218,7 +218,11 @@ fn xslt_error_codes() {
     let strings = pool();
     let src = Document::parse_xml(&strings, br#"<r/>"#).unwrap();
 
-    let bad_root = Document::parse_xml(&strings, br#"<foo/>"#).unwrap();
+    let bad_root = Document::parse_xml(
+        &strings,
+        br#"<k:key xmlns:k="http://www.w3.org/1999/XSL/Transform"/>"#,
+    )
+    .unwrap();
     assert_eq!(
         Stylesheet::compile(&bad_root).unwrap_err().code(),
         ErrorCode::Xtse0150
@@ -2601,4 +2605,49 @@ fn names_do_not_depend_on_prefixes() {
                 use-character-maps='b:m'/>\
                 <xsl:output use-character-maps='n'/>";
     assert_eq!(run_body("4.0", body, "<a/>").unwrap(), "yes");
+}
+
+/// XSLT 4.0 §11.2.2: the default namespace of a computed element.
+#[cfg(feature = "xml")]
+#[test]
+fn computed_elements_use_the_default_namespace() {
+    let body = "<xsl:template match='/'><o xmlns='urn:d'>\
+                <xsl:element name='e'><xsl:attribute name='a'/>\
+                </xsl:element><xsl:variable name='v'>\
+                <xsl:element name='e'><xsl:attribute name='a'/>\
+                </xsl:element></xsl:variable>\
+                <xsl:value-of select=\"$v/*!namespace-uri(), '|', \
+                $v/*/@*!namespace-uri()\"/></o></xsl:template>";
+    assert_eq!(run_body("3.0", body, "<a/>").unwrap(), "urn:d | ");
+}
+
+/// Comments do not split a text value template.
+#[cfg(feature = "xml")]
+#[test]
+fn comments_do_not_split_text_value_templates() {
+    let body = "<xsl:template match='/' expand-text='yes'>\
+                <o>({1 <!-- plus -->+ <?and?>2})</o></xsl:template>";
+    assert_eq!(run_body("3.0", body, "<a/>").unwrap(), "(3)");
+}
+
+/// XSLT 4.0 §3.7: a stylesheet that is one element.
+#[cfg(feature = "xml")]
+#[test]
+fn simplified_stylesheets() {
+    const XSL: &str = "xmlns:xsl='http://www.w3.org/1999/XSL/Transform'";
+    let strings = pool();
+    let src = Document::parse_xml(&strings, b"<a>7</a>").unwrap();
+    let run = |sheet: &str| {
+        let sheet = Document::parse_xml(&strings, sheet.as_bytes()).unwrap();
+        let sheet = Stylesheet::compile(&sheet)?;
+        sheet.transform(&src).map(|out| out.to_xml().unwrap())
+    };
+    assert_eq!(run("<o>{a + 1}</o>").unwrap(), "<o>8</o>");
+    let old = format!("<o xsl:version='3.0' {XSL}>{{a}}</o>");
+    assert!(run(&old).unwrap().contains("{a}"));
+    let instruction =
+        format!("<xsl:element name='o' {XSL}>{{a}}</xsl:element>");
+    assert_eq!(run(&instruction).unwrap(), "<o>7</o>");
+    let declaration = format!("<xsl:key name='o' {XSL}/>");
+    assert_eq!(run(&declaration).unwrap_err().code(), ErrorCode::Xtse0150);
 }

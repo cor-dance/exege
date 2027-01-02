@@ -3152,17 +3152,23 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
             Some(n) => (n.uri().to_string(), n.prefix().map(str::to_string)),
             None => (String::new(), None),
         };
-        if el_prefix.as_deref() == prefix && el_uri != uri {
-            return Err(Error::new(
-                ErrorCode::Xtde0430,
-                "namespace conflicts with the element's own",
-            ));
-        }
         if prefix.is_none() && el_uri.is_empty() {
             return Err(Error::new(
                 ErrorCode::Xtde0440,
                 "default namespace on an element in no namespace",
             ));
+        }
+        if el_prefix.as_deref() == prefix && el_uri != uri {
+            // The namespace node keeps its prefix, and the element gets
+            // another (§5.7.3).
+            let local = self.dst.name(el).map(|n| n.local_name().to_string());
+            let free = (0..)
+                .map(|i| format!("ns{i}"))
+                .find(|p| self.dst.search_ns(el, Some(p)).is_none());
+            if let (Some(local), Some(p)) = (local, free) {
+                let name = OwnedName::new(&el_uri, &local).with_prefix(&p);
+                self.dst.rename(el, name.as_name())?;
+            }
         }
         self.dst.declare_ns(el, prefix, uri).map_err(|_| {
             Error::new(
@@ -4676,6 +4682,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     )?;
                 }
                 Instruction::Element {
+                    default_ns,
                     name,
                     namespace,
                     use_attribute_sets,
@@ -4696,7 +4703,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     let qname = build_dynamic_qname(
                         &raw_name,
                         ns_opt.as_deref(),
-                        false,
+                        Some(default_ns),
                         static_ctx,
                     )?;
                     let el = builder.open_element(qname)?;
@@ -4748,7 +4755,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     let qname = build_dynamic_qname(
                         &raw_name,
                         ns_opt.as_deref(),
-                        true,
+                        None,
                         static_ctx,
                     )?;
                     let sep = match separator {
@@ -4976,7 +4983,16 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     let input = join_seq(&seq, "", &ictx)?;
                     let pat = regex.evaluate_with_host(&ictx, self.host)?;
                     let fl = flags.evaluate_with_host(&ictx, self.host)?;
-                    let re = crate::xpath::regex::Regex::compile(&pat, &fl)?;
+                    let re = crate::xpath::regex::Regex::compile(&pat, &fl)
+                        .map_err(|e| match e.code() {
+                            ErrorCode::Forx0001 => {
+                                Error::new(ErrorCode::Xtde1145, e.to_string())
+                            }
+                            ErrorCode::Forx0002 => {
+                                Error::new(ErrorCode::Xtde1140, e.to_string())
+                            }
+                            _ => e,
+                        })?;
                     let chars: Vec<char> = input.chars().collect();
                     let mut segments = Vec::new();
                     let mut cursor = 0;
@@ -6743,6 +6759,18 @@ fn accumulator_value<'g>(
             ));
         }
     };
+    let node = ctx.context_item();
+    if matches!(node, Some(Item::Node(Node::Namespace(_))))
+        || ctx
+            .docs()
+            .get(doc)
+            .is_some_and(|v| v.kind(target) == Some(XdmNodeKind::Attribute))
+    {
+        return Err(Error::new(
+            ErrorCode::Xtte3360,
+            "accumulator value of an attribute or a namespace",
+        ));
+    }
     // A copy fn:copy-of or fn:snapshot made has the original's values.
     let (mut doc, mut target) = (doc, target);
     while let Some((to, from)) = host.cache.copies.borrow().get(&doc).cloned()
@@ -7972,12 +8000,16 @@ fn sort_items<'d, 'g>(
     Ok(())
 }
 
+/// The name that `xsl:element` or `xsl:attribute` computes. An element
+/// without a prefix is in the namespace `default`; an attribute has
+/// none.
 fn build_dynamic_qname(
     raw: &str,
     ns_override: Option<&str>,
-    attribute: bool,
+    default: Option<&str>,
     sc: &StaticContext,
 ) -> Result<OwnedName> {
+    let attribute = default.is_none();
     let raw = raw.trim();
     let (prefix, local) =
         crate::xpath::eval::split_qname(raw).ok_or_else(|| {
@@ -8012,7 +8044,7 @@ fn build_dynamic_qname(
                     )
                 })?
                 .into(),
-            None => "".into(),
+            None => default.unwrap_or_default().into(),
         },
     };
     if uri.as_ref() == "http://www.w3.org/2000/xmlns/" {
@@ -8091,7 +8123,10 @@ fn attribute_type(
             return Ok((Some(ty.clone()), schema.map(|_| id)));
         }
         if q.uri() != XS_NS {
-            return Err(Error::new(ErrorCode::Xtte1540, "unknown type"));
+            return Err(Error::new(
+                ErrorCode::Xtte1535,
+                "the type of an attribute is a complex type",
+            ));
         }
         if !matches!(
             q.local_name(),

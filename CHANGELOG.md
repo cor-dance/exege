@@ -22,6 +22,9 @@ All notable changes to `exege` are documented in this file.
 - XSLT: built-in rules pass their parameters on. From version 4.0
   `xsl:next-match` and `xsl:apply-imports` pass those of the current
   rule.
+- XSLT: a simplified stylesheet needs no `xsl:version`, can be an
+  instruction such as `xsl:map`, matches any item, and has
+  `expand-text="yes"` from version 4.0.
 - XSLT: `duplicates` of `xsl:map` and `xsl:record` takes `'use-first'`,
   `'use-last'`, `'use-any'`, `'combine'` and `'reject'`.
 
@@ -33,6 +36,11 @@ All notable changes to `exege` are documented in this file.
 - XSLT: patterns match a node without a parent as the `child-or-top`
   axis says, `//a` needs a document, and a type raises the default
   priority.
+- XSLT: `xsl:element` without `namespace` puts a name without a prefix in
+  the stylesheet's default namespace. It was in no namespace.
+- XSLT: a comment in a text value template no longer splits it.
+- XSLT: these errors have their own codes: XTDE0440, XTDE1140, XTDE1145,
+  XTDE1360, XTSE0670, XTSE1520, XTSE1530, XTTE1535 and XTTE3360.
 - XSLT: `xpath-default-namespace` applies to `use-when` and to the types
   that `type` names. Character maps can be named with any prefix.
 - `document-node(element(a))` needs exactly one element and no text.

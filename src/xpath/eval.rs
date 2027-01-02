@@ -6832,7 +6832,7 @@ fn eval_fn_call<'g>(
             .collect()),
         ("current", []) => {
             let item = ctx.current_item.as_ref().ok_or_else(|| {
-                Error::new(ErrorCode::Xpdy0002, "current() item is absent")
+                Error::new(ErrorCode::Xtde1360, "current() item is absent")
             })?;
             Ok(Sequence::one(item.clone()))
         }

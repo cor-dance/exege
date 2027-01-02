@@ -382,7 +382,8 @@ fn check_attributes(
         }
         if key == "version"
             && local != "output"
-            && value.trim().parse::<f64>().is_err()
+            && (value.trim().parse::<f64>().is_err()
+                || value.contains(|c: char| c.is_ascii_alphabetic()))
         {
             return Err(error(
                 ErrorCode::Xtse0110,
@@ -799,7 +800,9 @@ fn rules(el: NodeId, local: &str, view: &TreeView<'_, '_>) -> Result<()> {
                 }
                 let Some(raw) = doc.attribute(c, "name") else { continue };
                 let name = resolve_attr_qname(&raw, c, view)?;
-                if names.contains(&name.as_name().to_owned()) {
+                let name = name.as_name();
+                let name = exi::OwnedName::new(name.uri(), name.local_name());
+                if names.contains(&name) {
                     return fail(
                         ErrorCode::Xtse0670,
                         "two parameters with one name",

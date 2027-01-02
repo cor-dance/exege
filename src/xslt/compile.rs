@@ -804,9 +804,15 @@ fn output_value(name: &str, raw: &str) -> Result<Option<Box<str>>> {
 
 /// Copies a stylesheet module, so that static evaluation can change it.
 /// `root` selects a simplified or embedded stylesheet element.
+///
+/// A simplified stylesheet gets the `version` and `expand-text` that
+/// the draft gives it (XSLT 4.0 §3.7). Only the `principal` module may
+/// go without a version: another document that `xsl:include` finds is
+/// more likely to be a mistake.
 fn module_copy<'g>(
     doc: &Document<'g>,
     root: Option<NodeId>,
+    principal: bool,
 ) -> Result<Document<'g>> {
     let mut copy = Document::new(doc.strings());
     let view = TreeView::new(doc);
@@ -826,8 +832,32 @@ fn module_copy<'g>(
                 copy.declare_ns(el, ns.prefix(), ns.uri())?;
             }
         }
+        if let Some(xsl) = simplified(el, &TreeView::new(&copy)) {
+            let uri = if xsl { "" } else { XSL_NS };
+            let mut version = copy.attribute(el, (uri, "version"));
+            if version.is_none() && principal {
+                copy.set_attribute(el, (uri, "version"), "4.0")?;
+                version = Some("4.0".into());
+            }
+            let expand = version
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .is_some_and(|v| v > 3.0);
+            if expand && copy.attribute(el, (uri, "expand-text")).is_none() {
+                copy.set_attribute(el, (uri, "expand-text"), "yes")?;
+            }
+        }
     }
     Ok(copy)
+}
+
+/// Whether `el` is the one instruction or literal result element of a
+/// simplified stylesheet, and if so whether it is an instruction.
+fn simplified(el: NodeId, view: &TreeView<'_, '_>) -> Option<bool> {
+    let name = view.node_name(el)?;
+    if name.uri() != XSL_NS {
+        return Some(false);
+    }
+    XSLT_INSTRUCTIONS.contains(&name.local_name()).then_some(true)
 }
 
 fn same_static(a: &crate::xdm::Sequence, b: &crate::xdm::Sequence) -> bool {
@@ -1147,6 +1177,8 @@ pub enum Instruction {
         static_ctx: StaticContext,
     },
     Element {
+        /// The namespace of a name without a prefix (§11.2.2).
+        default_ns: Box<str>,
         name: ValueTemplate,
         namespace: Option<ValueTemplate>,
         use_attribute_sets: Vec<OwnedName>,
@@ -2632,7 +2664,7 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
         {
             return Ok(m.clone());
         }
-        let mut copy = module_copy(doc, None)?;
+        let mut copy = module_copy(doc, None, false)?;
         self.prepare(&mut copy, Some(uri))?;
         let copy = Rc::new(copy);
         self.local.prepared.push((uri.into(), copy.clone()));
@@ -3035,8 +3067,9 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
             self.opts.max_nesting,
         );
         base_state.excluded_uris.push(XSL_NS.into());
-        if root_name.uri() != XSL_NS {
-            if let Some(version) = doc.attribute(root, (XSL_NS, "version")) {
+        if let Some(xsl) = simplified(root, &view) {
+            let uri = if xsl { "" } else { XSL_NS };
+            if let Some(version) = doc.attribute(root, (uri, "version")) {
                 super::syntax::check(root, &view)?;
                 let precedence = forced_precedence.unwrap_or_else(|| {
                     let prec = self.next_precedence;
@@ -3047,19 +3080,16 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                     visibility: None,
                     result_type: None,
                     context_type: None,
-                    match_pattern: Some(Pattern::parse("/")?),
+                    match_pattern: Some(Pattern::parse(".")?),
                     name: None,
                     modes: vec![ModeName::Default],
                     priority: None,
                     precedence,
                     order: self.templates.len(),
                     params: Vec::new(),
-                    body: vec![compile_literal_element(
-                        root,
-                        root_name.to_owned(),
-                        &view,
-                        &base_state,
-                    )?],
+                    body: compile_node(root, &view, &base_state)?
+                        .into_iter()
+                        .collect(),
                     static_ctx: build_static_context(root, &view, &base_state),
                 });
                 return Ok(version.into_boxed_str());
@@ -3811,7 +3841,7 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
         let inner = Local::new(id, vec![uri.clone()], statics);
         let outer = core::mem::replace(&mut self.local, inner);
         let result = (|| {
-            let mut copy = module_copy(found.document, None)?;
+            let mut copy = module_copy(found.document, None, false)?;
             self.prepare(&mut copy, Some(&uri))?;
             self.compile_module(&copy, Some(&uri), None)?;
             self.finish_package()
@@ -5024,9 +5054,11 @@ impl Stylesheet {
     /// Compiles an XSLT stylesheet with default [`CompileOptions`] (no
     /// module resolver; `xsl:include` and `xsl:import` are denied).
     ///
-    /// Returns [`ErrorCode::Xtse0150`] if the root element is not
-    /// `xsl:stylesheet` or `xsl:transform`, and
-    /// [`ErrorCode::Xtse0010`] if `version` is missing.
+    /// The root element can also be an instruction or a literal result
+    /// element: the body of the only template, matching any item
+    /// (XSLT 4.0 §3.7). Returns [`ErrorCode::Xtse0150`] for other XSLT
+    /// elements, and [`ErrorCode::Xtse0010`] if `xsl:stylesheet` has no
+    /// `version`.
     ///
     /// ```
     /// # use exi::dom::Document;
@@ -5034,7 +5066,8 @@ impl Stylesheet {
     /// use exege::ErrorCode;
     /// use exege::xslt::Stylesheet;
     /// # let strings = GlobalStrings::new(GlobalConfig::new())?;
-    /// let bad = Document::parse_xml(&strings, br#"<not-xslt/>"#)?;
+    /// let bad = br#"<key xmlns="http://www.w3.org/1999/XSL/Transform"/>"#;
+    /// let bad = Document::parse_xml(&strings, bad)?;
     /// assert_eq!(Stylesheet::compile(&bad).unwrap_err().code(), ErrorCode::Xtse0150);
     /// # Ok::<(), exi::Error>(())
     /// ```
@@ -5110,7 +5143,7 @@ impl Stylesheet {
             schema_docs: Vec::new(),
             schema_roots: Vec::new(),
         };
-        let mut doc = module_copy(doc, opts.root)?;
+        let mut doc = module_copy(doc, opts.root, true)?;
         compiler.prepare(&mut doc, opts.base_uri.as_deref())?;
         #[cfg(feature = "xml")]
         if !compiler.schema_roots.is_empty() {
@@ -6597,12 +6630,15 @@ fn compile_body(
     let mut children = view.children(parent).into_iter().peekable();
     while let Some(child) = children.next() {
         if view.kind(child) == Some(XdmNodeKind::Text) {
-            // Remove notes before whitespace stripping and TVT parsing.
+            // Remove notes, comments and processing instructions before
+            // whitespace stripping and TVT parsing (§4.4.1).
             let mut text = view.string_value(child);
             while let Some(&next) = children.peek() {
                 if view.kind(next) == Some(XdmNodeKind::Text) {
                     text.push_str(&view.string_value(next));
-                } else if !is_xsl_element(next, view, "note") {
+                } else if view.kind(next) == Some(XdmNodeKind::Element)
+                    && !is_xsl_element(next, view, "note")
+                {
                     break;
                 }
                 children.next();
@@ -7391,7 +7427,10 @@ fn both_select_and_content(e: Error) -> Error {
 
 fn has_duplicate<'a>(names: impl Iterator<Item = &'a OwnedName>) -> bool {
     let names: Vec<_> = names.collect();
-    names.iter().enumerate().any(|(i, n)| names[..i].contains(n))
+    names
+        .iter()
+        .enumerate()
+        .any(|(i, n)| names[..i].iter().any(|m| m.as_name() == n.as_name()))
 }
 
 fn compile_branch(
@@ -7776,6 +7815,12 @@ fn compile_xsl_instr(
             )?;
             let validation = parse_validation_spec(el, true, view, &state)?;
             Instruction::Element {
+                default_ns: view
+                    .namespace_nodes(el)
+                    .iter()
+                    .find(|ns| ns.prefix().is_none())
+                    .map_or("", |ns| ns.uri())
+                    .into(),
                 name: avt(&raw_name, el, view, &state)?,
                 namespace,
                 use_attribute_sets,
@@ -7802,6 +7847,21 @@ fn compile_xsl_instr(
                 Vec::new()
             };
             let validation = parse_validation_spec(el, true, view, &state)?;
+            let complex = validation.type_name.as_ref().is_some_and(|t| {
+                let (uri, local) =
+                    (t.as_name().uri(), t.as_name().local_name());
+                if uri == "http://www.w3.org/2001/XMLSchema" {
+                    return matches!(local, "anyType" | "untyped");
+                }
+                let schema = state.schema.as_deref();
+                schema.is_some_and(|s| s.simple_type_id(uri, local).is_none())
+            });
+            if complex {
+                return Err(Error::new(
+                    ErrorCode::Xtse1530,
+                    "the type of an attribute is a complex type",
+                ));
+            }
             Instruction::Attribute {
                 separator: separator()?,
                 name: avt(&raw_name, el, view, &state)?,
@@ -8981,7 +9041,8 @@ fn parse_validation_spec(
     };
     let type_name = match type_attr {
         Some(raw) => {
-            let name = type_name(&raw, el, view, state)?;
+            let name = type_name(&raw, el, view, state)
+                .map_err(|e| Error::new(ErrorCode::Xtse1520, e.to_string()))?;
             let n = name.as_name();
             let builtin = n.uri() == "http://www.w3.org/2001/XMLSchema"
                 && (crate::xpath::eval::atomic_type_named(n.local_name())
