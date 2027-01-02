@@ -2532,3 +2532,73 @@ fn unparsed_entities_have_identifiers() {
         "http://x.org/p.gif|http://x.org/q|||-//Q R//EN"
     );
 }
+
+/// XSLT 4.0 §6.9 and §6.10: which parameters a rule passes on.
+#[cfg(feature = "xml")]
+#[test]
+fn rules_pass_parameters_on() {
+    let run = |version: &str| {
+        let body = "<xsl:template match='/'><o><xsl:apply-templates>\
+             <xsl:with-param name='p' select='1'/>\
+             <xsl:with-param name='q' select='2'/>\
+             </xsl:apply-templates></o></xsl:template>\
+             <xsl:template match='b' priority='2'><xsl:next-match>\
+             <xsl:with-param name='q' select='3'/></xsl:next-match>\
+             </xsl:template>\
+             <xsl:template match='b'><xsl:param name='p' select='0'/>\
+             <xsl:param name='q' select='0'/>\
+             <xsl:value-of select='$p, $q'/></xsl:template>\
+             <xsl:template match='c'><xsl:param name='p' select='0'/>\
+             <xsl:value-of select='$p'/></xsl:template>";
+        run_body(version, body, "<a><b/><c/></a>").unwrap()
+    };
+    assert_eq!(run("3.0"), "0 31");
+    assert_eq!(run("4.0"), "1 31");
+}
+
+/// `xsl:map/@duplicates` names a rule or gives a function.
+#[cfg(feature = "xml")]
+#[test]
+fn map_duplicates_by_name_or_function() {
+    let run = |duplicates: &str| {
+        let body = format!(
+            "<xsl:template match='/'><xsl:variable name='m'>\
+             <xsl:map {duplicates}><xsl:map-entry key='1' select='5'/>\
+             <xsl:map-entry key='1' select='6'/></xsl:map></xsl:variable>\
+             <o><xsl:value-of select='$m?1'/></o></xsl:template>"
+        );
+        run_body(
+            "4.0",
+            &body.replace("name='m'", "name='m' as='map(*)'"),
+            "<a/>",
+        )
+    };
+    for (rule, expected) in [
+        ("\"'use-first'\"", "5"),
+        ("\"'use-last'\"", "6"),
+        ("\"'combine'\"", "5 6"),
+        ("'op(\"+\")'", "11"),
+    ] {
+        let rule = format!("duplicates={rule}");
+        assert_eq!(run(&rule).unwrap(), expected, "{rule}");
+    }
+    let code = |d| run(d).unwrap_err().code();
+    assert_eq!(code(""), ErrorCode::Xtde3365);
+    assert_eq!(code("duplicates=\"'reject'\""), ErrorCode::Xtde3365);
+    assert_eq!(code("duplicates=\"'other'\""), ErrorCode::Xpty0004);
+}
+
+/// Names of types and character maps are resolved as names, whatever
+/// their prefix.
+#[cfg(feature = "xml")]
+#[test]
+fn names_do_not_depend_on_prefixes() {
+    let body = "<xsl:template match='/' use-when=\"'a' instance of string\" \
+                xpath-default-namespace='http://www.w3.org/2001/XMLSchema'>\
+                <o>yes</o></xsl:template>\
+                <xsl:character-map xmlns:a='urn:m' name='a:m'/>\
+                <xsl:character-map xmlns:b='urn:m' name='n' \
+                use-character-maps='b:m'/>\
+                <xsl:output use-character-maps='n'/>";
+    assert_eq!(run_body("4.0", body, "<a/>").unwrap(), "yes");
+}

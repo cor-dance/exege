@@ -858,7 +858,7 @@ fn prepare_element(
                 .strip_prefix('_')
                 .filter(|_| name.uri().is_empty())
             {
-                let sc = build_static_context(el, &view, state);
+                let sc = use_when_context(el, &view, state);
                 let mut ctx = DynamicContext::new(
                     crate::xdm::DocSet::new().with_strings(doc.strings()),
                 )
@@ -1212,12 +1212,16 @@ pub enum Instruction {
         format: ValueTemplate,
         static_ctx: StaticContext,
     },
+    /// `implicit` passes on the parameters of the current template
+    /// rule too, as from version 4.0 (§6.10).
     ApplyImports {
         with_params: Vec<ParamDecl>,
+        implicit: bool,
         static_ctx: StaticContext,
     },
     NextMatch {
         with_params: Vec<ParamDecl>,
+        implicit: bool,
         static_ctx: StaticContext,
     },
     Try {
@@ -2348,7 +2352,7 @@ fn resolve_character_map(
     let (index, map) = maps
         .iter()
         .enumerate()
-        .filter(|(_, m)| m.name == *name)
+        .filter(|(_, m)| m.name.as_name() == name.as_name())
         .max_by_key(|(_, m)| m.precedence)
         .ok_or_else(|| {
             Error::new(ErrorCode::Xtse1590, "unknown character map")
@@ -7011,6 +7015,32 @@ fn use_when(
     static_eval(&raw, el, view, state)?.effective_boolean_value()
 }
 
+/// The static context of a static expression on `el`. The elements
+/// around it are not compiled yet, so that `state` does not have their
+/// `xpath-default-namespace`.
+fn use_when_context(
+    el: NodeId,
+    view: &TreeView<'_, '_>,
+    state: &CompileState,
+) -> StaticContext {
+    let mut sc = build_static_context(el, view, state);
+    let doc = view.document();
+    let mut next = Some(el);
+    while let Some(el) = next {
+        let xsl = view.node_name(el).is_some_and(|q| q.uri() == XSL_NS);
+        let uri = match xsl {
+            true => doc.attribute(el, "xpath-default-namespace"),
+            false => doc.attribute(el, (XSL_NS, "xpath-default-namespace")),
+        };
+        if let Some(uri) = uri {
+            sc.set_default_element_namespace(&uri);
+            break;
+        }
+        next = view.parent(el);
+    }
+    sc
+}
+
 /// Evaluates `raw` at compile time, as `use-when` and static
 /// parameters are: the element's namespaces, the static parameters so
 /// far, and no context item.
@@ -7020,7 +7050,7 @@ fn static_eval(
     view: &TreeView<'_, '_>,
     state: &CompileState,
 ) -> Result<crate::xdm::Sequence> {
-    let sc = build_static_context(el, view, state);
+    let sc = use_when_context(el, view, state);
     let mut ctx = DynamicContext::new(
         crate::xdm::DocSet::new().with_strings(view.document().strings()),
     )
@@ -8034,11 +8064,21 @@ fn compile_xsl_instr(
         }
         "apply-imports" => {
             let (_, with_params) = compile_sorts_and_params(el, view, &state)?;
-            Instruction::ApplyImports { with_params, static_ctx: sc }
+            Instruction::ApplyImports {
+                with_params,
+                implicit: effective_version(el, view)
+                    .is_some_and(|v| v >= 4.0),
+                static_ctx: sc,
+            }
         }
         "next-match" => {
             let (_, with_params) = compile_sorts_and_params(el, view, &state)?;
-            Instruction::NextMatch { with_params, static_ctx: sc }
+            Instruction::NextMatch {
+                with_params,
+                implicit: effective_version(el, view)
+                    .is_some_and(|v| v >= 4.0),
+                static_ctx: sc,
+            }
         }
         "try" => {
             let mut body = Vec::new();
@@ -8941,7 +8981,7 @@ fn parse_validation_spec(
     };
     let type_name = match type_attr {
         Some(raw) => {
-            let name = resolve_attr_qname(&raw, el, view)?;
+            let name = type_name(&raw, el, view, state)?;
             let n = name.as_name();
             let builtin = n.uri() == "http://www.w3.org/2001/XMLSchema"
                 && (crate::xpath::eval::atomic_type_named(n.local_name())

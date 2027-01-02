@@ -1620,6 +1620,8 @@ struct XsltHost<'s, 'd, 'g> {
 struct Ambient {
     rule: Option<ActiveTemplate>,
     mode: ModeName,
+    /// What the rule was called with.
+    params: Vec<(OwnedName, Sequence)>,
     tunnels: Vec<(OwnedName, Sequence)>,
 }
 
@@ -3548,22 +3550,40 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     builder,
                 )?;
             } else {
-                self.builtin_item(item, mode, tunnel_params, &focus, builder)?;
+                self.builtin_item(
+                    item,
+                    mode,
+                    passed_params,
+                    tunnel_params,
+                    &focus,
+                    builder,
+                )?;
             }
         }
         Ok(())
     }
 
+    /// Applies the built-in rule. It passes its parameters on (XSLT 4.0
+    /// §6.9).
+    #[allow(clippy::too_many_arguments)]
     fn builtin_item(
         &mut self,
         item: &Item,
         mode: &ModeName,
+        params: &[(OwnedName, Sequence)],
         tunnel_params: &[(OwnedName, Sequence)],
         ctx: &DynamicContext<'d, 'g>,
         builder: &mut ResultBuilder<'_, 'g>,
     ) -> Result<()> {
         if let Item::Node(node) = item {
-            return self.run_builtin(node, mode, tunnel_params, ctx, builder);
+            return self.run_builtin(
+                node,
+                mode,
+                params,
+                tunnel_params,
+                ctx,
+                builder,
+            );
         }
         let rule = self.builtin_rule(mode)?;
         if let Item::Atomic(a) = item {
@@ -3608,6 +3628,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
         let ambient = Ambient {
             rule: active,
             mode: mode.clone(),
+            params: passed_params.to_vec(),
             tunnels: tunnel_params.to_vec(),
         };
         let res = host.within(ambient, || {
@@ -3707,10 +3728,12 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
         Ok(rule)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_builtin(
         &mut self,
         node: &Node,
         mode: &ModeName,
+        params: &[(OwnedName, Sequence)],
         tunnel_params: &[(OwnedName, Sequence)],
         ctx: &DynamicContext<'d, 'g>,
         builder: &mut ResultBuilder<'_, 'g>,
@@ -3779,7 +3802,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                 &attrs,
                 None,
                 mode,
-                &[],
+                params,
                 tunnel_params,
                 ctx,
                 builder,
@@ -3791,7 +3814,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
             &children,
             None,
             mode,
-            &[],
+            params,
             tunnel_params,
             ctx,
             builder,
@@ -4042,8 +4065,10 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         builder,
                     )?;
                 }
-                Instruction::ApplyImports { with_params, .. }
-                | Instruction::NextMatch { with_params, .. } => {
+                Instruction::ApplyImports {
+                    with_params, implicit, ..
+                }
+                | Instruction::NextMatch { with_params, implicit, .. } => {
                     let missing = || {
                         Error::new(
                             ErrorCode::Xtde0560,
@@ -4060,8 +4085,12 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         .context_item()
                         .cloned()
                         .ok_or_else(missing)?;
-                    let (params, new_tunnels) =
+                    let (mut params, new_tunnels) =
                         self.eval_params(with_params, &mut local_ctx)?;
+                    if *implicit {
+                        let ambient = self.host.ambient.borrow();
+                        params = merge_params(&ambient.params, &params);
+                    }
                     let eff_tunnels =
                         merge_params(tunnel_params, &new_tunnels);
                     let (rank, prec) =
@@ -4099,6 +4128,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         self.builtin_item(
                             &item,
                             mode,
+                            &params,
                             &eff_tunnels,
                             &local_ctx,
                             builder,
@@ -7454,16 +7484,38 @@ fn evaluate<'d, 'g>(
     convert_declared(result, spec.ty.as_ref(), &ictx, ErrorCode::Xpty0004)
 }
 
-/// Merges the maps of `xsl:map`. A key in two maps raises XTDE3365,
-/// unless `duplicates` gives a function to combine the two values.
+/// Merges the maps of `xsl:map`, or those that JNodes hold. A key in
+/// two maps raises XTDE3365, unless `duplicates` gives a function to
+/// combine the two values, or names a rule of `map:merge`.
 fn merge_maps<'g>(
     seq: &Sequence,
     duplicates: Option<&Expr>,
     ctx: &DynamicContext<'_, 'g>,
     host: &XsltHost<'_, '_, 'g>,
 ) -> Result<XdmMap> {
+    let duplicates =
+        duplicates.map(|f| f.evaluate_with_host(ctx, host)).transpose()?;
+    let rule = match duplicates.as_ref().and_then(Sequence::first) {
+        Some(Item::Atomic(a)) => a.to_xpath_string(),
+        Some(_) => "call".into(),
+        None => "reject".into(),
+    };
+    let name = |n: &str| OwnedName::new("urn:exege:xsl-map", n);
+    let var = |n: &str| {
+        Expr::VarRef(QNameRef::Braced {
+            uri: "urn:exege:xsl-map".into(),
+            local: n.into(),
+        })
+    };
     let mut out = XdmMap::new();
+    let mut items: Vec<&Item> = Vec::new();
     for item in seq.iter() {
+        match item {
+            Item::JNode(n) => items.extend(n.value().iter()),
+            item => items.push(item),
+        }
+    }
+    for item in items {
         let Item::Map(m) = item else {
             return Err(Error::new(
                 ErrorCode::Xtte3375,
@@ -7471,9 +7523,27 @@ fn merge_maps<'g>(
             ));
         };
         for (k, v) in m.entries() {
-            let value = match (out.get(k), duplicates) {
-                (None, _) => v.clone(),
-                (Some(_), None) => {
+            let Some(old) = out.get(k) else {
+                out.insert(k.clone(), v.clone());
+                continue;
+            };
+            let value = match rule.as_str() {
+                "use-first" | "use-any" => continue,
+                "use-last" => v.clone(),
+                "combine" => old.clone().concat(v.clone()),
+                "call" => {
+                    let mut dctx = ctx.clone();
+                    let f = duplicates.clone().unwrap_or_default();
+                    dctx.bind_var(name("f"), f);
+                    dctx.bind_var(name("a"), old.clone());
+                    dctx.bind_var(name("b"), v.clone());
+                    let call = Expr::DynamicCall {
+                        callee: Box::new(var("f")),
+                        args: vec![Some(var("a")), Some(var("b"))],
+                    };
+                    call.evaluate_with_host(&dctx, host)?
+                }
+                "reject" => {
                     return Err(Error::new(
                         ErrorCode::Xtde3365,
                         format!(
@@ -7482,27 +7552,11 @@ fn merge_maps<'g>(
                         ),
                     ));
                 }
-                (Some(old), Some(f)) => {
-                    let var = |n: &str| {
-                        Expr::VarRef(QNameRef::Braced {
-                            uri: "urn:exege:xsl-map".into(),
-                            local: n.into(),
-                        })
-                    };
-                    let mut dctx = ctx.clone();
-                    dctx.bind_var(
-                        OwnedName::new("urn:exege:xsl-map", "a"),
-                        old.clone(),
-                    );
-                    dctx.bind_var(
-                        OwnedName::new("urn:exege:xsl-map", "b"),
-                        v.clone(),
-                    );
-                    let call = Expr::DynamicCall {
-                        callee: Box::new(f.clone()),
-                        args: vec![Some(var("a")), Some(var("b"))],
-                    };
-                    call.evaluate_with_host(&dctx, host)?
+                _ => {
+                    return Err(Error::new(
+                        ErrorCode::Xpty0004,
+                        format!("unknown rule for duplicates {rule:?}"),
+                    ));
                 }
             };
             out.insert(k.clone(), value);

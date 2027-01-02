@@ -19,6 +19,11 @@ All notable changes to `exege` are documented in this file.
 - XSLT: `xsl:array-member` returns a JNode. `xsl:array` takes the values
   of JNodes as its members.
 - XSLT: an error in a pattern means that the pattern does not match.
+- XSLT: built-in rules pass their parameters on. From version 4.0
+  `xsl:next-match` and `xsl:apply-imports` pass those of the current
+  rule.
+- XSLT: `duplicates` of `xsl:map` and `xsl:record` takes `'use-first'`,
+  `'use-last'`, `'use-any'`, `'combine'` and `'reject'`.
 
 ### Fixed
 
@@ -28,6 +33,8 @@ All notable changes to `exege` are documented in this file.
 - XSLT: patterns match a node without a parent as the `child-or-top`
   axis says, `//a` needs a document, and a type raises the default
   priority.
+- XSLT: `xpath-default-namespace` applies to `use-when` and to the types
+  that `type` names. Character maps can be named with any prefix.
 - `document-node(element(a))` needs exactly one element and no text.
 
 ## 0.7.1 - 2026-12-29

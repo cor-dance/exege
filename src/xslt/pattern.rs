@@ -263,8 +263,11 @@ fn type_priority(ty: &ItemType) -> f64 {
             SequenceType::Items { item, .. } => type_priority(item),
             SequenceType::Empty => 0.5,
         },
-        ItemType::AnyMap | ItemType::AnyArray | ItemType::AnyFunction => -0.5,
-        ItemType::Record { extensible: true, .. } => -0.25,
+        ItemType::AnyFunction => -0.5,
+        ItemType::AnyMap
+        | ItemType::AnyArray
+        | ItemType::Record { extensible: true, .. } => -0.25,
+        ItemType::Enum(_) => 0.25,
         _ => 0.0,
     }
 }
