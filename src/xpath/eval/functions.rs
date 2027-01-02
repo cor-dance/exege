@@ -32,7 +32,9 @@ pub(super) fn named(
                             | "idref"
                             | "element-with-id"
                             | "accumulator-before"
-                            | "accumulator-after",
+                            | "accumulator-after"
+                            | "unparsed-entity-uri"
+                            | "unparsed-entity-public-id",
                         1
                     ) | (
                         "position"

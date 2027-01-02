@@ -2347,3 +2347,188 @@ fn nesting_has_a_limit() {
     let thread = std::thread::Builder::new().stack_size(256 << 20);
     thread.spawn(test).unwrap().join().unwrap();
 }
+
+/// Runs a stylesheet of `body` on `input`, and returns the text of the
+/// result.
+#[cfg(feature = "xml")]
+fn run_body(version: &str, body: &str, input: &str) -> exege::Result<String> {
+    let strings = pool();
+    let sheet = format!(
+        "<xsl:stylesheet version='{version}' \
+         xmlns:xs='http://www.w3.org/2001/XMLSchema' \
+         xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>{body}\
+         </xsl:stylesheet>"
+    );
+    let sheet = Document::parse_xml(&strings, sheet.as_bytes()).unwrap();
+    let input = Document::parse_xml(&strings, input.as_bytes()).unwrap();
+    let out = Stylesheet::compile(&sheet)?.transform(&input)?;
+    Ok(out.content(out.root().unwrap()))
+}
+
+/// XSLT 4.0 §25.4: copies keep their types as `validation` says, and an
+/// error has the code of what was asked for.
+#[cfg(feature = "xml")]
+#[test]
+fn copies_keep_types_and_validation_has_its_codes() {
+    let run = |rest: &str| {
+        let schema = "<xsl:import-schema><xs:schema>\
+             <xs:element name='n' type='xs:integer'/>\
+             <xs:attribute name='a' type='xs:integer'/>\
+             </xs:schema></xsl:import-schema>";
+        let body = format!(
+            "{schema}<xsl:template match='/'><o>\
+             <xsl:variable name='v' as='element()'>\
+             <n xsl:validation='strict'>1</n></xsl:variable>\
+             {rest}</o></xsl:template>"
+        );
+        run_body("4.0", &body, "<in/>")
+    };
+    let typed = "<xsl:value-of select='data($c) instance of xs:integer'/>";
+    for (how, expected) in [
+        ("validation='preserve'", "true"),
+        ("validation='strict'", "true"),
+        ("validation='strip'", "false"),
+        ("", "false"),
+    ] {
+        let copy = format!(
+            "<xsl:variable name='c' as='element()'>\
+             <xsl:copy-of select='$v' {how}/></xsl:variable>{typed}"
+        );
+        assert_eq!(run(&copy).unwrap(), expected, "{how}");
+    }
+    let code = |rest: &str| run(rest).unwrap_err().code();
+    for (made, expected) in [
+        ("<n xsl:validation='strict'>x</n>", ErrorCode::Xtte1510),
+        ("<n xsl:validation='lax'>x</n>", ErrorCode::Xtte1515),
+        ("<n xsl:type='xs:integer'>x</n>", ErrorCode::Xtte1540),
+        ("<m xsl:validation='strict'/>", ErrorCode::Xtte1512),
+        ("<n xsl:type='xs:untypedAtomic'><b/></n>", ErrorCode::Xtte1540),
+        (
+            "<xsl:attribute name='a' validation='strict'>x</xsl:attribute>",
+            ErrorCode::Xtte1510,
+        ),
+        (
+            "<xsl:attribute name='b' validation='strict'>x</xsl:attribute>",
+            ErrorCode::Xtte1512,
+        ),
+        (
+            "<xsl:attribute name='b' type='xs:QName'>x</xsl:attribute>",
+            ErrorCode::Xtte1545,
+        ),
+        (
+            "<xsl:variable name='d'><xsl:document validation='strict'>\
+             <n>1</n><n>2</n></xsl:document></xsl:variable>\
+             <xsl:copy-of select='$d'/>",
+            ErrorCode::Xtte1550,
+        ),
+    ] {
+        assert_eq!(code(made), expected, "{made}");
+    }
+}
+
+/// XSLT 4.0 §6.3: what a pattern matches in a tree without a document,
+/// and that one which fails does not match.
+#[cfg(feature = "xml")]
+#[test]
+fn patterns_match_nodes_without_a_parent() {
+    let run = |pattern: &str, select: &str| {
+        let body = format!(
+            "<xsl:variable name='t' as='element()'><x><a/></x>\
+             </xsl:variable>\
+             <xsl:template match='/'><o>\
+             <xsl:apply-templates select='{select}' mode='m'/></o>\
+             </xsl:template>\
+             <xsl:template match='{pattern}' mode='m'>1</xsl:template>\
+             <xsl:template match='.' mode='m' priority='-9'>0\
+             </xsl:template>"
+        );
+        run_body("4.0", &body, "<in/>").unwrap()
+    };
+    for (pattern, select, expected) in [
+        ("x", "$t", "1"),
+        ("//x", "$t", "0"),
+        ("//a", "$t/a", "0"),
+        ("x/(a|b)", "$t/a", "1"),
+        ("* except a", "$t/a", "0"),
+        ("* except b", "$t/a", "1"),
+        ("* except b", "$t", "1"),
+        ("descendant::a except child::a", "$t/a", "0"),
+        (".[. eq 3]", "3", "1"),
+        (".[. eq 3]", "\"x\"", "0"),
+    ] {
+        assert_eq!(run(pattern, select), expected, "{pattern} {select}");
+    }
+}
+
+/// XSLT 4.0 §21.4: the members of an array.
+#[cfg(feature = "xml")]
+#[test]
+fn array_members_are_the_values_of_jnodes() {
+    let run = |array: &str| {
+        let body = format!(
+            "<xsl:template match='/'><xsl:variable name='a' as='array(*)'>\
+             {array}</xsl:variable><o><xsl:value-of \
+             select='array:for-each($a, count#1)?*' \
+             xmlns:array='http://www.w3.org/2005/xpath-functions/array'/>\
+             </o></xsl:template>"
+        );
+        run_body("4.0", &body, "<in/>")
+    };
+    let member = "<xsl:array-member select='1 to .'/>";
+    for (array, expected) in [
+        ("<xsl:array select='1 to 3'/>".to_string(), "1 1 1"),
+        ("<xsl:array for-each='1 to 3' select='1 to .'/>".into(), "1 2 3"),
+        (format!("<xsl:array for-each='1 to 2'>{member}</xsl:array>"), "1 2"),
+        (
+            format!(
+                "<xsl:array><xsl:for-each select='2, 3'>{member}\
+                 </xsl:for-each></xsl:array>"
+            ),
+            "2 3",
+        ),
+    ] {
+        assert_eq!(run(&array).unwrap(), expected, "{array}");
+    }
+    let twice =
+        format!("<xsl:array for-each='1'>{member}{member}</xsl:array>");
+    assert_eq!(run(&twice).unwrap_err().code(), ErrorCode::Xtde4060);
+    let mixed = format!(
+        "<xsl:array for-each='1'>{member}<xsl:sequence select='1'/>\
+         </xsl:array>"
+    );
+    assert_eq!(run(&mixed).unwrap_err().code(), ErrorCode::Xtte4060);
+}
+
+/// XSLT 4.0 §3.10: what a later version may add.
+#[cfg(feature = "xml")]
+#[test]
+fn a_later_version_may_have_other_elements() {
+    let body = "<xsl:new/><xsl:template match='/'><o><xsl:future>no\
+                <xsl:fallback>a</xsl:fallback><xsl:fallback>b</xsl:fallback>\
+                </xsl:future></o></xsl:template>";
+    assert_eq!(run_body("9.0", body, "<in/>").unwrap(), "ab");
+    let code = |v, body| run_body(v, body, "<in/>").unwrap_err().code();
+    assert_eq!(code("4.0", body), ErrorCode::Xtse0010);
+    let none = "<xsl:template match='/'><xsl:future/></xsl:template>";
+    assert_eq!(code("9.0", none), ErrorCode::Xtse0010);
+}
+
+/// XSLT 4.0 §20.3: unparsed entities of the internal subset.
+#[cfg(feature = "xml")]
+#[test]
+fn unparsed_entities_have_identifiers() {
+    let input = "<!DOCTYPE in [<!NOTATION g SYSTEM 'g'>\
+                 <!ENTITY p SYSTEM 'http://x.org/p.gif' NDATA g>\
+                 <!ENTITY p SYSTEM 'http://x.org/late.gif' NDATA g>\
+                 <!ENTITY q PUBLIC '-//Q  R//EN' 'http://x.org/q' NDATA g>\
+                 <!ENTITY r 'text'>]><in/>";
+    let body = "<xsl:template match='in'><o><xsl:value-of separator='|' \
+                select=\"('p', 'q', 'r', 's') ! unparsed-entity-uri(., $n), \
+                unparsed-entity-public-id('q')\"/></o></xsl:template>";
+    let body = body.replace("$n", "$in");
+    let body = format!("<xsl:variable name='in' select='/'/>{body}");
+    assert_eq!(
+        run_body("4.0", &body, input).unwrap(),
+        "http://x.org/p.gif|http://x.org/q|||-//Q R//EN"
+    );
+}

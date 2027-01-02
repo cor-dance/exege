@@ -59,7 +59,10 @@ struct PatternBranch {
     item: Option<Vec<Expr>>,
     /// For an item pattern, what the item must be (§6.3.4 on).
     shape: Option<Shape>,
-    selection: Option<Box<Expr>>,
+    /// For a pattern that is matched by evaluating it from the node and
+    /// its ancestors: the expression, and what it is from a node
+    /// without a parent.
+    selection: Option<Box<(Expr, Expr)>>,
 }
 
 /// What an item pattern asks of an item.
@@ -388,7 +391,7 @@ impl Pattern {
     pub(crate) fn exprs(&self) -> Vec<&Expr> {
         let mut out = Vec::new();
         for branch in &self.branches {
-            out.extend(branch.selection.as_deref());
+            out.extend(branch.selection.as_deref().map(|(e, _)| e));
             out.extend(branch.item.iter().flatten());
             for step in &branch.steps {
                 out.extend(&step.predicates);
@@ -409,7 +412,7 @@ impl Pattern {
             for step in &branch.steps {
                 crate::xpath::eval::validate_node_test(&step.test, sc)?;
             }
-            if let Some(expr) = &branch.selection {
+            if let Some((expr, _)) = branch.selection.as_deref() {
                 crate::xpath::eval::validate_names(expr, sc)?;
             }
         }
@@ -493,7 +496,7 @@ impl Pattern {
             return self.matched_priority_inner(node, ctx, sc, host);
         }
         for branch in &self.branches {
-            if branch.matches_item(item, ctx, sc, host)? {
+            if matched(branch.matches_item(item, ctx, sc, host))? {
                 return Ok(Some(branch.default_priority));
             }
         }
@@ -520,7 +523,9 @@ impl Pattern {
         let view = ctx.view(node.doc_id())?;
         let mut best: Option<f64> = None;
         for branch in &self.branches {
-            if branch_matches(branch, node, &view, ctx, static_ctx, host)? {
+            if matched(branch_matches(
+                branch, node, &view, ctx, static_ctx, host,
+            ))? {
                 best = Some(match best {
                     None => branch.default_priority,
                     Some(cur) if branch.default_priority > cur => {
@@ -598,9 +603,10 @@ fn selectable(expr: &Expr, head: bool) -> bool {
         Expr::FunctionCall { name, args } => {
             head && matches!(
                 (name.local(), args.len()),
-                ("id" | "doc" | "element-with-id", 1)
-                    | ("key", 2)
-                    | ("root", 0)
+                ("id" | "element-with-id", 1 | 2)
+                    | ("doc", 1)
+                    | ("key", 2 | 3)
+                    | ("root", 0 | 1)
             ) && args
                 .iter()
                 .all(|arg| matches!(arg, Expr::Literal(_) | Expr::VarRef(_)))
@@ -625,6 +631,37 @@ fn selectable(expr: &Expr, head: bool) -> bool {
         }
         _ => false,
     }
+}
+
+/// `expr` as it is evaluated from a node without a parent: the first
+/// step can select that node too (XSLT 4.0 §6.3.3, the `child-or-top`
+/// axis).
+fn from_top(expr: &Expr) -> Expr {
+    let mut out = expr.clone();
+    let mut left = vec![&mut out];
+    while let Some(expr) = left.pop() {
+        match expr {
+            Expr::Step(s) if s.axis == Axis::Child => {
+                let top = Step { axis: Axis::SelfAxis, ..s.clone() };
+                *expr = Expr::Binary {
+                    op: BinaryOp::Union,
+                    left: Box::new(Expr::Step(top)),
+                    right: Box::new(expr.clone()),
+                };
+            }
+            Expr::Step(s) if s.axis == Axis::Descendant => {
+                s.axis = Axis::DescendantOrSelf;
+            }
+            Expr::Path { base, .. } | Expr::Filter { base, .. } => {
+                left.push(base.as_mut());
+            }
+            Expr::Binary { left: a, right: b, .. } => {
+                left.extend([a.as_mut(), b.as_mut()]);
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn predicate_pattern<'g>(
@@ -676,9 +713,14 @@ fn compile_branch(expr: &Expr) -> Result<PatternBranch> {
     }
     let mut rooted = false;
     let mut raw_steps: Vec<(&Step, bool)> = Vec::new();
-    if let Err(err) = collect_path_steps(expr, &mut rooted, &mut raw_steps) {
+    let collected = collect_path_steps(expr, &mut rooted, &mut raw_steps);
+    // These positions are among all descendants, not among siblings.
+    let counted = raw_steps.iter().any(|(s, _)| {
+        s.axis == Axis::Descendant && s.predicates.iter().any(positional)
+    });
+    if collected.is_err() || counted {
         if !selectable(expr, true) {
-            return Err(err);
+            collected?;
         }
         return Ok(PatternBranch {
             rooted: false,
@@ -686,7 +728,7 @@ fn compile_branch(expr: &Expr) -> Result<PatternBranch> {
             default_priority: 0.5,
             item: None,
             shape: None,
-            selection: Some(Box::new(expr.clone())),
+            selection: Some(Box::new((expr.clone(), from_top(expr)))),
         });
     }
     if raw_steps.is_empty() {
@@ -702,7 +744,7 @@ fn compile_branch(expr: &Expr) -> Result<PatternBranch> {
             test: s.test.clone(),
             positional: s.predicates.iter().any(positional),
             predicates: s.predicates.clone(),
-            descendant_gap: gap,
+            descendant_gap: gap || s.axis == Axis::Descendant,
         })
         .collect();
     let default_priority = compute_default_priority(rooted, &steps);
@@ -868,15 +910,31 @@ fn test_priority(test: &NodeTest) -> f64 {
             NameTest::Wildcard => -0.5,
         },
         NodeTest::ProcessingInstruction(Some(_)) => 0.0,
-        // XSLT 3.0 §6.5: element(E, T), schema-element(E),
-        // schema-attribute(A) are 0.25.
+        // XSLT 4.0 §6.4.1: a type makes a test more specific.
         NodeTest::SchemaElement(_) | NodeTest::SchemaAttribute(_) => 0.25,
-        NodeTest::Typed { test, .. } => match **test {
-            NodeTest::Element(Some(_)) | NodeTest::Attribute(Some(_)) => 0.25,
+        NodeTest::Typed { test, .. } => match test_priority(test) {
+            0.0 => 0.25,
+            -0.25 => 0.125,
             _ => 0.0,
         },
         _ => -0.5,
     }
+}
+
+/// A pattern that fails on an item does not match it (XSLT 4.0 §6.3.5).
+/// A limit, a definition that needs itself and a static error still end
+/// the transformation.
+fn matched(found: Result<bool>) -> Result<bool> {
+    found.or_else(|e| match e.code() {
+        ErrorCode::LimitExceeded
+        | ErrorCode::Xtde0640
+        | ErrorCode::Xpst0003
+        | ErrorCode::Xpst0008
+        | ErrorCode::Xpst0017
+        | ErrorCode::Xpst0051
+        | ErrorCode::Xpst0081 => Err(e),
+        _ => Ok(false),
+    })
 }
 
 fn branch_matches<'g>(
@@ -891,7 +949,7 @@ fn branch_matches<'g>(
         let item = Item::Node(node.clone());
         return branch.matches_item(&item, ctx, sc, host);
     }
-    if let Some(expr) = &branch.selection {
+    if let Some((expr, from_top)) = branch.selection.as_deref() {
         let base = ctx
             .clone()
             .with_static(sc.clone())
@@ -899,6 +957,9 @@ fn branch_matches<'g>(
         let mut origin = Some(node.clone());
         while let Some(candidate) = origin {
             let focus = base.with_focus(candidate.clone().into(), 1, 1);
+            let parent = parent_of(&candidate, view);
+            let top = parent.is_none() && !is_document(&candidate, view);
+            let expr = if top { from_top } else { expr };
             let selected = match host {
                 Some(h) => expr.evaluate_with_host(&focus, h)?,
                 None => expr.evaluate(&focus)?,
@@ -906,7 +967,7 @@ fn branch_matches<'g>(
             if selected.iter().any(|item| item.as_node() == Some(node)) {
                 return Ok(true);
             }
-            origin = parent_of(&candidate, view);
+            origin = parent;
         }
         return Ok(false);
     }
@@ -940,28 +1001,8 @@ fn match_step_at<'g>(
     let step = &steps[idx];
     // XPath normally filters by axis before applying the node test.
     // Pattern matching starts with the candidate itself.
-    if matches!(step.test, NodeTest::AnyNode) {
-        let eligible = match (step.axis, node) {
-            (Axis::Attribute, Node::Dom { id, .. }) => {
-                view.kind(*id) == Some(XdmNodeKind::Attribute)
-            }
-            (Axis::Namespace, Node::Namespace(_)) => true,
-            (Axis::Child | Axis::Descendant, Node::Dom { id, .. }) => {
-                matches!(
-                    view.kind(*id),
-                    Some(
-                        XdmNodeKind::Element
-                            | XdmNodeKind::Text
-                            | XdmNodeKind::Comment
-                            | XdmNodeKind::ProcessingInstruction
-                    )
-                )
-            }
-            _ => false,
-        };
-        if !eligible {
-            return Ok(false);
-        }
+    if !reaches(step, node, view) {
+        return Ok(false);
     }
     if !match_node_test(step.axis, &step.test, node, view, sc) {
         return Ok(false);
@@ -972,16 +1013,18 @@ fn match_step_at<'g>(
         return Ok(false);
     }
     if idx == 0 {
-        if rooted && !step.descendant_gap {
-            return match parent_of(node, view) {
-                Some(p) => Ok(matches!(
-                    p,
-                    Node::Dom { id, .. } if view.kind(id) == Some(XdmNodeKind::Document)
-                )),
-                None => Ok(false),
-            };
+        if !rooted {
+            return Ok(true);
         }
-        return Ok(true);
+        let mut above = parent_of(node, view);
+        if step.descendant_gap {
+            while let Some(next) =
+                above.as_ref().and_then(|n| parent_of(n, view))
+            {
+                above = Some(next);
+            }
+        }
+        return Ok(above.is_some_and(|n| is_document(&n, view)));
     }
 
     if step.descendant_gap {
@@ -1008,6 +1051,30 @@ fn match_step_at<'g>(
         };
         match_step_at(steps, rooted, idx - 1, &p, view, ctx, sc, host)
     }
+}
+
+/// Whether the axis of a step can select a node of this kind.
+fn reaches(step: &PatternStep, node: &Node, view: &TreeView<'_, '_>) -> bool {
+    let Node::Dom { id, .. } = node else {
+        return step.axis == Axis::Namespace
+            || matches!(step.test, NodeTest::NamespaceNode);
+    };
+    match (step.axis, &step.test) {
+        // A test of several kinds has no axis of its own, and
+        // `document-node()` is not on the child axis.
+        (_, NodeTest::Choice(_) | NodeTest::Document(_)) => true,
+        (Axis::Attribute, _) => view.kind(*id) == Some(XdmNodeKind::Attribute),
+        (Axis::Child | Axis::Descendant, _) => !matches!(
+            view.kind(*id),
+            None | Some(XdmNodeKind::Attribute | XdmNodeKind::Document)
+        ),
+        _ => false,
+    }
+}
+
+fn is_document(node: &Node, view: &TreeView<'_, '_>) -> bool {
+    matches!(node, Node::Dom { id, .. }
+        if view.kind(*id) == Some(XdmNodeKind::Document))
 }
 
 fn parent_of(node: &Node, view: &TreeView<'_, '_>) -> Option<Node> {

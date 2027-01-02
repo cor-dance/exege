@@ -1286,11 +1286,16 @@ pub enum Instruction {
         value: Vec<Instruction>,
         static_ctx: StaticContext,
     },
-    /// `xsl:array`: each item of the body is a member, except that
-    /// `xsl:array-member` gives one member of any length.
+    /// `xsl:array`: each item of the body is a member, or each JNode's
+    /// value.
     Array(Vec<Instruction>),
-    /// `xsl:array-member`, inside `xsl:array`.
-    ArrayMember(Vec<Instruction>),
+    /// `xsl:array-member`: a JNode that holds one member of any length.
+    /// `each` is for an item of `xsl:array/@for-each`, which gives one
+    /// member.
+    ArrayMember {
+        body: Vec<Instruction>,
+        each: bool,
+    },
     /// `xsl:document`: a new document node.
     Document(Vec<Instruction>, ValidationSpec),
     /// `xsl:source-document`: the body with the document at `href` as
@@ -3207,6 +3212,7 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                     ErrorCode::Xtse1650,
                     "schema import requires feature xml",
                 ));
+                #[cfg(feature = "xml")]
                 continue;
             }
             if local == "import" {
@@ -4997,6 +5003,8 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                 }
                 self.local.context = Some(decl);
             }
+            // A later version may define it (§3.10).
+            _ if forwards_compatible(child, view) => {}
             other => {
                 return Err(Error::new(
                     ErrorCode::Xtse0010,
@@ -7379,6 +7387,34 @@ fn compile_branch(
     }])
 }
 
+/// Compiles the `xsl:sort` children of `el`, and the rest of it.
+fn sorted_body(
+    el: NodeId,
+    view: &TreeView<'_, '_>,
+    state: &CompileState,
+) -> Result<(Vec<SortKey>, Vec<Instruction>)> {
+    let mut sorts = Vec::new();
+    let mut body = Vec::new();
+    for child in view.children(el) {
+        if is_xsl_element(child, view, "sort") {
+            if !body.is_empty() {
+                return Err(Error::new(
+                    ErrorCode::Xtse0010,
+                    "sort must precede the body",
+                ));
+            }
+            let sst = update_state(child, view, state, true)?;
+
+            sorts.push(compile_sort(child, view, &sst, sorts.is_empty())?);
+            continue;
+        }
+        if let Some(i) = compile_node(child, view, state)? {
+            body.push(i);
+        }
+    }
+    Ok((sorts, body))
+}
+
 pub(super) fn parse_starts(s: &str, code: ErrorCode) -> Result<Vec<i64>> {
     let invalid = || Error::new(code, "invalid start-at list");
     let starts = s
@@ -7522,30 +7558,7 @@ fn compile_xsl_instr(
                 )
             })?;
             let select = xpath(&raw_sel, el, view, &state)?;
-            let mut sorts = Vec::new();
-            let mut body = Vec::new();
-            for child in view.children(el) {
-                if is_xsl_element(child, view, "sort") {
-                    if !body.is_empty() {
-                        return Err(Error::new(
-                            ErrorCode::Xtse0010,
-                            "sort must precede the body",
-                        ));
-                    }
-                    let sst = update_state(child, view, &state, true)?;
-
-                    sorts.push(compile_sort(
-                        child,
-                        view,
-                        &sst,
-                        sorts.is_empty(),
-                    )?);
-                    continue;
-                }
-                if let Some(i) = compile_node(child, view, &state)? {
-                    body.push(i);
-                }
-            }
+            let (sorts, body) = sorted_body(el, view, &state)?;
             Instruction::ForEach {
                 select,
                 separator: separator()?,
@@ -8317,12 +8330,37 @@ fn compile_xsl_instr(
                 static_ctx: sc,
             }
         }
-        "array" => Instruction::Array(compile_branch(
-            el, "select", view, &state, &sc,
-        )?),
-        "array-member" => Instruction::ArrayMember(compile_branch(
-            el, "select", view, &state, &sc,
-        )?),
+        "array" => match doc.attribute(el, "for-each") {
+            None => Instruction::Array(compile_branch(
+                el, "select", view, &state, &sc,
+            )?),
+            Some(raw) => {
+                let (sorts, mut body) = sorted_body(el, view, &state)?;
+                if let Some(raw) = doc.attribute(el, "select") {
+                    if !body.is_empty() {
+                        return Err(Error::new(
+                            ErrorCode::Xtse0010,
+                            "xsl:array has both 'select' and content",
+                        ));
+                    }
+                    body.push(Instruction::Sequence {
+                        select: xpath(&raw, el, view, &state)?,
+                        static_ctx: sc.clone(),
+                    });
+                }
+                Instruction::Array(vec![Instruction::ForEach {
+                    select: xpath(&raw, el, view, &state)?,
+                    separator: None,
+                    sorts,
+                    body: vec![Instruction::ArrayMember { body, each: true }],
+                    static_ctx: sc,
+                }])
+            }
+        },
+        "array-member" => Instruction::ArrayMember {
+            body: compile_branch(el, "select", view, &state, &sc)?,
+            each: false,
+        },
         "document" => {
             let validation = parse_validation_spec(el, true, view, &state)?;
             Instruction::Document(compile_body(el, view, &state)?, validation)
@@ -8490,6 +8528,26 @@ fn compile_xsl_instr(
             return Ok(None);
         }
         "fallback" => return Ok(None),
+        // Its fallbacks stand in for an instruction of a later version
+        // (§3.10).
+        other if forwards_compatible(el, view) => {
+            let fallbacks: Vec<_> = view
+                .children(el)
+                .into_iter()
+                .filter(|&c| is_xsl_element(c, view, "fallback"))
+                .collect();
+            if fallbacks.is_empty() {
+                return Err(Error::new(
+                    ErrorCode::Xtse0010,
+                    format!("xsl:{other} is unknown and has no xsl:fallback"),
+                ));
+            }
+            let mut body = Vec::new();
+            for child in fallbacks {
+                body.extend(compile_body(child, view, &state)?);
+            }
+            Instruction::SequenceBody(body)
+        }
         other => {
             return Err(Error::new(
                 ErrorCode::Xtse0010,
@@ -8932,8 +8990,25 @@ fn serialize_subtree(doc: &Document<'_>, el: NodeId) -> Result<Vec<u8>> {
 
 #[cfg(feature = "xml")]
 const BUILTIN_XML_XSD: &[u8] = br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="http://www.w3.org/XML/1998/namespace">
-  <xs:attribute name="lang" type="xs:string"/>
-  <xs:attribute name="space" type="xs:NCName"/>
+  <xs:attribute name="lang">
+    <xs:simpleType>
+      <xs:union memberTypes="xs:language">
+        <xs:simpleType>
+          <xs:restriction base="xs:string">
+            <xs:enumeration value=""/>
+          </xs:restriction>
+        </xs:simpleType>
+      </xs:union>
+    </xs:simpleType>
+  </xs:attribute>
+  <xs:attribute name="space">
+    <xs:simpleType>
+      <xs:restriction base="xs:NCName">
+        <xs:enumeration value="default"/>
+        <xs:enumeration value="preserve"/>
+      </xs:restriction>
+    </xs:simpleType>
+  </xs:attribute>
   <xs:attribute name="base" type="xs:anyURI"/>
   <xs:attribute name="id" type="xs:ID"/>
 </xs:schema>"#;
@@ -9076,10 +9151,12 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                 if want == XS_NS {
                     return Ok(());
                 }
+                let mut found = false;
                 for (uri, bytes) in &self.opts.schemas {
                     let tns =
                         schema_target_namespace(bytes).unwrap_or_default();
                     if tns == want {
+                        found = true;
                         if !self.schema_docs.iter().any(|(u, _)| u == uri) {
                             self.schema_docs
                                 .push((uri.clone(), bytes.clone()));
@@ -9089,6 +9166,16 @@ impl<'r, 'g> ModuleCompiler<'r, 'g> {
                             self.schema_roots.push(uri.clone());
                         }
                     }
+                }
+                let uri = "__builtin_xml.xsd";
+                let xml = want == "http://www.w3.org/XML/1998/namespace";
+                if xml
+                    && !found
+                    && !self.schema_roots.iter().any(|r| **r == *uri)
+                {
+                    self.schema_docs
+                        .push((uri.into(), BUILTIN_XML_XSD.into()));
+                    self.schema_roots.push(uri.into());
                 }
             }
             Ok(())

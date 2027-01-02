@@ -20,6 +20,7 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
@@ -29,10 +30,12 @@ use exi::OwnedName;
 use exi::dom::{Document, NodeId};
 use exi::strings::GlobalStrings;
 
+use crate::xdm::tree::{SchemaType, strip_element_only};
 use crate::xdm::{
     Atomic, AtomizationMode, Detached, DocId, DocSet, Item, Node, Sequence,
     TreeView, XdmArray, XdmMap, XdmNodeKind,
 };
+use crate::xpath::eval::XS_NS;
 use crate::xpath::eval::equal_values;
 use crate::xpath::{
     DynamicContext, Expr, HostFunctions, NameTest, QNameRef, StaticContext,
@@ -1210,9 +1213,14 @@ impl Stylesheet {
             }],
             sequence_root: raw.is_some(),
             raw: raw.is_some().then(RawSequence::default),
+            separator: separator(
+                &output,
+                raw.is_some(),
+                fragment || docs.is_some(),
+            ),
             node_count: 0,
-            isolated: Vec::new(),
-            types: BTreeMap::new(),
+            made: Detached::default(),
+            keep_types: true,
             text_modes: BTreeMap::new(),
             preserve: true,
             max_nodes: opts.max_output_nodes,
@@ -1727,7 +1735,7 @@ impl<'g> HostFunctions<'g> for XsltHost<'_, '_, 'g> {
                     let one = |item: &Item| {
                         let copy = match local {
                             "copy-of" => {
-                                copy_item(item, true, ctx, self.source)
+                                copy_item(item, true, None, ctx, self.source)
                             }
                             _ => snapshot(item, ctx, self.source),
                         }?;
@@ -1764,12 +1772,13 @@ impl<'g> HostFunctions<'g> for XsltHost<'_, '_, 'g> {
                         ))
                     }));
                 }
-                // exi keeps no unparsed entities.
                 (
-                    "unparsed-entity-uri" | "unparsed-entity-public-id",
+                    name @ ("unparsed-entity-uri"
+                    | "unparsed-entity-public-id"),
                     1 | 2,
                 ) => {
-                    return Some(Ok(Sequence::from(Atomic::string(""))));
+                    let uri = name == "unparsed-entity-uri";
+                    return Some(unparsed_entity(args, uri, ctx));
                 }
                 _ => {}
             }
@@ -2573,6 +2582,57 @@ const XSLT_FUNCTIONS: &[(&str, &[usize])] = &[
     ("accumulator-after", &[1]),
 ];
 
+/// `fn:unparsed-entity-uri` and `fn:unparsed-entity-public-id` (XSLT
+/// 4.0 §20.3). Only the internal subset is known.
+fn unparsed_entity(
+    args: &[Sequence],
+    uri: bool,
+    ctx: &DynamicContext<'_, '_>,
+) -> Result<Sequence> {
+    let code = if uri { ErrorCode::Xtde1370 } else { ErrorCode::Xtde1380 };
+    let absent = || Error::new(code, "the tree has no document node");
+    let item = match args.get(1) {
+        Some(node) => node.first(),
+        None => ctx.context_item(),
+    };
+    let Some(Item::Node(node)) = item else { return Err(absent()) };
+    let view = ctx.view(node.doc_id())?;
+    let mut top = match node {
+        Node::Dom { id, .. } => *id,
+        Node::Namespace(ns) => ns.parent(),
+    };
+    while let Some(parent) = view.parent(top) {
+        top = parent;
+    }
+    if view.kind(top) != Some(XdmNodeKind::Document) {
+        return Err(absent());
+    }
+    let name = match args[0].first() {
+        Some(name) => ctx.item_string(name)?,
+        None => String::new(),
+    };
+    #[cfg(feature = "xml")]
+    let found = view.document().doctype().and_then(|d| {
+        crate::xpath::eval::library::dtd::unparsed(d.text, name.trim())
+    });
+    #[cfg(not(feature = "xml"))]
+    let found: Option<(Option<String>, String)> = {
+        let _ = name;
+        None
+    };
+    let (public, system) = found.unwrap_or_default();
+    if !uri {
+        return Ok(Atomic::string(&public.unwrap_or_default()).into());
+    }
+    let base = crate::xpath::eval::base_uri(&view, top);
+    let system = match system.as_str() {
+        "" => system,
+        s => crate::xpath::eval::resolve_ref(s, base.as_deref())
+            .unwrap_or(system),
+    };
+    Ok(Atomic::AnyUri(system.into()).into())
+}
+
 /// The XSLT functions that need no transformation, so that `use-when`
 /// can call them while the stylesheet is compiled: `system-property`,
 /// `available-system-properties`, `function-available` and
@@ -2763,10 +2823,43 @@ fn tree_result<'g>(
     Sequence::from(Node::dom(id, root))
 }
 
+/// The values of JNodes, or `None` when there are none. They cannot
+/// stand among other items.
+fn jvalues(
+    items: &Sequence,
+    code: ErrorCode,
+) -> Result<Option<Vec<Sequence>>> {
+    let values: Vec<_> = items
+        .iter()
+        .filter_map(|i| match i {
+            Item::JNode(n) => Some(n.value().clone()),
+            _ => None,
+        })
+        .collect();
+    if values.is_empty() {
+        return Ok(None);
+    }
+    if values.len() != items.len() {
+        return Err(Error::new(code, "JNodes among other items"));
+    }
+    Ok(Some(values))
+}
+
 fn fragment_root(doc: &mut Document<'_>) -> Result<NodeId> {
     let root = doc.new_element("_exege_fragment")?;
     doc.set_root(root)?;
     Ok(root)
+}
+
+/// The separator for [`ResultBuilder`]. A list of items has its own when
+/// it is serialized, and a document without a fragment holds no text.
+fn separator(
+    output: &OutputProperties,
+    raw: bool,
+    fragment: bool,
+) -> Option<Box<str>> {
+    let text = output.get("item-separator")?;
+    (!raw && fragment).then(|| text.into())
 }
 
 struct Frame {
@@ -2834,12 +2927,16 @@ struct ResultBuilder<'r, 'g> {
     stack: Vec<Frame>,
     sequence_root: bool,
     raw: Option<RawSequence>,
+    /// The `item-separator` of a result that is built as a tree, which
+    /// goes between the children of the document.
+    separator: Option<Box<str>>,
     node_count: usize,
     max_nodes: usize,
-    /// Elements that do not inherit their parent's namespaces.
-    isolated: Vec<NodeId>,
-    /// Schema type annotations assigned by validation.
-    types: BTreeMap<NodeId, OwnedName>,
+    /// The types of the nodes, and the elements that do not inherit
+    /// their parent's namespaces.
+    made: Detached,
+    /// Whether copied nodes keep their types.
+    keep_types: bool,
     text_modes: BTreeMap<NodeId, TextMode>,
     /// Whether copied elements keep the namespaces their names do not
     /// use.
@@ -2867,8 +2964,21 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
         self.stack.last_mut().expect("non-empty frame stack")
     }
 
+    /// Starts a child of the current node, after the item separator
+    /// when it is an item of the result.
+    fn start_child(&mut self) -> Result<()> {
+        if self.stack.len() == 1 && self.current().has_child {
+            if let Some(text) = self.separator.clone() {
+                self.charge_node()?;
+                let node = self.dst.new_text(&text);
+                self.dst.append_child(self.stack[0].id, node)?;
+            }
+        }
+        self.charge_node()
+    }
+
     fn open_element(&mut self, name: OwnedName) -> Result<NodeId> {
-        self.charge_node()?;
+        self.start_child()?;
         let el = self.dst.new_element(name.as_name())?;
         let parent_id = self.current().id;
         if parent_id == self.dst.document_node() {
@@ -2879,7 +2989,7 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
         self.current_mut().last_atomic = false;
         self.current_mut().has_child = true;
         if !self.current().inherit {
-            self.isolated.push(el);
+            self.made.isolated.push(el);
             let own = self.dst.name(el).map(|n| {
                 (n.prefix().map(str::to_string), n.uri().to_string())
             });
@@ -2922,7 +3032,7 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
                 "cannot emit text directly under document node",
             ));
         }
-        self.charge_node()?;
+        self.start_child()?;
         let node = self.dst.new_text(text);
         self.dst.append_child(parent_id, node)?;
         self.current_mut().last_atomic = false;
@@ -2931,7 +3041,8 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
     }
 
     fn emit_atomic(&mut self, a: &Atomic) -> Result<()> {
-        if self.current().last_atomic {
+        let separated = self.separator.is_some() && self.stack.len() == 1;
+        if self.current().last_atomic && !separated {
             self.emit_text(" ")?;
         }
         self.emit_text(&a.to_xpath_string())?;
@@ -2947,7 +3058,7 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
                 "cannot emit value directly under document node",
             ));
         }
-        self.charge_node()?;
+        self.start_child()?;
         let node = self.dst.new_value(value);
         self.dst.append_child(parent_id, node)?;
         self.current_mut().last_atomic = false;
@@ -2978,6 +3089,34 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
         }
         self.charge_node()?;
         self.dst.set_attribute_value(parent_id, name.as_name(), value)?;
+        // It may replace an attribute that had a type.
+        if let Some(id) = self.dst.attribute_node(parent_id, name.as_name()) {
+            self.made.strip_types(self.dst, id);
+        }
+        Ok(())
+    }
+
+    /// Copies an attribute of another tree.
+    fn copy_attribute(
+        &mut self,
+        view: &TreeView<'_, 'g>,
+        id: NodeId,
+    ) -> Result<()> {
+        let Some(name) = view.node_name(id).map(|n| n.to_owned()) else {
+            return Ok(());
+        };
+        let value = match view.exi_value(id) {
+            Some(v) => v.to_owned(),
+            None => {
+                exi::OwnedValue::Str(view.string_value(id).into_boxed_str())
+            }
+        };
+        self.emit_attribute(name.clone(), value)?;
+        let parent = self.current().id;
+        let copy = self.dst.attribute_node(parent, name.as_name());
+        if let Some(copy) = copy.filter(|_| self.keep_types) {
+            self.made.copy_types(view, id, self.dst, copy, false);
+        }
         Ok(())
     }
 
@@ -3033,7 +3172,7 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
     }
 
     fn emit_comment(&mut self, text: &str) -> Result<()> {
-        self.charge_node()?;
+        self.start_child()?;
         let node = self.dst.new_comment(text);
         let parent = self.current().id;
         self.dst.append_child(parent, node)?;
@@ -3043,7 +3182,7 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
     }
 
     fn emit_pi(&mut self, target: &str, data: &str) -> Result<()> {
-        self.charge_node()?;
+        self.start_child()?;
         let node = self.dst.new_pi(target, data);
         let parent = self.current().id;
         self.dst.append_child(parent, node)?;
@@ -3059,16 +3198,18 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
         view: &TreeView<'_, 'g>,
         id: NodeId,
     ) -> Result<()> {
-        self.charge_node()?;
+        self.start_child()?;
         let parent = self.current().id;
         let isolate = !self.current().inherit;
         let mut graft = Graft {
             dst: self.dst,
-            isolated: &mut self.isolated,
+            made: &mut self.made,
             preserve: self.preserve,
         };
         let copy = graft.copy(view, id, Some(parent), isolate)?;
-        let _ = copy;
+        if self.keep_types {
+            self.made.copy_types(view, id, self.dst, copy, true);
+        }
         self.current_mut().last_atomic = false;
         self.current_mut().has_child = true;
         Ok(())
@@ -3086,13 +3227,9 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
             .map_or_else(|| OwnedName::new("", "element"), |n| n.to_owned());
         let el = self.open_element(name)?;
         if namespaces {
-            let isolate = self.isolated.contains(&el);
-            Graft {
-                dst: self.dst,
-                isolated: &mut self.isolated,
-                preserve: true,
-            }
-            .declare(view, id, el, isolate)?;
+            let isolate = self.made.isolated.contains(&el);
+            Graft { dst: self.dst, made: &mut self.made, preserve: true }
+                .declare(view, id, el, isolate)?;
         }
         Ok(el)
     }
@@ -3107,23 +3244,18 @@ impl<'r, 'g> ResultBuilder<'r, 'g> {
             })
     }
 
-    /// The tree's elements that inherit no namespaces, for the document
-    /// the tree becomes part of.
+    /// The tree's types and the elements that inherit no namespaces,
+    /// for the document the tree becomes part of.
     fn detached(&mut self) -> Detached {
-        Detached {
-            holder: false,
-            isolated: core::mem::take(&mut self.isolated),
-            types: core::mem::take(&mut self.types),
-            ..Default::default()
-        }
+        core::mem::take(&mut self.made)
     }
 }
 
 /// Copies nodes into `dst` (XSLT 4.0 §11.9).
 struct Graft<'r, 'g> {
     dst: &'r mut Document<'g>,
-    /// Elements that do not inherit their parent's namespaces.
-    isolated: &'r mut Vec<NodeId>,
+    /// Knows the elements that do not inherit their parent's namespaces.
+    made: &'r mut Detached,
     /// Whether all namespaces are copied, or only those that names use.
     preserve: bool,
 }
@@ -3184,7 +3316,7 @@ impl<'g> Graft<'_, 'g> {
             }
         }
         if element && isolate {
-            self.isolated.push(copy);
+            self.made.isolated.push(copy);
         }
         if element && self.preserve {
             self.declare(view, id, copy, isolate)?;
@@ -3613,6 +3745,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     &[],
                     &[],
                     true,
+                    &PRESERVE,
                     ctx,
                     mode,
                     tunnel_params,
@@ -3783,12 +3916,13 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         builder,
                     )?;
                     builder.close_element();
-                    apply_validation(
-                        builder,
+                    validate_node(
+                        builder.dst,
+                        &mut builder.made,
                         el,
-                        self.sheet.schema.as_deref(),
                         validation,
-                        self.source.strings(),
+                        true,
+                        self.host,
                     )?;
                 }
                 Instruction::ValueOf {
@@ -4294,13 +4428,13 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         ambient.rule = None;
                         self.active_templates.push(None);
                     }
-                    let before = builder.dst.last_child(builder.current().id);
                     let result = host.within(ambient, || {
                         self.exec_copy(
                             &item,
                             use_attribute_sets,
                             body,
                             *namespaces,
+                            validation,
                             cctx,
                             mode,
                             tunnel_params,
@@ -4311,22 +4445,6 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         self.active_templates.pop();
                     }
                     result?;
-                    if let Some(el) = builder
-                        .dst
-                        .last_child(builder.current().id)
-                        .filter(|&n| Some(n) != before)
-                    {
-                        if builder.dst.kind(el) == exi::dom::NodeKind::Element
-                        {
-                            apply_validation(
-                                builder,
-                                el,
-                                self.sheet.schema.as_deref(),
-                                validation,
-                                self.source.strings(),
-                            )?;
-                        }
-                    }
                 }
                 Instruction::CopyOf {
                     select,
@@ -4338,12 +4456,14 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     let ictx =
                         local_ctx.clone().with_static(static_ctx.clone());
                     let seq = select.evaluate_with_host(&ictx, self.host)?;
-                    let before = builder.dst.last_child(builder.current().id);
-                    if builder.stack.len() == 1 && builder.raw.is_some() {
+                    if checked(validation)
+                        || builder.stack.len() == 1 && builder.raw.is_some()
+                    {
                         let seq = self.copy_items(
                             &seq,
                             *namespaces,
                             *accumulators,
+                            validation,
                             &ictx,
                             builder,
                         )?;
@@ -4355,7 +4475,12 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                             builder,
                         )?;
                     } else {
+                        let keep = validation.validation
+                            == Some(Validation::Preserve);
+                        let (ns, types) =
+                            (builder.preserve, builder.keep_types);
                         builder.preserve = *namespaces;
+                        builder.keep_types = keep;
                         let result = self.emit_items(
                             &seq,
                             &ictx,
@@ -4363,32 +4488,9 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                             tunnel_params,
                             builder,
                         );
-                        builder.preserve = true;
+                        builder.preserve = ns;
+                        builder.keep_types = types;
                         result?;
-                    }
-                    if validation.validation.is_some()
-                        || validation.type_name.is_some()
-                    {
-                        let mut cur = match before {
-                            Some(b) => builder.dst.next_sibling(b),
-                            None => {
-                                builder.dst.first_child(builder.current().id)
-                            }
-                        };
-                        while let Some(n) = cur {
-                            if builder.dst.kind(n)
-                                == exi::dom::NodeKind::Element
-                            {
-                                apply_validation(
-                                    builder,
-                                    n,
-                                    self.sheet.schema.as_deref(),
-                                    validation,
-                                    self.source.strings(),
-                                )?;
-                            }
-                            cur = builder.dst.next_sibling(n);
-                        }
                     }
                 }
                 Instruction::Sequence { select, static_ctx } => {
@@ -4409,7 +4511,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                 | Instruction::Record { .. }
                 | Instruction::Evaluate(_)
                 | Instruction::Array(_)
-                | Instruction::ArrayMember(_)
+                | Instruction::ArrayMember { .. }
                 | Instruction::Namespace { .. } => {
                     let seq = eval_seq_body(
                         core::slice::from_ref(instr),
@@ -4427,24 +4529,12 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                 Instruction::Document(body, validation) => {
                     self.emit_document(
                         body,
+                        validation,
                         &local_ctx,
                         mode,
                         tunnel_params,
                         builder,
                     )?;
-                    if let Some(root) = builder.dst.root() {
-                        if validation.validation.is_some()
-                            || validation.type_name.is_some()
-                        {
-                            apply_validation(
-                                builder,
-                                root,
-                                self.sheet.schema.as_deref(),
-                                validation,
-                                self.source.strings(),
-                            )?;
-                        }
-                    }
                 }
                 Instruction::SourceDocument {
                     accumulators,
@@ -4597,12 +4687,13 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         builder,
                     )?;
                     builder.close_element();
-                    apply_validation(
-                        builder,
+                    validate_node(
+                        builder.dst,
+                        &mut builder.made,
                         el,
-                        self.sheet.schema.as_deref(),
                         validation,
-                        self.source.strings(),
+                        true,
+                        self.host,
                     )?;
                 }
                 Instruction::Attribute {
@@ -4646,23 +4737,22 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     } else {
                         self.eval_body_text(body, &ictx, &sep)?
                     };
-                    let attr_ty = validate_attribute_value(
-                        &qname,
-                        &val,
-                        self.sheet.schema.as_deref(),
-                        validation,
-                    )?;
                     let parent = builder.current().id;
                     builder.emit_attribute(
                         qname.clone(),
                         exi::OwnedValue::Str(val.into_boxed_str()),
                     )?;
-                    if let Some(ty) = attr_ty {
-                        if let Some(aid) =
-                            builder.dst.attribute_node(parent, qname.as_name())
-                        {
-                            builder.types.insert(aid, ty);
-                        }
+                    if let Some(id) =
+                        builder.dst.attribute_node(parent, qname.as_name())
+                    {
+                        validate_node(
+                            builder.dst,
+                            &mut builder.made,
+                            id,
+                            validation,
+                            true,
+                            self.host,
+                        )?;
                     }
                 }
                 Instruction::Comment { select, body, static_ctx } => {
@@ -4980,9 +5070,14 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         }],
                         sequence_root: raw,
                         raw: raw.then(RawSequence::default),
+                        separator: separator(
+                            &output,
+                            raw,
+                            self.host.delivery.is_some() || principal,
+                        ),
                         node_count: 0,
-                        isolated: Vec::new(),
-                        types: BTreeMap::new(),
+                        made: Detached::default(),
+                        keep_types: true,
                         text_modes: BTreeMap::new(),
                         preserve: true,
                         max_nodes: rem,
@@ -4994,19 +5089,13 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                         tunnel_params,
                         &mut sec_builder,
                     )?;
-                    if let Some(root) = sec_builder.dst.root() {
-                        if validation.validation.is_some()
-                            || validation.type_name.is_some()
-                        {
-                            apply_validation(
-                                &mut sec_builder,
-                                root,
-                                self.sheet.schema.as_deref(),
-                                validation,
-                                self.source.strings(),
-                            )?;
-                        }
-                    }
+                    validate_tree(
+                        sec_builder.dst,
+                        &mut sec_builder.made,
+                        doc_node,
+                        validation,
+                        self.host,
+                    )?;
                     if self
                         .host
                         .secondary
@@ -5119,6 +5208,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
         use_attribute_sets: &[OwnedName],
         body: &[Instruction],
         namespaces: bool,
+        validation: &ValidationSpec,
         ctx: &DynamicContext<'d, 'g>,
         mode: &ModeName,
         tunnel_params: &[(OwnedName, Sequence)],
@@ -5130,13 +5220,14 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                 match view.kind(*id) {
                     Some(XdmNodeKind::Document) => self.emit_document(
                         body,
+                        validation,
                         ctx,
                         mode,
                         tunnel_params,
                         builder,
                     ),
                     Some(XdmNodeKind::Element) => {
-                        builder.open_copy(&view, *id, namespaces)?;
+                        let el = builder.open_copy(&view, *id, namespaces)?;
                         let mut seen_sets = Vec::new();
                         self.apply_attribute_sets(
                             use_attribute_sets,
@@ -5154,17 +5245,30 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                             builder,
                         )?;
                         builder.close_element();
-                        Ok(())
+                        validate_node(
+                            builder.dst,
+                            &mut builder.made,
+                            el,
+                            validation,
+                            true,
+                            self.host,
+                        )
                     }
                     Some(XdmNodeKind::Attribute) => {
-                        let name = view.node_name(*id).unwrap().to_owned();
-                        let val = match view.exi_value(*id) {
-                            Some(v) => v.to_owned(),
-                            None => exi::OwnedValue::Str(
-                                view.string_value(*id).into_boxed_str(),
-                            ),
-                        };
-                        builder.emit_attribute(name, val)
+                        builder.copy_attribute(&view, *id)?;
+                        let parent = builder.current().id;
+                        let copy = view.node_name(*id).and_then(|name| {
+                            builder.dst.attribute_node(parent, name)
+                        });
+                        let Some(copy) = copy else { return Ok(()) };
+                        validate_node(
+                            builder.dst,
+                            &mut builder.made,
+                            copy,
+                            validation,
+                            false,
+                            self.host,
+                        )
                     }
                     Some(XdmNodeKind::Text) => {
                         if let Some(v) = view.exi_value(*id) {
@@ -5243,6 +5347,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
         seq: &Sequence,
         namespaces: bool,
         accumulators: bool,
+        validation: &ValidationSpec,
         ctx: &DynamicContext<'_, 'g>,
         builder: &mut ResultBuilder<'_, 'g>,
     ) -> Result<Sequence> {
@@ -5257,7 +5362,13 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
             if matches!(item, Item::Node(_)) {
                 builder.charge_node()?;
             }
-            let copy = copy_item(item, namespaces, ctx, self.source)?;
+            let copy = copy_item(
+                item,
+                namespaces,
+                Some((validation, self.host)),
+                ctx,
+                self.source,
+            )?;
             if accumulators {
                 self.host.cache.record_copy(&copy, item);
             }
@@ -5269,12 +5380,14 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
     fn emit_document(
         &mut self,
         body: &[Instruction],
+        validation: &ValidationSpec,
         ctx: &DynamicContext<'d, 'g>,
         mode: &ModeName,
         tunnels: &[(OwnedName, Sequence)],
         builder: &mut ResultBuilder<'_, 'g>,
     ) -> Result<()> {
-        if builder.stack.len() != 1 || builder.raw.is_none() {
+        let inside = builder.stack.len() != 1 || builder.raw.is_none();
+        if inside && !checked(validation) {
             return self.exec_body(body, ctx, mode, tunnels, builder);
         }
         let mut doc = Document::new(self.source.strings());
@@ -5290,14 +5403,16 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
             }],
             sequence_root: false,
             raw: None,
+            separator: None,
             node_count: 0,
-            isolated: Vec::new(),
-            types: BTreeMap::new(),
+            made: Detached::default(),
+            keep_types: true,
             text_modes: BTreeMap::new(),
             preserve: true,
             max_nodes: builder.max_nodes.saturating_sub(builder.node_count),
         };
         self.exec_body(body, ctx, mode, tunnels, &mut temp)?;
+        validate_tree(temp.dst, &mut temp.made, id, validation, self.host)?;
         builder.node_count += temp.node_count;
         let detached = temp.detached();
         let root = doc.document_node();
@@ -5338,9 +5453,10 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
             }],
             sequence_root: true,
             raw: Some(RawSequence::default()),
+            separator: None,
             node_count: 0,
-            isolated: Vec::new(),
-            types: BTreeMap::new(),
+            made: Detached::default(),
+            keep_types: true,
             text_modes: BTreeMap::new(),
             preserve: true,
             max_nodes,
@@ -5390,6 +5506,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                             &[],
                             &[],
                             true,
+                            &PRESERVE,
                             ctx,
                             mode,
                             tunnel_params,
@@ -5474,9 +5591,10 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                 }],
                 sequence_root: false,
                 raw: None,
+                separator: None,
                 node_count: 0,
-                isolated: Vec::new(),
-                types: BTreeMap::new(),
+                made: Detached::default(),
+                keep_types: true,
                 text_modes: BTreeMap::new(),
                 preserve: true,
                 max_nodes: builder
@@ -5536,14 +5654,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
         let children: Vec<NodeId> = staged.children(root).collect();
         let made = !attrs.is_empty() || !children.is_empty();
         for attr in attrs {
-            if let Some(name) = view.node_name(attr) {
-                builder.emit_attribute(
-                    name.to_owned(),
-                    exi::OwnedValue::Str(
-                        staged.content(attr).into_boxed_str(),
-                    ),
-                )?;
-            }
+            builder.copy_attribute(&view, attr)?;
         }
         for part in parts {
             match part {
@@ -5604,9 +5715,10 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
             }],
             sequence_root: false,
             raw: None,
+            separator: None,
             node_count: 0,
-            isolated: Vec::new(),
-            types: BTreeMap::new(),
+            made: Detached::default(),
+            keep_types: true,
             text_modes: BTreeMap::new(),
             preserve: true,
             max_nodes: builder.max_nodes.saturating_sub(builder.node_count),
@@ -5618,14 +5730,8 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
             builder.emit_namespace(prefix, uri)?;
         }
         for attr in view.attributes(root) {
-            let value = staged.content(attr);
-            if let (Some(name), false) =
-                (view.node_name(attr), value.is_empty())
-            {
-                builder.emit_attribute(
-                    name.to_owned(),
-                    exi::OwnedValue::Str(value.into_boxed_str()),
-                )?;
+            if !staged.content(attr).is_empty() {
+                builder.copy_attribute(&view, attr)?;
             }
         }
         for c in staged.children(root) {
@@ -5794,9 +5900,12 @@ fn catch_context<'d, 'g>(
 
 /// A copy of an item on its own (XSLT 4.0 §11.9.2): a node is the root
 /// of a new tree, with the base URI it had.
+///
+/// `validation` says which types it has. `None` keeps them.
 fn copy_item<'g>(
     item: &Item,
     namespaces: bool,
+    validation: Option<(&ValidationSpec, &XsltHost<'_, '_, 'g>)>,
     ctx: &DynamicContext<'_, 'g>,
     source: &Document<'g>,
 ) -> Result<Item> {
@@ -5806,22 +5915,32 @@ fn copy_item<'g>(
     let view = ctx.view(*doc)?;
     let base = node_base(node, ctx)?;
     let mut dst = Document::new(source.strings());
-    let mut isolated = Vec::new();
-    let mut graft =
-        Graft { dst: &mut dst, isolated: &mut isolated, preserve: namespaces };
+    let mut made = Detached::default();
     let document = view.kind(*id) == Some(XdmNodeKind::Document);
-    let copy = if document {
-        let root = fragment_root(graft.dst)?;
-        for child in view.children(*id) {
-            graft.copy(&view, child, Some(root), view.isolated(child))?;
+    let root = if document { Some(fragment_root(&mut dst)?) } else { None };
+    let nodes = if document { view.children(*id) } else { vec![*id] };
+    let mut copy = dst.document_node();
+    for node in nodes {
+        let mut graft =
+            Graft { dst: &mut dst, made: &mut made, preserve: namespaces };
+        let isolate = document && view.isolated(node);
+        let new = graft.copy(&view, node, root, isolate)?;
+        made.copy_types(&view, node, &dst, new, true);
+        if !document {
+            copy = new;
         }
-        graft.dst.document_node()
-    } else {
-        graft.copy(&view, *id, None, false)?
-    };
-    let detached = Detached { holder: false, isolated, ..Default::default() };
-    let doc =
-        ctx.docs().store_detached(dst, document, base.as_deref(), detached);
+    }
+    if let Some((spec, host)) = validation {
+        match root {
+            Some(root) => {
+                validate_tree(&mut dst, &mut made, root, spec, host)?
+            }
+            None => {
+                validate_node(&mut dst, &mut made, copy, spec, false, host)?;
+            }
+        }
+    }
+    let doc = ctx.docs().store_detached(dst, document, base.as_deref(), made);
     Ok(Item::Node(Node::dom(doc, copy)))
 }
 
@@ -5847,10 +5966,10 @@ fn snapshot<'g>(
     let deep = attribute.is_none() && matches!(node, Node::Dom { .. });
     let mut path = view.ancestors(pivot);
     if path.is_empty() && deep {
-        return copy_item(item, true, ctx, source);
+        return copy_item(item, true, None, ctx, source);
     }
     let mut dst = Document::new(source.strings());
-    let mut isolated = Vec::new();
+    let mut made = Detached::default();
     let top = path.last().copied().unwrap_or(pivot);
     let document = view.kind(top) == Some(XdmNodeKind::Document);
     let mut at = if document { Some(fragment_root(&mut dst)?) } else { None };
@@ -5869,7 +5988,7 @@ fn snapshot<'g>(
         if let Some(at) = at {
             dst.append_child(at, copy)?;
         }
-        Graft { dst: &mut dst, isolated: &mut isolated, preserve: true }
+        Graft { dst: &mut dst, made: &mut made, preserve: true }
             .declare(&view, el, copy, false)?;
         for a in view.attributes(el) {
             let src = view.document();
@@ -5880,13 +5999,14 @@ fn snapshot<'g>(
             );
             dst.set_attribute_value(copy, name.to_owned().as_name(), value)?;
         }
+        made.copy_types(&view, el, &dst, copy, false);
         at = Some(copy);
     }
     let mut result = at.unwrap_or(dst.document_node());
     if deep {
-        result =
-            Graft { dst: &mut dst, isolated: &mut isolated, preserve: true }
-                .copy(&view, pivot, at, false)?;
+        result = Graft { dst: &mut dst, made: &mut made, preserve: true }
+            .copy(&view, pivot, at, false)?;
+        made.copy_types(&view, pivot, &dst, result, true);
     }
     let name = attribute.and_then(|a| view.node_name(a));
     if let Some(name) = name {
@@ -5898,9 +6018,7 @@ fn snapshot<'g>(
         result = found.unwrap_or(result);
     }
     let base = node_base(&Node::dom(node.doc_id(), top), ctx)?;
-    let detached = Detached { holder: false, isolated, ..Default::default() };
-    let doc =
-        ctx.docs().store_detached(dst, document, base.as_deref(), detached);
+    let doc = ctx.docs().store_detached(dst, document, base.as_deref(), made);
     Ok(Item::Node(match node {
         Node::Namespace(ns) => {
             Node::namespace(doc, result, ns.prefix(), ns.uri())
@@ -6314,32 +6432,30 @@ fn eval_seq_body<'d, 'g>(
                 out.push(Item::Map(Rc::new(map)));
             }
             Instruction::Array(body) => {
-                let mut members = Vec::new();
-                for part in body {
-                    match part {
-                        Instruction::ArrayMember(value) => members.push(
-                            eval_seq_body(value, &mut ctx.clone(), host)?,
-                        ),
-                        _ => members.extend(
-                            eval_seq_body(
-                                core::slice::from_ref(part),
-                                &mut ctx.clone(),
-                                host,
-                            )?
-                            .into_iter()
-                            .map(Sequence::one),
-                        ),
-                    }
-                }
+                let items = eval_seq_body(body, &mut ctx.clone(), host)?;
+                let members = match jvalues(&items, ErrorCode::Xtte4060)? {
+                    Some(members) => members,
+                    None => items.into_iter().map(Sequence::one).collect(),
+                };
                 out.push(Item::Array(Rc::new(XdmArray::from_members(
                     members,
                 ))));
             }
-            Instruction::ArrayMember(value) => {
-                let member = eval_seq_body(value, &mut ctx.clone(), host)?;
-                out.push(Item::Array(Rc::new(XdmArray::from_members(vec![
-                    member,
-                ]))));
+            Instruction::ArrayMember { body, each } => {
+                let value = eval_seq_body(body, &mut ctx.clone(), host)?;
+                let member = match jvalues(&value, ErrorCode::Xtte4060)? {
+                    Some(values) if *each && values.len() != 1 => {
+                        return Err(Error::new(
+                            ErrorCode::Xtde4060,
+                            "an item of xsl:array/@for-each gives one member",
+                        ));
+                    }
+                    Some(values) => values
+                        .into_iter()
+                        .fold(Sequence::empty(), Sequence::concat),
+                    None => value,
+                };
+                out.push(Item::JNode(crate::xdm::JNode::root(member)));
             }
             Instruction::Document(body, validation) => {
                 let mut doc = Document::new(host.source.strings());
@@ -6355,9 +6471,10 @@ fn eval_seq_body<'d, 'g>(
                     }],
                     sequence_root: false,
                     raw: None,
+                    separator: None,
                     node_count: 0,
-                    isolated: Vec::new(),
-                    types: BTreeMap::new(),
+                    made: Detached::default(),
+                    keep_types: true,
                     text_modes: BTreeMap::new(),
                     preserve: true,
                     max_nodes: host.max_output_nodes,
@@ -6378,19 +6495,13 @@ fn eval_seq_body<'d, 'g>(
                     &ambient.tunnels,
                     &mut builder,
                 )?;
-                if let Some(root) = builder.dst.first_element_child(doc_node) {
-                    if validation.validation.is_some()
-                        || validation.type_name.is_some()
-                    {
-                        apply_validation(
-                            &mut builder,
-                            root,
-                            host.sheet.schema.as_deref(),
-                            validation,
-                            host.source.strings(),
-                        )?;
-                    }
-                }
+                validate_tree(
+                    builder.dst,
+                    &mut builder.made,
+                    doc_node,
+                    validation,
+                    host,
+                )?;
                 let detached = builder.detached();
                 let root = doc.document_node();
                 let id = ctx.docs().store_detached(
@@ -7134,9 +7245,10 @@ fn apply_templates_call<'d, 'g>(
         }],
         sequence_root: true,
         raw: Some(RawSequence::default()),
+        separator: None,
         node_count: 0,
-        isolated: Vec::new(),
-        types: BTreeMap::new(),
+        made: Detached::default(),
+        keep_types: true,
         text_modes: BTreeMap::new(),
         preserve: true,
         max_nodes: host.max_output_nodes,
@@ -7490,9 +7602,10 @@ fn var_value<'d, 'g>(
                 }],
                 sequence_root: false,
                 raw: None,
+                separator: None,
                 node_count: 0,
-                isolated: Vec::new(),
-                types: BTreeMap::new(),
+                made: Detached::default(),
+                keep_types: true,
                 text_modes: BTreeMap::new(),
                 preserve: true,
                 max_nodes: host.max_output_nodes,
@@ -7862,119 +7975,223 @@ fn build_dynamic_qname(
     Ok(q)
 }
 
-fn strip_subtree_types(
-    doc: &Document<'_>,
-    id: NodeId,
-    types: &mut BTreeMap<NodeId, OwnedName>,
-) {
-    types.remove(&id);
-    for a in doc.attributes(id) {
-        types.remove(&a);
-    }
-    for c in doc.children(id) {
-        if doc.kind(c) == exi::dom::NodeKind::Element {
-            strip_subtree_types(doc, c, types);
-        }
-    }
+/// Keeps the types of a copied node.
+const PRESERVE: ValidationSpec =
+    ValidationSpec { validation: Some(Validation::Preserve), type_name: None };
+
+/// Whether a specification asks for validation.
+fn checked(spec: &ValidationSpec) -> bool {
+    spec.type_name.is_some()
+        || matches!(
+            spec.validation,
+            Some(Validation::Strict | Validation::Lax)
+        )
 }
 
-fn validate_attribute_value(
+type AttributeType =
+    (Option<OwnedName>, Option<exi::grammar::informed::SimpleTypeId>);
+
+/// The type of an attribute, by the `type` or `validation` attribute
+/// that made or copied it (XSLT 4.0 §25.4).
+fn attribute_type(
     name: &OwnedName,
     value: &str,
-    schema: Option<&exi::grammar::GrammarSet>,
+    schema: Option<&Arc<exi::grammar::GrammarSet>>,
     spec: &ValidationSpec,
-) -> Result<Option<OwnedName>> {
-    if spec.validation.is_none() && spec.type_name.is_none() {
-        return Ok(None);
-    }
-    if matches!(
-        spec.validation,
-        Some(Validation::Preserve | Validation::Strip)
-    ) {
-        return Ok(None);
-    }
-    if let Some(tname) = &spec.type_name {
-        let q = tname.as_name();
-        if q.uri() == "http://www.w3.org/2001/XMLSchema" {
-            if matches!(
-                q.local_name(),
-                "anySimpleType" | "anyAtomicType" | "untypedAtomic"
-            ) {
-                return Ok(Some(tname.clone()));
-            }
-            Atomic::parse_xs(q.local_name(), value)
-                .map_err(|e| Error::new(ErrorCode::Xtte1540, e.to_string()))?;
-            return Ok(Some(tname.clone()));
+) -> Result<AttributeType> {
+    let fail = |code, e: exi::Error| Error::new(code, e.to_string());
+    let builtin;
+    let set = match schema {
+        Some(s) => &**s,
+        None => {
+            #[cfg(feature = "xml")]
+            let types = exi::grammar::GrammarSet::builtin_types()
+                .map_err(|e| fail(ErrorCode::Xtte1540, e))?;
+            #[cfg(not(feature = "xml"))]
+            let types = exi::grammar::GrammarSet::schemaless();
+            builtin = types;
+            &builtin
         }
-        let s = schema.ok_or_else(|| {
-            Error::new(ErrorCode::Xtte1540, "no schema for attribute type")
-        })?;
-        let st = s
-            .simple_type_id(q.uri(), q.local_name())
-            .ok_or_else(|| Error::new(ErrorCode::Xtte1540, "unknown type"))?;
-        s.check_simple_value(st, value)
-            .map_err(|e| Error::new(ErrorCode::Xtte1540, e.to_string()))?;
-        return Ok(Some(tname.clone()));
-    }
-    let Some(s) = schema else {
-        return match spec.validation {
-            Some(Validation::Strict) => Err(Error::new(
-                ErrorCode::Xtte1510,
-                "no global declaration for attribute",
-            )),
-            _ => Ok(None),
-        };
     };
-    let n = name.as_name();
-    match s.global_attribute(n.uri(), n.local_name()) {
-        Some((st, tname)) => {
-            let code = match spec.validation {
-                Some(Validation::Strict) => ErrorCode::Xtte1510,
-                _ => ErrorCode::Xtte1515,
-            };
-            s.check_simple_value(st, value)
-                .map_err(|e| Error::new(code, e.to_string()))?;
-            Ok(tname)
-        }
-        None if spec.validation == Some(Validation::Strict) => {
-            Err(Error::new(
-                ErrorCode::Xtte1510,
-                "no global declaration for attribute",
-            ))
-        }
-        None => Ok(None),
-    }
-}
-
-fn apply_validation(
-    builder: &mut ResultBuilder<'_, '_>,
-    id: NodeId,
-    schema: Option<&exi::grammar::GrammarSet>,
-    spec: &ValidationSpec,
-    strings: &GlobalStrings,
-) -> Result<()> {
-    if spec.validation.is_none() && spec.type_name.is_none() {
-        return Ok(());
-    }
-    match spec.validation {
-        Some(Validation::Preserve) => return Ok(()),
-        Some(Validation::Strip) => {
-            strip_subtree_types(builder.dst, id, &mut builder.types);
+    // A name in the value would depend on namespaces.
+    let named = |ty: &OwnedName| {
+        let q = ty.as_name();
+        let name = ["QName", "NOTATION"].into_iter().any(|n| {
+            q.is(XS_NS, n)
+                || set.derives_from(q.uri(), q.local_name(), XS_NS, n)
+        });
+        if !name {
             return Ok(());
         }
-        _ => {}
-    }
-    if let Some(name) = checks_nothing(spec) {
-        if name.as_name().local_name() == "untyped" {
-            strip_subtree_types(builder.dst, id, &mut builder.types);
+        Err(Error::new(
+            ErrorCode::Xtte1545,
+            "an attribute without an element cannot be validated as a name",
+        ))
+    };
+    if let Some(ty) = &spec.type_name {
+        named(ty)?;
+        let q = ty.as_name();
+        if let Some(id) = set.simple_type_id(q.uri(), q.local_name()) {
+            set.check_simple_value(id, value)
+                .map_err(|e| fail(ErrorCode::Xtte1540, e))?;
+            return Ok((Some(ty.clone()), schema.map(|_| id)));
         }
-        builder.types.insert(id, name.clone());
+        if q.uri() != XS_NS {
+            return Err(Error::new(ErrorCode::Xtte1540, "unknown type"));
+        }
+        if !matches!(
+            q.local_name(),
+            "anySimpleType" | "anyAtomicType" | "untypedAtomic"
+        ) {
+            Atomic::parse_xs(q.local_name(), value)
+                .map_err(|e| Error::new(ErrorCode::Xtte1540, e.to_string()))?;
+        }
+        return Ok((Some(ty.clone()), None));
+    }
+    let strict = spec.validation == Some(Validation::Strict);
+    let n = name.as_name();
+    let Some((id, ty)) = set.global_attribute(n.uri(), n.local_name()) else {
+        if strict {
+            return Err(Error::new(
+                ErrorCode::Xtte1512,
+                "no global declaration for attribute",
+            ));
+        }
+        return Ok((None, None));
+    };
+    if let Some(ty) = &ty {
+        named(ty)?;
+    }
+    let code = if strict { ErrorCode::Xtte1510 } else { ErrorCode::Xtte1515 };
+    set.check_simple_value(id, value).map_err(|e| fail(code, e))?;
+    Ok((ty, schema.map(|_| id)))
+}
+
+/// Gives an element or attribute the types that `spec` asks for (XSLT
+/// 4.0 §25.4.1). Without `spec` it is untyped. `new` is for a node that
+/// an instruction made, and not copied with its content.
+fn validate_node(
+    doc: &mut Document<'_>,
+    made: &mut Detached,
+    id: NodeId,
+    spec: &ValidationSpec,
+    new: bool,
+    host: &XsltHost<'_, '_, '_>,
+) -> Result<()> {
+    let attribute = match doc.kind(id) {
+        exi::dom::NodeKind::Element => false,
+        exi::dom::NodeKind::Attribute => true,
+        _ => return Ok(()),
+    };
+    if spec.validation == Some(Validation::Preserve) {
+        if new && !attribute {
+            let any = OwnedName::new(XS_NS, "anyType").with_prefix("xs");
+            made.types.insert(id, any);
+        }
         return Ok(());
     }
-    let res = validate_element(builder.dst, id, schema, spec, strings)?;
-    builder
-        .types
-        .extend(res.element_types.into_iter().chain(res.attribute_types));
+    made.strip_types(doc, id);
+    if !checked(spec) {
+        return Ok(());
+    }
+    let schema = host.sheet.schema.as_ref();
+    if attribute {
+        let Some(name) = doc.name(id).map(|n| n.to_owned()) else {
+            return Ok(());
+        };
+        let (name, ty) =
+            attribute_type(&name, &doc.content(id), schema, spec)?;
+        made.types.extend(name.map(|name| (id, name)));
+        if let Some(ty) = ty {
+            made.schema.clone_from(&host.sheet.schema);
+            made.type_ids.insert(id, SchemaType::Simple(ty));
+        }
+        return Ok(());
+    }
+    if let Some(name) = checks_nothing(spec) {
+        let simple = name.as_name().local_name().ends_with("Type")
+            && name.as_name().local_name() != "anyType"
+            || name.as_name().local_name() == "untypedAtomic";
+        let element = exi::dom::NodeKind::Element;
+        if simple && doc.children(id).any(|c| doc.kind(c) == element) {
+            return Err(Error::new(
+                ErrorCode::Xtte1540,
+                "an element in the content of a simple type",
+            ));
+        }
+        made.types.insert(id, name.clone());
+        return Ok(());
+    }
+    let strings = host.source.strings();
+    let found =
+        validate_element(doc, id, schema.map(|s| &**s), spec, strings)?;
+    made.add_types(Detached::validated(found, schema.cloned()));
+    Ok(())
+}
+
+/// Gives the nodes of a document the types that `spec` asks for (XSLT
+/// 4.0 §25.4.2). `root` holds the document's children.
+fn validate_tree(
+    doc: &mut Document<'_>,
+    made: &mut Detached,
+    root: NodeId,
+    spec: &ValidationSpec,
+    host: &XsltHost<'_, '_, '_>,
+) -> Result<()> {
+    use exi::dom::NodeKind::{Element, Text};
+    let children = |doc: &Document<'_>, kind| -> Vec<NodeId> {
+        doc.children(root).filter(|&n| doc.kind(n) == kind).collect()
+    };
+    let elements = children(doc, Element);
+    if checked(spec)
+        && (elements.len() != 1 || !children(doc, Text).is_empty())
+    {
+        return Err(Error::new(
+            ErrorCode::Xtte1550,
+            "a validated document needs one element and no text",
+        ));
+    }
+    for el in elements {
+        validate_node(doc, made, el, spec, false, host)?;
+    }
+    if checked(spec) {
+        check_ids(doc, made)?;
+    }
+    Ok(())
+}
+
+/// Checks that each `xs:ID` in a validated document is unique, and that
+/// each `xs:IDREF` has one.
+fn check_ids(doc: &Document<'_>, made: &Detached) -> Result<()> {
+    let is = |ty: &OwnedName, local: &str| {
+        let q = ty.as_name();
+        q.is(XS_NS, local)
+            || made.schema.as_ref().is_some_and(|s| {
+                s.derives_from(q.uri(), q.local_name(), XS_NS, local)
+            })
+    };
+    let (mut ids, mut refs) = (BTreeMap::new(), Vec::new());
+    for (&node, ty) in &made.types {
+        if is(ty, "ID") {
+            // Two nodes of one element may give the same ID.
+            let owner = doc.parent(node);
+            let id = doc.content(node).trim().to_string();
+            if ids.insert(id, owner).is_some_and(|old| old != owner) {
+                return Err(Error::new(ErrorCode::Xtte1555, "duplicate ID"));
+            }
+        } else if is(ty, "IDREF") || is(ty, "IDREFS") {
+            refs.push(node);
+        }
+    }
+    for node in refs {
+        let text = doc.content(node);
+        if text.split_ascii_whitespace().any(|r| !ids.contains_key(r)) {
+            return Err(Error::new(
+                ErrorCode::Xtte1555,
+                "IDREF without an ID",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -7985,7 +8202,7 @@ fn checks_nothing(spec: &ValidationSpec) -> Option<&OwnedName> {
         n.uri() == "http://www.w3.org/2001/XMLSchema"
             && matches!(
                 n.local_name(),
-                "untyped" | "anyType" | "anySimpleType"
+                "untyped" | "anyType" | "anySimpleType" | "untypedAtomic"
             )
     })
 }
@@ -8044,9 +8261,9 @@ fn validate_element(
             let code = if expected_type.is_some() {
                 ErrorCode::Xtte1540
             } else if mode == exi::validate::ValidationMode::Lax {
-                ErrorCode::Xtte1512
+                ErrorCode::Xtte1515
             } else if msg.contains("undeclared root element") {
-                ErrorCode::Xtte1550
+                ErrorCode::Xtte1512
             } else {
                 ErrorCode::Xtte1510
             };
@@ -8075,38 +8292,15 @@ fn validated_document<'g>(
     let mut doc = source.try_clone()?;
     let mut detached = Detached::default();
     if spec.validation != Some(Validation::Strip) {
-        let only = |kind| {
-            doc.children(doc.document_node())
-                .filter(|n| doc.kind(*n) == kind)
-                .count()
-        };
-        let root = doc.root().filter(|_| {
-            only(exi::dom::NodeKind::Element) == 1
-                && only(exi::dom::NodeKind::Text) == 0
-        });
-        let root = root.ok_or_else(|| {
-            Error::new(
-                ErrorCode::Xtte1550,
-                "a validated document needs one element and no text",
-            )
-        })?;
-        if let Some(name) = checks_nothing(spec) {
-            detached.types.insert(root, name.clone());
-        } else {
-            let schema = host.sheet.schema.clone();
-            let strings = host.source.strings();
-            let found = validate_element(
-                &mut doc,
-                root,
-                schema.as_deref(),
-                spec,
-                strings,
-            )?;
-            if let Some(schema) = &schema {
-                crate::xdm::tree::strip_element_only(&mut doc, &found, schema);
-            }
-            // `input-type-annotations` has no effect here (§18.1).
-            detached = Detached::validated(found, schema);
+        let root = doc.document_node();
+        validate_tree(&mut doc, &mut detached, root, spec, host)?;
+        if let Some(schema) = &host.sheet.schema {
+            let elements =
+                detached.type_ids.iter().filter_map(|(&n, ty)| match ty {
+                    SchemaType::Type(ty) => Some((n, *ty)),
+                    SchemaType::Simple(_) => None,
+                });
+            strip_element_only(&mut doc, elements, schema);
         }
     }
     Ok(ctx.docs().store_detached(doc, false, None, detached))

@@ -2,6 +2,34 @@
 
 All notable changes to `exege` are documented in this file.
 
+## Unreleased
+
+### Added
+
+- XSLT: `xsl:array/@for-each`, `item-separator` for results that are
+  built as a tree, and `fn:unparsed-entity-uri` and
+  `fn:unparsed-entity-public-id` for entities of the internal subset.
+- XSLT: forwards-compatible mode ignores unknown declarations and uses
+  `xsl:fallback` for unknown instructions.
+
+### Changed
+
+- XSLT: nodes that are copied keep their types, as `validation` and
+  `default-validation` say. A result made without validation is untyped.
+- XSLT: `xsl:array-member` returns a JNode. `xsl:array` takes the values
+  of JNodes as its members.
+- XSLT: an error in a pattern means that the pattern does not match.
+
+### Fixed
+
+- XSLT: validation of documents and attributes, and the codes of its
+  errors: `XTTE1510`, `XTTE1512`, `XTTE1515`, `XTTE1540`, `XTTE1545`,
+  `XTTE1550` and `XTTE1555`.
+- XSLT: patterns match a node without a parent as the `child-or-top`
+  axis says, `//a` needs a document, and a type raises the default
+  priority.
+- `document-node(element(a))` needs exactly one element and no text.
+
 ## 0.7.1 - 2026-12-29
 
 ### Fixed

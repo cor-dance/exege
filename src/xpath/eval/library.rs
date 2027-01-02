@@ -25,7 +25,7 @@ mod csv;
 mod dates;
 mod deep_equal;
 #[cfg(feature = "xml")]
-pub(super) mod dtd;
+pub(crate) mod dtd;
 mod elements;
 mod entities;
 #[cfg(all(feature = "std", not(target_os = "unknown")))]

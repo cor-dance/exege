@@ -652,14 +652,17 @@ pub(super) fn matches(
                     && subtype_ctx(r, ret, Some(&ctx.static_ctx)));
             }
             Some(Callable::Inline { params: actual, ret: r, .. }) => {
-                let default = any();
-                return Ok(actual.iter().zip(params).all(|((_, a), b)| {
-                    fits(b, a.as_ref().unwrap_or(&default), ctx)
-                }) && subtype_ctx(
-                    r.as_ref().unwrap_or(&default),
-                    ret,
-                    Some(&ctx.static_ctx),
-                ));
+                let sc = &ctx.static_ctx;
+                let declared = |t: &Option<SequenceType>| match t {
+                    Some(t) => sc.expand_sequence_type(t),
+                    None => Ok(any()),
+                };
+                for ((_, a), b) in actual.iter().zip(params) {
+                    if !fits(b, &declared(a)?, ctx) {
+                        return Ok(false);
+                    }
+                }
+                return Ok(subtype_ctx(&declared(r)?, ret, Some(sc)));
             }
             Some(Callable::Partial { target, bound }) => {
                 let Item::Function(f) = target else { return Ok(true) };

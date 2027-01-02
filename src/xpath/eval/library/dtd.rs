@@ -730,6 +730,38 @@ pub(in crate::xpath::eval) fn ids(subset: &str) -> Option<IdTypes> {
     (!typed.is_empty()).then_some(IdTypes(typed))
 }
 
+/// The public and system identifiers of an unparsed entity that an
+/// internal subset declares.
+#[cfg(feature = "xslt")]
+pub(crate) fn unparsed(
+    subset: &str,
+    name: &str,
+) -> Option<(Option<String>, String)> {
+    let mut r = Reader {
+        fetch: &|_| None,
+        parameters: BTreeMap::new(),
+        entities: BTreeSet::new(),
+        declarations: Vec::new(),
+        size: 0,
+    };
+    let _ = r.subset(subset, None, false, 0);
+    // The reader keeps the first declaration of a name.
+    r.declarations.iter().find_map(|d| {
+        let s = d.strip_prefix("<!ENTITY")?.trim_start_matches(is_space);
+        let id = s.strip_prefix(name)?;
+        let id = id.strip_prefix(is_space)?.trim_start_matches(is_space);
+        let (uri, after) = system(id)?;
+        if !after.trim_start_matches(is_space).starts_with("NDATA") {
+            return None;
+        }
+        let public = id.strip_prefix("PUBLIC").and_then(literal);
+        let public = public.map(|(p, _)| {
+            p.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+        });
+        Some((public, uri.to_string()))
+    })
+}
+
 /// Names seen while validating.
 #[derive(Default)]
 struct Ids {

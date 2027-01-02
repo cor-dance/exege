@@ -114,7 +114,7 @@ use crate::xpath::parser::{MAX_NESTING, parse, parse_nested};
 use crate::{Error, ErrorCode, Result};
 
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
-const XS_NS: &str = "http://www.w3.org/2001/XMLSchema";
+pub(crate) const XS_NS: &str = "http://www.w3.org/2001/XMLSchema";
 pub(crate) const FN_NS: &str = "http://www.w3.org/2005/xpath-functions";
 const MAP_NS: &str = "http://www.w3.org/2005/xpath-functions/map";
 const ARRAY_NS: &str = "http://www.w3.org/2005/xpath-functions/array";
@@ -4538,16 +4538,29 @@ pub(crate) fn match_node_test(
             }
             match inner {
                 None => true,
-                Some(sub) => view.children(*id).into_iter().any(|c| {
-                    view.kind(c) == Some(XdmNodeKind::Element)
-                        && match_node_test(
+                // One element, and no text (XPath 4.0 §3.2.7.1).
+                Some(sub) => {
+                    let mut found = None;
+                    for c in view.children(*id) {
+                        match view.kind(c) {
+                            Some(XdmNodeKind::Text) => return false,
+                            Some(XdmNodeKind::Element) if found.is_some() => {
+                                return false;
+                            }
+                            Some(XdmNodeKind::Element) => found = Some(c),
+                            _ => {}
+                        }
+                    }
+                    found.is_some_and(|c| {
+                        match_node_test(
                             Axis::Child,
                             sub,
                             &Node::dom(view.doc_id(), c),
                             view,
                             sc,
                         )
-                }),
+                    })
+                }
             }
         }
         NodeTest::Typed { test, type_name, nillable } => {

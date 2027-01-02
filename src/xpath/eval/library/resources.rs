@@ -1206,7 +1206,7 @@ fn validate_doc(
     let res = doc
         .validate_node(el, &grammars, mode, expected_type)
         .map_err(|e| invalid(e.to_string()))?;
-    strip_element_only(doc, &res, &schema);
+    strip_element_only(doc, res.element_type_ids.iter().copied(), &schema);
     Ok(Detached::validated(res, Some(schema.clone())))
 }
 

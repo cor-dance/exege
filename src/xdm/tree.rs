@@ -1362,7 +1362,10 @@ impl<'d, 'g> TreeView<'d, 'g> {
             return false;
         }
         let typed = match self.type_annotation(id) {
-            Some(t) => !t.as_name().is(XS_NS, "untyped"),
+            // Neither says that the element was validated.
+            Some(t) => !["untyped", "anyType"]
+                .into_iter()
+                .any(|n| t.as_name().is(XS_NS, n)),
             None => self.schema_type(id).is_some(),
         };
         if !typed {
@@ -1526,6 +1529,84 @@ impl Detached {
     }
 }
 
+/// What XSLT does with the types of nodes it copies and validates.
+#[cfg(feature = "xslt")]
+impl Detached {
+    /// Takes the types that validation gave some nodes, in place of
+    /// those they had.
+    pub(crate) fn add_types(&mut self, found: Detached) {
+        self.types.extend(found.types);
+        self.type_ids.extend(found.type_ids);
+        self.schema = found.schema.or(self.schema.take());
+    }
+
+    /// Gives a copy of a node the node's type, and its attributes
+    /// theirs. `deep` includes the elements below.
+    pub(crate) fn copy_types(
+        &mut self,
+        view: &TreeView<'_, '_>,
+        id: NodeId,
+        doc: &Document<'_>,
+        copy: NodeId,
+        deep: bool,
+    ) {
+        let Some(from) = view.detached.filter(|d| !d.has_no_types()) else {
+            return;
+        };
+        if self.schema.is_none() {
+            self.schema.clone_from(&from.schema);
+        }
+        // The ids of types are numbers in one schema.
+        let same = match (&self.schema, &from.schema) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        let src = view.document();
+        let mut left = Vec::from([(id, copy)]);
+        while let Some((id, copy)) = left.pop() {
+            let attributes = src.attributes(id).zip(doc.attributes(copy));
+            for (id, copy) in core::iter::once((id, copy)).chain(attributes) {
+                if let Some(name) = from.types.get(&id) {
+                    self.types.insert(copy, name.clone());
+                }
+                if let Some(ty) = from.type_ids.get(&id).filter(|_| same) {
+                    self.type_ids.insert(copy, *ty);
+                }
+            }
+            if deep {
+                let element = |d: &Document<'_>, n: &NodeId| {
+                    d.kind(*n) == NodeKind::Element
+                };
+                left.extend(
+                    src.children(id)
+                        .filter(|n| element(src, n))
+                        .zip(doc.children(copy).filter(|n| element(doc, n))),
+                );
+            }
+        }
+    }
+
+    /// Makes a node and all below it untyped.
+    pub(crate) fn strip_types(&mut self, doc: &Document<'_>, id: NodeId) {
+        if self.has_no_types() {
+            return;
+        }
+        let mut left = Vec::from([id]);
+        while let Some(id) = left.pop() {
+            self.types.remove(&id);
+            self.type_ids.remove(&id);
+            left.extend(doc.attributes(id));
+            if doc.kind(id) == NodeKind::Element {
+                left.extend(doc.children(id));
+            }
+        }
+    }
+
+    fn has_no_types(&self) -> bool {
+        self.types.is_empty() && self.type_ids.is_empty()
+    }
+}
+
 fn is_blank(s: &str) -> bool {
     s.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
 }
@@ -1535,10 +1616,10 @@ fn is_blank(s: &str) -> bool {
 /// 4.0 §6.7.4).
 pub(crate) fn strip_element_only(
     doc: &mut Document<'_>,
-    found: &ValidationResult,
+    elements: impl IntoIterator<Item = (NodeId, TypeId)>,
     schema: &GrammarSet,
 ) {
-    for &(element, ty) in &found.element_type_ids {
+    for (element, ty) in elements {
         if schema.type_content(ty) != Some(TypeContent::ElementOnly) {
             continue;
         }
@@ -2004,7 +2085,11 @@ impl<'d, 'g> DocSet<'d, 'g> {
         found: ValidationResult,
         schema: Arc<GrammarSet>,
     ) -> DocId {
-        strip_element_only(&mut doc, &found, &schema);
+        strip_element_only(
+            &mut doc,
+            found.element_type_ids.iter().copied(),
+            &schema,
+        );
         let id = self.add_owned(doc);
         self.set_validation(id, found, schema);
         id
