@@ -32,8 +32,8 @@ use exi::strings::GlobalStrings;
 
 use crate::xdm::tree::{SchemaType, strip_element_only};
 use crate::xdm::{
-    Atomic, AtomizationMode, Detached, DocId, DocSet, Item, Node, Sequence,
-    TreeView, XdmArray, XdmMap, XdmNodeKind,
+    Atomic, AtomizationMode, Detached, DocId, DocSet, Item, JNode, Node,
+    Sequence, TreeView, XdmArray, XdmMap, XdmNodeKind,
 };
 use crate::xpath::eval::XS_NS;
 use crate::xpath::eval::equal_values;
@@ -3592,16 +3592,59 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
             );
         }
         let rule = self.builtin_rule(mode)?;
-        if let Item::Atomic(a) = item {
-            match rule {
-                OnNoMatch::ShallowSkip | OnNoMatch::DeepSkip => (),
-                OnNoMatch::ShallowCopy | OnNoMatch::DeepCopy => {
-                    builder.emit_atomic(a)?
-                }
-                _ => builder.emit_text(&a.to_xpath_string())?,
+        let children = match (item, rule) {
+            (
+                Item::Atomic(a),
+                OnNoMatch::ShallowCopy | OnNoMatch::DeepCopy,
+            ) => return builder.emit_atomic(a),
+            (Item::Atomic(a), OnNoMatch::TextOnlyCopy) => {
+                return builder.emit_text(&a.to_xpath_string());
             }
+            (Item::JNode(n), OnNoMatch::ShallowCopy) => {
+                return self.copy_jnode(
+                    n,
+                    None,
+                    params,
+                    ctx,
+                    mode,
+                    tunnel_params,
+                    builder,
+                );
+            }
+            (_, OnNoMatch::ShallowCopy | OnNoMatch::DeepCopy) => {
+                return self.emit_items(
+                    &Sequence::one(item.clone()),
+                    ctx,
+                    mode,
+                    tunnel_params,
+                    builder,
+                );
+            }
+            (Item::JNode(n), OnNoMatch::TextOnlyCopy) => JNode::children(n),
+            (Item::JNode(n), OnNoMatch::DeepSkip) if n.parent().is_none() => {
+                JNode::children(n)
+            }
+            _ => Vec::new(),
+        };
+        let mut items: Vec<_> =
+            children.into_iter().map(Item::JNode).collect();
+        if let (
+            Item::Array(a),
+            OnNoMatch::TextOnlyCopy | OnNoMatch::ShallowSkip,
+        ) = (item, rule)
+        {
+            items =
+                a.members().iter().flat_map(|m| m.iter().cloned()).collect();
         }
-        Ok(())
+        self.apply_templates(
+            &items,
+            None,
+            mode,
+            params,
+            tunnel_params,
+            ctx,
+            builder,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4038,6 +4081,18 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                                 .map(|c| Item::from(Node::dom(*doc, c)))
                                 .collect(),
                             Some(Item::Node(_)) => Vec::new(),
+                            Some(Item::JNode(n)) => JNode::children(n)
+                                .into_iter()
+                                .map(Item::JNode)
+                                .collect(),
+                            Some(i @ (Item::Map(_) | Item::Array(_))) => {
+                                let root =
+                                    JNode::root(Sequence::one(i.clone()));
+                                JNode::children(&root)
+                                    .into_iter()
+                                    .map(Item::JNode)
+                                    .collect()
+                            }
                             _ => {
                                 return Err(Error::new(
                                     ErrorCode::Xtte0510,
@@ -5336,6 +5391,15 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                     _ => Ok(()),
                 }
             }
+            Item::JNode(node) => self.copy_jnode(
+                node,
+                Some(body),
+                &[],
+                ctx,
+                mode,
+                tunnel_params,
+                builder,
+            ),
             _ => self.emit_items(
                 &Sequence::one(item.clone()),
                 ctx,
@@ -5344,6 +5408,89 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
                 builder,
             ),
         }
+    }
+
+    /// `xsl:copy` of a JNode (XSLT 4.0 §11.9.1.2). Its array or map is
+    /// rebuilt from what `body` gives, or else from applying templates
+    /// to its children, as the built-in rule does. Any other value
+    /// stays as it is: the items of a sequence too, since `xsl:copy` of
+    /// an array or map returns it.
+    #[allow(clippy::too_many_arguments)]
+    fn copy_jnode(
+        &mut self,
+        node: &Rc<JNode>,
+        body: Option<&[Instruction]>,
+        params: &[(OwnedName, Sequence)],
+        ctx: &DynamicContext<'d, 'g>,
+        mode: &ModeName,
+        tunnel_params: &[(OwnedName, Sequence)],
+        builder: &mut ResultBuilder<'_, 'g>,
+    ) -> Result<()> {
+        let value = node.value();
+        let single = value.first().filter(|_| value.len() == 1);
+        let value = if let Some(Item::Map(_) | Item::Array(_)) = single {
+            let limit = builder.max_nodes.saturating_sub(builder.node_count);
+            let content = self.capture(ctx, limit, |engine, builder| {
+                if let Some(body) = body {
+                    return engine.exec_body(
+                        body,
+                        ctx,
+                        mode,
+                        tunnel_params,
+                        builder,
+                    );
+                }
+                let children: Vec<_> = JNode::children(node)
+                    .into_iter()
+                    .map(Item::JNode)
+                    .collect();
+                engine.apply_templates(
+                    &children,
+                    None,
+                    mode,
+                    params,
+                    tunnel_params,
+                    ctx,
+                    builder,
+                )
+            })?;
+            Sequence::one(if matches!(single, Some(Item::Map(_))) {
+                // The copy of an entry has a key but no parent, and gives
+                // that entry. Any other JNode stands for its own map.
+                let entries = content.into_iter().map(|i| match &i {
+                    Item::JNode(n)
+                        if n.parent().is_none() && n.key().is_some() =>
+                    {
+                        let mut map = XdmMap::new();
+                        if let Some(key) = n.key() {
+                            map.insert(key.clone(), n.value().clone());
+                        }
+                        Item::Map(Rc::new(map))
+                    }
+                    _ => i,
+                });
+                let entries = Sequence::from_items(entries);
+                let rule = Sequence::one(Atomic::string("use-last").into());
+                let map = merge_maps(&entries, Some(&rule), ctx, self.host)?;
+                Item::Map(Rc::new(map))
+            } else {
+                let members = content.iter().map(|i| match i {
+                    Item::JNode(n) => n.value().clone(),
+                    i => Sequence::one(i.clone()),
+                });
+                Item::Array(Rc::new(XdmArray::from_members(members.collect())))
+            })
+        } else {
+            value.clone()
+        };
+        let copy = JNode::orphan(node.key().cloned(), value);
+        self.emit_items(
+            &Sequence::one(Item::JNode(copy)),
+            ctx,
+            mode,
+            tunnel_params,
+            builder,
+        )
     }
 
     #[allow(clippy::type_complexity)]
@@ -5485,6 +5632,18 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
         tunnel_params: &[(OwnedName, Sequence)],
         max_nodes: usize,
     ) -> Result<Sequence> {
+        self.capture(ctx, max_nodes, |engine, builder| {
+            engine.exec_body(body, ctx, mode, tunnel_params, builder)
+        })
+    }
+
+    /// The items that `run` emits.
+    fn capture(
+        &mut self,
+        ctx: &DynamicContext<'d, 'g>,
+        max_nodes: usize,
+        run: impl FnOnce(&mut Self, &mut ResultBuilder<'_, 'g>) -> Result<()>,
+    ) -> Result<Sequence> {
         let mut tmp_doc = Document::new(self.source.strings());
         let wrapper = tmp_doc.new_element("_exege_tmp")?;
         tmp_doc.set_root(wrapper)?;
@@ -5507,7 +5666,7 @@ impl<'s, 'd, 'g, 'h> Engine<'s, 'd, 'g, 'h> {
             preserve: true,
             max_nodes,
         };
-        self.exec_body(body, ctx, mode, tunnel_params, &mut tmp_builder)?;
+        run(self, &mut tmp_builder)?;
         let parts = tmp_builder.raw.take().unwrap();
         let detached = tmp_builder.detached();
         let limit = self.host.max_sequence_len;
@@ -6441,6 +6600,10 @@ fn eval_seq_body<'d, 'g>(
             Instruction::Map { body, duplicates, static_ctx } => {
                 let seq = eval_seq_body(body, &mut ctx.clone(), host)?;
                 let ictx = ctx.clone().with_static(static_ctx.clone());
+                let duplicates = duplicates
+                    .as_ref()
+                    .map(|f| f.evaluate_with_host(&ictx, host))
+                    .transpose()?;
                 let map = merge_maps(&seq, duplicates.as_ref(), &ictx, host)?;
                 out.push(Item::Map(Rc::new(map)));
             }
@@ -6501,7 +6664,7 @@ fn eval_seq_body<'d, 'g>(
                         .fold(Sequence::empty(), Sequence::concat),
                     None => value,
                 };
-                out.push(Item::JNode(crate::xdm::JNode::root(member)));
+                out.push(Item::JNode(JNode::root(member)));
             }
             Instruction::Document(body, validation) => {
                 let mut doc = Document::new(host.source.strings());
@@ -7517,13 +7680,11 @@ fn evaluate<'d, 'g>(
 /// combine the two values, or names a rule of `map:merge`.
 fn merge_maps<'g>(
     seq: &Sequence,
-    duplicates: Option<&Expr>,
+    duplicates: Option<&Sequence>,
     ctx: &DynamicContext<'_, 'g>,
     host: &XsltHost<'_, '_, 'g>,
 ) -> Result<XdmMap> {
-    let duplicates =
-        duplicates.map(|f| f.evaluate_with_host(ctx, host)).transpose()?;
-    let rule = match duplicates.as_ref().and_then(Sequence::first) {
+    let rule = match duplicates.and_then(Sequence::first) {
         Some(Item::Atomic(a)) => a.to_xpath_string(),
         Some(_) => "call".into(),
         None => "reject".into(),
@@ -7561,7 +7722,7 @@ fn merge_maps<'g>(
                 "combine" => old.clone().concat(v.clone()),
                 "call" => {
                     let mut dctx = ctx.clone();
-                    let f = duplicates.clone().unwrap_or_default();
+                    let f = duplicates.cloned().unwrap_or_default();
                     dctx.bind_var(name("f"), f);
                     dctx.bind_var(name("a"), old.clone());
                     dctx.bind_var(name("b"), v.clone());

@@ -25,6 +25,13 @@ All notable changes to `exege` are documented in this file.
 - XSLT: a simplified stylesheet needs no `xsl:version`, can be an
   instruction such as `xsl:map`, matches any item, and has
   `expand-text="yes"` from version 4.0.
+- XSLT: `xsl:copy` and the built-in rules work on JNodes, so that a mode
+  with `on-no-match="shallow-copy"` can change parsed JSON.
+  `xsl:apply-templates` without `select` processes the entries of a map
+  or an array. `xsl:matching-substring` can have a `select`.
+- XSLT: patterns such as `jnode('key', .)` match JNodes by key and value.
+- XSLT: a variable without `as` holds the map or array that `xsl:map`,
+  `xsl:array` or `xsl:select` gives. It was a document node.
 - XSLT: `duplicates` of `xsl:map` and `xsl:record` takes `'use-first'`,
   `'use-last'`, `'use-any'`, `'combine'` and `'reject'`.
 

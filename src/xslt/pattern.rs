@@ -71,6 +71,7 @@ enum Shape {
     Type(ItemType),
     Map { entries: Vec<(Expr, Option<Several>)>, open: bool },
     Array(Several),
+    JNode { key: Option<Expr>, value: Several },
     Pattern(Pattern),
 }
 
@@ -97,6 +98,9 @@ impl Shape {
                     .collect::<Result<_>>()?,
                 open,
             },
+            ItemPattern::JNode { key, value } => {
+                Shape::JNode { key, value: Several::compile(value)? }
+            }
             ItemPattern::Expr(expr) => {
                 Shape::Pattern(Pattern::from_expr(&expr, "")?)
             }
@@ -124,6 +128,19 @@ impl Shape {
                 }
                 Ok(true)
             }
+            Shape::JNode { key, value } => {
+                let Item::JNode(node) = item else { return Ok(false) };
+                if let Some(key) = key {
+                    let key = ctx.atomize(&key.evaluate(ctx)?)?;
+                    let equal = node.key().is_some_and(|k| {
+                        crate::xpath::eval::equal_values(k, &key[0])
+                    });
+                    if !equal {
+                        return Ok(false);
+                    }
+                }
+                value.matches(node.value(), ctx, host)
+            }
             Shape::Map { entries, open } => {
                 let Item::Map(map) = item else { return Ok(false) };
                 if !open && map.len() != entries.len() {
@@ -150,6 +167,10 @@ impl Shape {
             Shape::Type(_) => {}
             Shape::Pattern(pattern) => out.extend(pattern.exprs()),
             Shape::Array(members) => members.exprs(out),
+            Shape::JNode { key, value } => {
+                out.extend(key);
+                value.exprs(out);
+            }
             Shape::Map { entries, .. } => {
                 for (key, value) in entries {
                     out.push(key);
@@ -176,10 +197,9 @@ impl Shape {
                     0.5
                 }
             }
-            Shape::Array(members) => match members.each.as_deref() {
-                Some((shape, preds)) if preds.is_empty() => shape.priority(),
-                _ => 0.5,
-            },
+            Shape::Array(members) => members.priority(),
+            Shape::JNode { key: Some(_), .. } => 0.5,
+            Shape::JNode { value, .. } => value.priority(),
             Shape::Pattern(pattern) => pattern
                 .branches
                 .iter()
@@ -190,6 +210,13 @@ impl Shape {
 }
 
 impl Several {
+    fn priority(&self) -> f64 {
+        match self.each.as_deref() {
+            Some((shape, preds)) if preds.is_empty() => shape.priority(),
+            _ => 0.5,
+        }
+    }
+
     fn exprs<'a>(&'a self, out: &mut Vec<&'a Expr>) {
         if let Some((shape, predicates)) = self.each.as_deref() {
             shape.exprs(out);

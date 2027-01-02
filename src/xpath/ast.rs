@@ -540,6 +540,8 @@ pub(crate) enum ItemPattern {
     Map { entries: Vec<(Expr, Option<SequencePattern>)>, open: bool },
     /// `array(P*)`.
     Array(SequencePattern),
+    /// `jnode('key', P*)`. No key is `*`.
+    JNode { key: Option<Expr>, value: SequencePattern },
     /// A pattern in expression form.
     Expr(Expr),
 }

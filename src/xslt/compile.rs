@@ -6544,8 +6544,15 @@ fn binding_value(
     {
         return Ok(None);
     }
+    // These give no content for a document node (§9.4).
+    let raw = view.children(el).into_iter().any(|c| {
+        ["map", "map-entry", "array", "array-member", "select"]
+            .iter()
+            .any(|n| is_xsl_element(c, view, n))
+    });
     Ok(Some(match doc.attribute(el, "as") {
         Some(_) => VarValue::Sequence(body, None),
+        None if raw => VarValue::Sequence(body, None),
         None => VarValue::Body(body),
     }))
 }
@@ -8312,10 +8319,22 @@ fn compile_xsl_instr(
                 let cst = update_state(child, view, &state, true)?;
                 match cn.local_name() {
                     "matching-substring" => {
-                        matching = compile_body(child, view, &cst)?;
+                        matching = compile_branch(
+                            child,
+                            "select",
+                            view,
+                            &cst,
+                            &build_static_context(child, view, &cst),
+                        )?;
                     }
                     "non-matching-substring" => {
-                        non_matching = compile_body(child, view, &cst)?;
+                        non_matching = compile_branch(
+                            child,
+                            "select",
+                            view,
+                            &cst,
+                            &build_static_context(child, view, &cst),
+                        )?;
                     }
                     other => {
                         return Err(Error::new(

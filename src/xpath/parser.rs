@@ -2436,6 +2436,20 @@ impl<'a> Parser<'a> {
     /// Whether an item pattern that is no expression starts here.
     #[cfg(feature = "xslt")]
     fn is_item_pattern_ahead(&self) -> bool {
+        // `jnode(K, P)`. With one argument it is a kind test.
+        if self.is_kw("jnode") && self.peek_at(1) == Some(&TokenKind::LParen) {
+            let comma = |n| self.peek_at(n) == Some(&TokenKind::Comma);
+            return match self.peek_at(2) {
+                Some(TokenKind::Minus) => comma(4),
+                Some(TokenKind::Name(n))
+                    if matches!(n.as_ref(), "true" | "false") =>
+                {
+                    comma(5)
+                }
+                Some(TokenKind::Hash) => comma(4),
+                _ => comma(3),
+            };
+        }
         match (self.peek_kind(), self.peek_at(1)) {
             (Some(TokenKind::Tilde | TokenKind::LBrace), _) => true,
             (Some(TokenKind::Name(n)), Some(TokenKind::LBrace)) => {
@@ -2476,6 +2490,17 @@ impl<'a> Parser<'a> {
             };
             self.expect(&TokenKind::RParen, "')'")?;
             ItemPattern::Array(members)
+        } else if self.eat_kw("jnode") {
+            self.expect(&TokenKind::LParen, "'('")?;
+            let key = if self.eat(&TokenKind::Star) {
+                None
+            } else {
+                Some(self.parse_constant()?)
+            };
+            self.expect(&TokenKind::Comma, "','")?;
+            let value = self.parse_sequence_pattern()?;
+            self.expect(&TokenKind::RParen, "')'")?;
+            ItemPattern::JNode { key, value }
         } else {
             self.eat_kw("map");
             self.parse_map_pattern()?
@@ -2494,21 +2519,7 @@ impl<'a> Parser<'a> {
                     open = true;
                     break;
                 }
-                let key = self.parse_unary()?;
-                let constant = match &key {
-                    Expr::Literal(_) | Expr::QName(_) => true,
-                    Expr::Unary { expr, .. } => {
-                        matches!(**expr, Expr::Literal(_))
-                    }
-                    Expr::FunctionCall { name, args } => {
-                        args.is_empty()
-                            && matches!(name.local(), "true" | "false")
-                    }
-                    _ => false,
-                };
-                if !constant {
-                    return Err(self.err("map pattern key is no constant"));
-                }
+                let key = self.parse_constant()?;
                 let value = if self.eat(&TokenKind::Colon) {
                     Some(self.parse_sequence_pattern()?)
                 } else {
@@ -2522,6 +2533,24 @@ impl<'a> Parser<'a> {
             self.expect(&TokenKind::RBrace, "'}'")?;
         }
         Ok(ItemPattern::Map { entries, open })
+    }
+
+    /// The constant that a map or JNode pattern has as its key.
+    #[cfg(feature = "xslt")]
+    fn parse_constant(&mut self) -> Result<Expr> {
+        let key = self.parse_unary()?;
+        let constant = match &key {
+            Expr::Literal(_) | Expr::QName(_) => true,
+            Expr::Unary { expr, .. } => matches!(**expr, Expr::Literal(_)),
+            Expr::FunctionCall { name, args } => {
+                args.is_empty() && matches!(name.local(), "true" | "false")
+            }
+            _ => false,
+        };
+        if !constant {
+            return Err(self.err("the key of a pattern is no constant"));
+        }
+        Ok(key)
     }
 
     #[cfg(feature = "xslt")]

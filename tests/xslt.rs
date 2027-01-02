@@ -2651,3 +2651,43 @@ fn simplified_stylesheets() {
     let declaration = format!("<xsl:key name='o' {XSL}/>");
     assert_eq!(run(&declaration).unwrap_err().code(), ErrorCode::Xtse0150);
 }
+
+/// XSLT 4.0 §6.9.3: the shallow copy of a JTree, with one rule each to
+/// drop and to change an entry.
+#[cfg(feature = "xml")]
+#[test]
+fn json_is_copied_through_template_rules() {
+    let body = "<xsl:mode on-no-match='shallow-copy'/>\
+                <xsl:template match='/'><xsl:variable name='v' as='item()'>\
+                <xsl:apply-templates select=\"jtree(parse-json(.))\"/>\
+                </xsl:variable><o><xsl:value-of select=\"serialize(\
+                jvalue($v), {'method': 'json'})\"/></o></xsl:template>\
+                <xsl:template match=\"jnode('note', .*)\"/>\
+                <xsl:template match=\"jnode('b', .)\">\
+                <xsl:map-entry key=\"'c'\" select='jvalue(.) + 1'/>\
+                </xsl:template>";
+    let json = r#"<a>[{"a":[1,{"note":0}],"b":2,"note":3},[]]</a>"#;
+    assert_eq!(
+        run_body("4.0", body, json).unwrap(),
+        r#"[{"a":[1,{}],"c":3},[]]"#
+    );
+}
+
+/// XSLT 4.0 §11.9.1.2: what `xsl:copy` keeps and what it replaces.
+#[cfg(feature = "xml")]
+#[test]
+fn copies_of_jnodes() {
+    let run = |select: &str| {
+        let body = format!(
+            "<xsl:template match='/'><xsl:variable name='v' as='item()'>\
+             <xsl:copy select=\"{select}\"><xsl:sequence \
+             select='? * ! (. + 1)'/></xsl:copy></xsl:variable>\
+             <o><xsl:value-of select=\"serialize(array {{jvalue($v)}}, \
+             {{'method': 'json'}})\"/></o></xsl:template>"
+        );
+        run_body("4.0", &body, "<a/>").unwrap()
+    };
+    assert_eq!(run("jtree([1, 2])"), "[[2,3]]");
+    assert_eq!(run("jtree(([1], 7, [2]))"), "[[1],7,[2]]");
+    assert_eq!(run("jtree('x')"), r#"["x"]"#);
+}
