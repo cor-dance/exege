@@ -34,7 +34,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "exege"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "exi",
  "unicode-normalization",
@@ -53,9 +53,9 @@ dependencies = [
 
 [[package]]
 name = "exi"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10507b725dc3c69aaa0302597c6bf0720ae76cbeee82c98fefb5c766c7b1e50a"
+checksum = "93673b8ec68edf56877ab10131774f7ff948880d8c123d948c1ed2af7cdd62e6"
 dependencies = [
  "hashbrown",
  "rustc-hash",

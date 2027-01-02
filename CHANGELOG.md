@@ -2,6 +2,13 @@
 
 All notable changes to `exege` are documented in this file.
 
+## 0.7.1 - 2026-12-29
+
+### Fixed
+
+- Depends on exi 0.7.0 instead of 0.6
+- 0.7.0 Yanked from crates.io 
+
 ## 0.7.0 — 2026-12-29
 
 ### Added

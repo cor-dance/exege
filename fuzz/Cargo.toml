@@ -11,7 +11,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 exege = { path = "..", features = ["xslt", "xquery"] }
-exi = { version = "0.6.0", default-features = false, features = ["dom", "xml"] }
+exi = { version = "0.7.0", default-features = false, features = ["dom", "xml"] }
 # Another JSON parser, to compare with.
 serde = "1"
 serde_json = { version = "1", features = ["float_roundtrip", "unbounded_depth"] }
